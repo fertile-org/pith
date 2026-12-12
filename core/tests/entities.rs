@@ -137,3 +137,20 @@ fn corrections_merge_and_confirm() {
     assert_eq!(r.resolve(EntityKind::Person, "al"), Resolution::Known(id("person/alex")));
     assert_eq!(r.all().count(), 1);
 }
+
+#[test]
+fn retract_entity_removes_it() {
+    let mut r = base();
+    let gone = r.get(&id("person/nhật-quân")).unwrap().clone();
+    r.apply_corrections(&[Correction {
+        id: FactId::new("c1"),
+        batch: BatchId::new("b"),
+        op: CorrectionOp::RetractEntity { entity: gone.id.clone() },
+        source: CorrectionSource::Owner,
+        status: Status::Confirmed,
+        at: at(50),
+    }]);
+    assert!(r.get(&gone.id).is_none());
+    assert!(r.all().all(|e| e.id != gone.id));
+    assert!(matches!(r.resolve(gone.kind, &gone.name), Resolution::New(_)));
+}

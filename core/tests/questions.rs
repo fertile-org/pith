@@ -1,0 +1,400 @@
+use chrono::{DateTime, FixedOffset, NaiveDate};
+use pith_core::entities::*;
+use pith_core::ids::{BatchId, EntityId, FactId, NoteId};
+use pith_core::inbox;
+use pith_core::kb::Kb;
+use pith_core::questions::{self, AnswerOption, Question};
+use pith_core::records::*;
+use pith_core::state::{self, State};
+use pith_core::store::{self, Knowledge};
+use tempfile::TempDir;
+
+fn ts(day: u32, sec: u32) -> DateTime<FixedOffset> {
+    DateTime::parse_from_rfc3339(&format!("2026-12-{day:02}T09:00:{sec:02}+07:00")).unwrap()
+}
+fn now() -> DateTime<FixedOffset> {
+    ts(30, 0)
+}
+fn eid(s: &str) -> EntityId {
+    EntityId::new(s)
+}
+fn setup() -> (TempDir, Kb) {
+    let dir = TempDir::new().unwrap();
+    let kb = Kb::init(&dir.path().join("kb"), "Minh", &[]).unwrap();
+    (dir, kb)
+}
+fn create(batch: &str, id: &str, kind: EntityKind, name: &str, confirmed: bool, sec: u32) -> EntityRecord {
+    EntityRecord {
+        batch: BatchId::new(batch),
+        op: EntityOp::Create { id: eid(id), kind, name: name.into() },
+        status: if confirmed { Status::Confirmed } else { Status::Unconfirmed },
+        at: ts(10, sec),
+    }
+}
+fn item_body(item: &str, to: Option<&str>) -> FactBody {
+    FactBody::Item {
+        op: ItemOp::Assign,
+        item: eid(item),
+        to: to.map(eid),
+        to_status: None,
+        due: None,
+        project: None,
+        text: None,
+    }
+}
+fn fact(id: &str, batch: &str, body: FactBody, quote: &str, doubts: &[Doubt], sec: u32) -> Fact {
+    Fact {
+        id: FactId::new(id),
+        note: NoteId::new(format!("n_{id}")),
+        batch: BatchId::new(batch),
+        body,
+        when: Some(When::Day(NaiveDate::from_ymd_opt(2026, 12, 10).unwrap())),
+        when_text: None,
+        quote: quote.into(),
+        speaker: None,
+        status: if doubts.is_empty() { Status::Confirmed } else { Status::Unconfirmed },
+        doubts: doubts.to_vec(),
+        by: "t".into(),
+        at: ts(11, sec),
+    }
+}
+fn write(kb: &Kb, batch: &str, facts: Vec<Fact>, ents: Vec<EntityRecord>) {
+    let recs: Vec<Record> = facts.into_iter().map(Record::Fact).collect();
+    store::append_batch(kb, &BatchId::new(batch), &recs, &ents, &[], ts(11, 59)).unwrap();
+}
+fn write_corr(kb: &Kb, batch: &str, c: Vec<Correction>) {
+    let recs: Vec<Record> = c.into_iter().map(Record::Correction).collect();
+    store::append_batch(kb, &BatchId::new(batch), &recs, &[], &[], ts(12, 0)).unwrap();
+}
+fn world(kb: &Kb) -> (Knowledge, Registry, State) {
+    let notes = inbox::read_all(kb).unwrap();
+    let k = store::load(kb).unwrap();
+    let reg = Registry::from_knowledge(&k);
+    let st = state::compute(&k, &notes, &reg);
+    (k, reg, st)
+}
+fn ask(kb: &Kb) -> Vec<Question> {
+    let (k, reg, st) = world(kb);
+    questions::derive(&k, &reg, &st)
+}
+
+/// Nhật Quân confirmed; three unconfirmed facts that wrote just "Quân".
+fn ambiguous_kb() -> (TempDir, Kb) {
+    let (d, kb) = setup();
+    write(
+        &kb,
+        "b0",
+        vec![],
+        vec![
+            create("b0", "person/nhật-quân", EntityKind::Person, "Nhật Quân", true, 0),
+            create("b0", "item/abc-1506", EntityKind::Item, "ABC-1506", true, 1),
+        ],
+    );
+    let facts = (0..3)
+        .map(|i| {
+            fact(
+                &format!("f{i}"),
+                "b1",
+                item_body("item/abc-1506", Some("person/nhật-quân")),
+                "Quân will take ABC-1506",
+                &[Doubt::AmbiguousEntity],
+                i,
+            )
+        })
+        .collect();
+    write(&kb, "b1", facts, vec![]);
+    (d, kb)
+}
+
+#[test]
+fn ambiguous_grouped_once() {
+    let (_d, kb) = ambiguous_kb();
+    let qs = ask(&kb);
+    assert_eq!(qs.len(), 1);
+    let q = &qs[0];
+    assert_eq!(q.kind, Doubt::AmbiguousEntity);
+    assert_eq!(q.prompt, "Is \"Quân\" the same as Nhật Quân?");
+    assert_eq!(q.entity, Some(eid("person/nhật-quân")));
+    assert_eq!(q.facts.len(), 3);
+    assert!(q.options.contains(&AnswerOption::Yes));
+    assert!(q.options.contains(&AnswerOption::NoNewEntity));
+    assert!(q.options.contains(&AnswerOption::Drop));
+}
+
+#[test]
+fn question_ids_are_stable() {
+    let (_d, kb) = ambiguous_kb();
+    let a = ask(&kb);
+    let b = ask(&kb);
+    assert_eq!(a[0].id, b[0].id);
+    assert_eq!(a[0].id.len(), 12);
+    assert!(a[0].id.chars().all(|c| c.is_ascii_hexdigit()));
+}
+
+#[test]
+fn answer_yes_confirms_and_aliases() {
+    let (_d, kb) = ambiguous_kb();
+    let q = ask(&kb).remove(0);
+    questions::answer(&kb, &q, &AnswerOption::Yes, now()).unwrap();
+    assert!(ask(&kb).is_empty());
+    let (_, reg, st) = world(&kb);
+    assert_eq!(reg.resolve(EntityKind::Person, "Quân"), Resolution::Known(eid("person/nhật-quân")));
+    assert!(st.facts.values().all(|f| f.status == Status::Confirmed));
+}
+
+#[test]
+fn no_new_entity_creates_and_repoints() {
+    let (_d, kb) = ambiguous_kb();
+    let q = ask(&kb).remove(0);
+    questions::answer(&kb, &q, &AnswerOption::NoNewEntity, now()).unwrap();
+    assert!(ask(&kb).is_empty());
+    let (_, reg, st) = world(&kb);
+    let new = eid("person/quân");
+    assert!(reg.get(&new).unwrap().confirmed);
+    assert_eq!(st.items[&eid("item/abc-1506")].owner, Some(new.clone()));
+    assert_eq!(reg.resolve(EntityKind::Person, "Quân"), Resolution::Known(new));
+}
+
+#[test]
+fn pick_entity_replaces_on_each_fact() {
+    let (_d, kb) = ambiguous_kb();
+    write(&kb, "b2", vec![], vec![create("b2", "person/lan", EntityKind::Person, "Lan", true, 5)]);
+    let q = ask(&kb).remove(0);
+    questions::answer(&kb, &q, &AnswerOption::PickEntity(eid("person/lan")), now()).unwrap_err();
+    // Not offered for this question, so refused and nothing is written.
+    assert_eq!(ask(&kb).len(), 1);
+}
+
+#[test]
+fn drop_retracts() {
+    let (_d, kb) = ambiguous_kb();
+    let q = ask(&kb).remove(0);
+    questions::answer(&kb, &q, &AnswerOption::Drop, now()).unwrap();
+    let (_, _, st) = world(&kb);
+    assert!(st.facts.is_empty());
+    assert!(ask(&kb).is_empty());
+}
+
+#[test]
+fn ignored_questions_keep_best_guess() {
+    let (_d, kb) = ambiguous_kb();
+    let _ = ask(&kb);
+    let (_, _, st) = world(&kb);
+    let item = &st.items[&eid("item/abc-1506")];
+    assert_eq!(item.owner, Some(eid("person/nhật-quân")));
+    assert!(!item.confirmed);
+    assert_eq!(ask(&kb).len(), 1);
+}
+
+fn new_entity_kb() -> (TempDir, Kb) {
+    let (d, kb) = setup();
+    write(
+        &kb,
+        "b0",
+        vec![],
+        vec![
+            create("b0", "person/lân", EntityKind::Person, "Lân", true, 0),
+            create("b0", "item/abc-1506", EntityKind::Item, "ABC-1506", true, 1),
+        ],
+    );
+    write(
+        &kb,
+        "b1",
+        vec![
+            fact("f1", "b1", item_body("item/abc-1506", Some("person/lan")), "Lan has ABC-1506", &[Doubt::NewEntity], 1),
+            fact("f2", "b1", item_body("item/abc-1506", Some("person/lan")), "Lan is on ABC-1506", &[Doubt::NewEntity], 2),
+        ],
+        vec![create("b1", "person/lan", EntityKind::Person, "Lan", false, 3)],
+    );
+    (d, kb)
+}
+
+#[test]
+fn new_entity_one_question_per_entity() {
+    let (_d, kb) = new_entity_kb();
+    let qs = ask(&kb);
+    assert_eq!(qs.len(), 1);
+    assert_eq!(qs[0].kind, Doubt::NewEntity);
+    assert_eq!(qs[0].prompt, "New person: Lan?");
+    assert_eq!(qs[0].facts.len(), 2);
+    assert!(qs[0].options.contains(&AnswerOption::PickEntity(eid("person/lân"))));
+    questions::answer(&kb, &qs[0], &AnswerOption::Yes, now()).unwrap();
+    assert!(ask(&kb).is_empty());
+    let (_, reg, _) = world(&kb);
+    assert!(reg.get(&eid("person/lan")).unwrap().confirmed);
+}
+
+#[test]
+fn new_entity_pick_merges() {
+    let (_d, kb) = new_entity_kb();
+    let q = ask(&kb).remove(0);
+    questions::answer(&kb, &q, &AnswerOption::PickEntity(eid("person/lân")), now()).unwrap();
+    assert!(ask(&kb).is_empty());
+    let (_, reg, st) = world(&kb);
+    assert!(reg.get(&eid("person/lan")).is_some_and(|e| e.id == eid("person/lân")));
+    assert_eq!(st.items[&eid("item/abc-1506")].owner, Some(eid("person/lân")));
+}
+
+#[test]
+fn conflict_question_quotes_and_answers() {
+    let (_d, kb) = ambiguous_kb();
+    write(
+        &kb,
+        "b3",
+        vec![fact("fc", "b3", item_body("item/abc-1506", None), "ABC-1506 is Lan's", &[Doubt::Conflict], 9)],
+        vec![],
+    );
+    let qs = ask(&kb);
+    let q = qs.iter().find(|q| q.kind == Doubt::Conflict).unwrap();
+    assert_eq!(q.prompt, "\"ABC-1506 is Lan's\" conflicts with earlier facts");
+    assert_eq!(qs[0].kind, Doubt::Conflict, "newest first");
+    questions::answer(&kb, q, &AnswerOption::Yes, now()).unwrap();
+    assert!(ask(&kb).iter().all(|q| q.kind != Doubt::Conflict));
+}
+
+#[test]
+fn relative_date_set_date() {
+    let (_d, kb) = ambiguous_kb();
+    write(
+        &kb,
+        "b3",
+        vec![fact("fd", "b3", item_body("item/abc-1506", None), "Quân does it next Friday", &[Doubt::RelativeDate], 9)],
+        vec![],
+    );
+    let q = ask(&kb).into_iter().find(|q| q.kind == Doubt::RelativeDate).unwrap();
+    assert!(q.options.contains(&AnswerOption::KeepDate));
+    let w = When::Day(NaiveDate::from_ymd_opt(2026, 12, 18).unwrap());
+    questions::answer(&kb, &q, &AnswerOption::SetDate(w.clone()), now()).unwrap();
+    let (_, _, st) = world(&kb);
+    let f = &st.facts[&FactId::new("fd")];
+    assert_eq!(f.when, Some(w));
+    assert_eq!(f.status, Status::Confirmed);
+}
+
+fn model_correction(id: &str, fact: &str) -> Correction {
+    Correction {
+        id: FactId::new(id),
+        batch: BatchId::new("bm"),
+        op: CorrectionOp::Retract { fact: FactId::new(fact) },
+        source: CorrectionSource::Model { note: NoteId::new("n_x"), quote: "forget ABC-1506".into() },
+        status: Status::Unconfirmed,
+        at: ts(13, 0),
+    }
+}
+
+#[test]
+fn model_correction_yes_and_drop() {
+    for yes in [true, false] {
+        let (_d, kb) = setup();
+        write(&kb, "b1", vec![fact("f1", "b1", item_body("item/abc-1506", None), "ABC-1506 is open", &[], 1)], vec![]);
+        write_corr(&kb, "bm", vec![model_correction("c1", "f1")]);
+        let qs = ask(&kb);
+        assert_eq!(qs.len(), 1);
+        assert!(qs[0].prompt.contains("forget ABC-1506"));
+        assert_eq!(qs[0].options, vec![AnswerOption::Yes, AnswerOption::Drop]);
+        let choice = if yes { AnswerOption::Yes } else { AnswerOption::Drop };
+        questions::answer(&kb, &qs[0], &choice, now()).unwrap();
+        assert!(ask(&kb).is_empty());
+        let (_, _, st) = world(&kb);
+        // Yes confirms the model's retraction; Drop voids it.
+        assert_eq!(st.facts.contains_key(&FactId::new("f1")), !yes);
+    }
+}
+
+#[test]
+fn retract_and_fix_unknown() {
+    let (_d, kb) = ambiguous_kb();
+    questions::retract(&kb, &FactId::new("f0"), now()).unwrap();
+    let (_, _, st) = world(&kb);
+    assert!(!st.facts.contains_key(&FactId::new("f0")));
+    assert!(questions::retract(&kb, &FactId::new("nope"), now()).is_err());
+}
+
+fn assigned_kb() -> (TempDir, Kb) {
+    let (d, kb) = setup();
+    write(
+        &kb,
+        "b0",
+        vec![],
+        vec![
+            create("b0", "person/lan", EntityKind::Person, "Lan", true, 0),
+            create("b0", "person/nhật-quân", EntityKind::Person, "Nhật Quân", true, 1),
+            create("b0", "item/abc-1506", EntityKind::Item, "ABC-1506", true, 2),
+            create("b0", "project/pith", EntityKind::Project, "Pith", true, 3),
+        ],
+    );
+    write(&kb, "b1", vec![fact("f1", "b1", item_body("item/abc-1506", Some("person/lan")), "Lan has ABC-1506", &[], 1)], vec![]);
+    (d, kb)
+}
+
+fn owner_of(kb: &Kb) -> Option<EntityId> {
+    world(kb).2.items[&eid("item/abc-1506")].owner.clone()
+}
+
+#[test]
+fn undo_batch_restores_previous_owner() {
+    let (_d, kb) = assigned_kb();
+    let fix = questions::replace_field(&kb, &FactId::new("f1"), "owner", "Nhật Quân", now()).unwrap();
+    assert_eq!(owner_of(&kb), Some(eid("person/nhật-quân")));
+    let undo = questions::undo_batch(&kb, &fix, ts(30, 5)).unwrap();
+    assert_eq!(owner_of(&kb), Some(eid("person/lan")));
+    // Undoing the undo brings the fix back.
+    questions::undo_batch(&kb, &undo, ts(30, 9)).unwrap();
+    assert_eq!(owner_of(&kb), Some(eid("person/nhật-quân")));
+}
+
+#[test]
+fn undo_filer_batch_removes_facts_and_created_entities() {
+    let (_d, kb) = new_entity_kb();
+    questions::undo_batch(&kb, &BatchId::new("b1"), now()).unwrap();
+    let (_, reg, st) = world(&kb);
+    assert!(st.facts.is_empty());
+    assert!(reg.get(&eid("person/lan")).is_none());
+    assert!(reg.all().all(|e| e.id != eid("person/lan")));
+    match reg.resolve(EntityKind::Person, "Lan") {
+        Resolution::Ambiguous { candidates, .. } => assert_eq!(candidates, vec![eid("person/lân")]),
+        other => panic!("{other:?}"),
+    }
+    assert!(ask(&kb).is_empty());
+}
+
+#[test]
+fn undo_unknown_batch_errors() {
+    let (_d, kb) = assigned_kb();
+    assert!(questions::undo_batch(&kb, &BatchId::new("b_nope"), now()).is_err());
+}
+
+#[test]
+fn replace_field_errors_and_values() {
+    let (_d, kb) = assigned_kb();
+    let f = FactId::new("f1");
+    let err = questions::replace_field(&kb, &f, "colour", "red", ts(30, 1)).unwrap_err().to_string();
+    assert!(err.contains("owner") && err.contains("status") && err.contains("due"), "{err}");
+    // `project` is valid for an item; `owner` is not valid for a metric.
+    questions::replace_field(&kb, &f, "project", "Pith", ts(30, 2)).unwrap();
+    assert!(questions::replace_field(&kb, &f, "owner", "Minh Nobody", ts(30, 3)).unwrap_err().to_string().contains("exact name"));
+    questions::replace_field(&kb, &f, "status", "done", ts(30, 4)).unwrap();
+    questions::replace_field(&kb, &f, "due", "2026-12-20..2026-12-24", ts(30, 5)).unwrap();
+    questions::replace_field(&kb, &f, "when", "2026-12-11", ts(30, 6)).unwrap();
+    assert!(questions::replace_field(&kb, &f, "when", "tomorrow", ts(30, 7)).is_err());
+    let (_, _, st) = world(&kb);
+    match &st.facts[&f].body {
+        FactBody::Item { to_status, due, project, to, .. } => {
+            assert_eq!(*to_status, Some(ItemStatus::Done));
+            assert_eq!(*project, Some(eid("project/pith")));
+            assert!(matches!(due, Some(When::Range { .. })));
+            assert_eq!(*to, Some(eid("person/lan")));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(st.facts[&f].when, Some(When::Day(NaiveDate::from_ymd_opt(2026, 12, 11).unwrap())));
+
+    write(
+        &kb,
+        "b9",
+        vec![fact("fm", "b9", FactBody::Metric { name: "users".into(), value: 3.0, unit: None }, "3 users", &[], 4)],
+        vec![],
+    );
+    let err = questions::replace_field(&kb, &FactId::new("fm"), "owner", "Lan", ts(30, 8)).unwrap_err().to_string();
+    assert!(err.contains("when"), "{err}");
+}

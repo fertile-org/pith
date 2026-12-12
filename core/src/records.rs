@@ -165,6 +165,8 @@ pub enum CorrectionOp {
     },
     MergeEntity { from: EntityId, into: EntityId },
     ConfirmEntity { entity: EntityId },
+    /// Remove an entity: it no longer exists in the registry.
+    RetractEntity { entity: EntityId },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,4 +240,48 @@ impl FactBody {
             FactBody::Note { .. } => "note",
         }
     }
+}
+
+/// The corrections that take effect, oldest first. An owner Retract or Confirm
+/// whose target is another correction's id is applied to that correction:
+/// Retract voids it, Confirm makes its effect Confirmed. Later ones win, so a
+/// retracted retraction does nothing. Only owner corrections can target
+/// corrections; the targeting ones are consumed here and not returned.
+pub fn effective_corrections(all: &[Correction]) -> Vec<Correction> {
+    let mut sorted: Vec<&Correction> = all.iter().collect();
+    sorted.sort_by(|a, b| (a.at, &a.id).cmp(&(b.at, &b.id)));
+    let ids: std::collections::HashSet<&FactId> = sorted.iter().map(|c| &c.id).collect();
+    let target = |c: &Correction| match &c.op {
+        CorrectionOp::Retract { fact } | CorrectionOp::Confirm { fact }
+            if c.source == CorrectionSource::Owner && ids.contains(fact) =>
+        {
+            Some(fact.clone())
+        }
+        _ => None,
+    };
+    let mut voided: std::collections::HashSet<FactId> = Default::default();
+    let mut confirmed: std::collections::HashSet<FactId> = Default::default();
+    for c in sorted.iter().rev() {
+        if voided.contains(&c.id) {
+            continue;
+        }
+        if let Some(t) = target(c) {
+            if matches!(c.op, CorrectionOp::Retract { .. }) {
+                voided.insert(t);
+            } else {
+                confirmed.insert(t);
+            }
+        }
+    }
+    sorted
+        .into_iter()
+        .filter(|c| target(c).is_none() && !voided.contains(&c.id))
+        .map(|c| {
+            let mut c = c.clone();
+            if confirmed.contains(&c.id) {
+                c.status = Status::Confirmed;
+            }
+            c
+        })
+        .collect()
 }

@@ -1,7 +1,7 @@
 //! Entity records, the registry built from them, and name resolution.
 
 use crate::ids::{BatchId, EntityId};
-use crate::records::{Correction, CorrectionOp, Record, Status};
+use crate::records::{effective_corrections, Correction, CorrectionOp, Record, Status};
 use crate::store::Knowledge;
 use crate::text::fold;
 use chrono::{DateTime, FixedOffset};
@@ -104,9 +104,7 @@ impl Registry {
 
     /// Apply merges and entity confirmations from corrections, in `at` order.
     pub fn apply_corrections(&mut self, corrections: &[Correction]) {
-        let mut sorted: Vec<&Correction> = corrections.iter().collect();
-        sorted.sort_by_key(|c| c.at);
-        for c in sorted {
+        for c in effective_corrections(corrections) {
             match &c.op {
                 CorrectionOp::MergeEntity { from, into } => self.merge(from, into),
                 CorrectionOp::ConfirmEntity { entity } => {
@@ -115,9 +113,32 @@ impl Registry {
                         e.confirmed = true;
                     }
                 }
+                CorrectionOp::RetractEntity { entity } => {
+                    let id = self.canon(entity);
+                    self.entities.remove(&id);
+                }
                 _ => {}
             }
         }
+    }
+
+    /// Other entities of the same kind whose names could be this one.
+    pub fn similar_to(&self, id: &EntityId) -> Vec<EntityId> {
+        let Some(me) = self.get(id) else { return Vec::new() };
+        let names = |e: &Entity| std::iter::once(e.name.clone()).chain(e.aliases.clone()).map(|n| fold(&n)).collect::<Vec<_>>();
+        let mine = names(me);
+        self.entities
+            .values()
+            .filter(|e| e.kind == me.kind && e.id != me.id)
+            .filter(|e| names(e).iter().any(|n| mine.iter().any(|m| similar(m, n))))
+            .map(|e| e.id.clone())
+            .collect()
+    }
+
+    /// True when `written` could be a name for `e` without being one of them.
+    pub fn could_be(&self, e: &Entity, written: &str) -> bool {
+        let w = fold(written);
+        std::iter::once(&e.name).chain(e.aliases.iter()).any(|n| similar(&w, &fold(n)))
     }
 
     fn create(&mut self, id: &EntityId, kind: EntityKind, name: &str, confirmed: bool, at: DateTime<FixedOffset>) {

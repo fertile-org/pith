@@ -348,3 +348,68 @@ fn deterministic() {
     let b = format!("{:?}", run(&k, &n));
     assert_eq!(a, b);
 }
+
+fn owner_corr(id: &str, op: CorrectionOp, sec: u32) -> Record {
+    corr(id, op, CorrectionSource::Owner, Status::Confirmed, sec)
+}
+fn model_replace(id: &str, to: &str, sec: u32) -> Record {
+    corr(
+        id,
+        CorrectionOp::Replace { fact: FactId::new("f1"), with: item(ItemOp::Assign, "item/abc-1", Some(to), None), when: None },
+        CorrectionSource::Model { note: NoteId::new("n9"), quote: "q".into() },
+        Status::Unconfirmed,
+        sec,
+    )
+}
+fn base_k(extra: Vec<Record>) -> Knowledge {
+    let mut recs = vec![fact("f1", "n1", "b1", item(ItemOp::Assign, "item/abc-1", Some("person/alex"), None), Some(d(1)), 0)];
+    recs.extend(extra);
+    knowledge(recs, base_entities())
+}
+fn owner_of(k: &Knowledge) -> Option<EntityId> {
+    run(k, &[note("n1", 1)]).items[&eid("item/abc-1")].owner.clone()
+}
+
+#[test]
+fn owner_retract_of_a_correction_voids_it() {
+    let k = base_k(vec![
+        model_replace("c1", "person/sam", 0),
+        owner_corr("c2", CorrectionOp::Retract { fact: FactId::new("c1") }, 1),
+    ]);
+    assert_eq!(owner_of(&k), Some(eid("person/alex")));
+    // Retracting the retraction brings the replacement back.
+    let k = base_k(vec![
+        model_replace("c1", "person/sam", 0),
+        owner_corr("c2", CorrectionOp::Retract { fact: FactId::new("c1") }, 1),
+        owner_corr("c3", CorrectionOp::Retract { fact: FactId::new("c2") }, 2),
+    ]);
+    assert_eq!(owner_of(&k), Some(eid("person/sam")));
+}
+
+#[test]
+fn owner_confirm_of_a_model_correction_confirms_its_effect() {
+    let k = base_k(vec![model_replace("c1", "person/sam", 0)]);
+    assert!(!run(&k, &[note("n1", 1)]).facts[&FactId::new("f1")].status.eq(&Status::Confirmed));
+    let k = base_k(vec![
+        model_replace("c1", "person/sam", 0),
+        owner_corr("c2", CorrectionOp::Confirm { fact: FactId::new("c1") }, 1),
+    ]);
+    let s = run(&k, &[note("n1", 1)]);
+    assert_eq!(s.facts[&FactId::new("f1")].status, Status::Confirmed);
+    assert_eq!(owner_of(&k), Some(eid("person/sam")));
+}
+
+#[test]
+fn model_corrections_cannot_target_corrections() {
+    let k = base_k(vec![
+        model_replace("c1", "person/sam", 0),
+        corr(
+            "c2",
+            CorrectionOp::Retract { fact: FactId::new("c1") },
+            CorrectionSource::Model { note: NoteId::new("n9"), quote: "q".into() },
+            Status::Unconfirmed,
+            1,
+        ),
+    ]);
+    assert_eq!(owner_of(&k), Some(eid("person/sam")));
+}

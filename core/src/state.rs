@@ -83,18 +83,17 @@ pub struct State {
 /// Facts retracted by an unconfirmed (model-made) correction are also returned.
 fn effective_facts(k: &Knowledge) -> (BTreeMap<FactId, Fact>, Vec<Fact>) {
     let mut facts: BTreeMap<FactId, Fact> = BTreeMap::new();
-    let mut corrections = Vec::new();
+    let mut corrections: Vec<Correction> = Vec::new();
     let mut model_retracted = Vec::new();
     for r in &k.records {
         match r {
             Record::Fact(f) => {
                 facts.insert(f.id.clone(), f.clone());
             }
-            Record::Correction(c) => corrections.push(c),
+            Record::Correction(c) => corrections.push(c.clone()),
         }
     }
-    corrections.sort_by(|a, b| (a.at, &a.id).cmp(&(b.at, &b.id)));
-    for c in corrections {
+    for c in effective_corrections(&corrections) {
         let owner_confirmed = c.status == Status::Confirmed;
         match &c.op {
             CorrectionOp::Retract { fact } => {
@@ -120,7 +119,9 @@ fn effective_facts(k: &Knowledge) -> (BTreeMap<FactId, Fact>, Vec<Fact>) {
                     f.status = c.status;
                 }
             }
-            CorrectionOp::MergeEntity { .. } | CorrectionOp::ConfirmEntity { .. } => {}
+            CorrectionOp::MergeEntity { .. }
+            | CorrectionOp::ConfirmEntity { .. }
+            | CorrectionOp::RetractEntity { .. } => {}
         }
     }
     (facts, model_retracted)

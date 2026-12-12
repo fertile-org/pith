@@ -5,10 +5,14 @@ use pith_core::config::Config;
 use coppice_connectors::probe::{self, ProbeEnv};
 use pith_core::filer;
 use pith_core::inbox;
+use pith_core::entities::Registry;
+use pith_core::ids::{BatchId, FactId};
+use pith_core::questions;
+use pith_core::state;
 use pith_core::store;
 use std::time::Duration;
 use pith_core::kb::Kb;
-use std::io::Read;
+use std::io::{BufRead, Read};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -43,6 +47,19 @@ enum Command {
     },
     /// Show waiting and failed notes and connector readiness
     Status,
+    /// Answer open questions one tap at a time (Enter skips)
+    Questions,
+    /// Fix or retract a fact
+    Fix {
+        fact: String,
+        #[arg(long, conflicts_with = "set")]
+        retract: bool,
+        /// field=value; fields: owner, status, when, due, project
+        #[arg(long)]
+        set: Option<String>,
+    },
+    /// Undo everything one batch wrote
+    Undo { batch: String },
     /// Recompute state, views and the index from the facts
     Rebuild,
     /// Send a prompt to the configured model and print the JSON reply
@@ -70,7 +87,9 @@ fn status(kb: &Kb) -> Result<()> {
     for (note, why) in failed {
         println!("  {note}: {why}");
     }
-    println!("open questions: 0");
+    let reg = Registry::from_knowledge(&k);
+    let st = state::compute(&k, &notes, &reg);
+    println!("open questions: {}", questions::derive(&k, &reg, &st).len());
     let desc = coppice_connectors::get(coppice_connectors::CLAUDE_CODE).context("claude-code connector")?;
     let home = dirs_home();
     let path = std::env::var_os("PATH").unwrap_or_default();
@@ -84,6 +103,40 @@ fn status(kb: &Kb) -> Result<()> {
         (Some(_), false) => "found, but not signed in",
     };
     println!("claude-code: {readiness}");
+    Ok(())
+}
+
+fn run_questions(kb: &Kb, input: &mut dyn BufRead) -> Result<()> {
+    let notes = inbox::read_all(kb)?;
+    let k = store::load(kb)?;
+    let reg = Registry::from_knowledge(&k);
+    let st = state::compute(&k, &notes, &reg);
+    let qs = questions::derive(&k, &reg, &st);
+    if qs.is_empty() {
+        println!("no open questions");
+        return Ok(());
+    }
+    for (i, q) in qs.iter().enumerate() {
+        println!("{}/{}  {}", i + 1, qs.len(), q.prompt);
+        for (n, o) in q.options.iter().enumerate() {
+            println!("  {}) {}", n + 1, o.label(&reg));
+        }
+        let mut line = String::new();
+        if input.read_line(&mut line)? == 0 {
+            break;
+        }
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        match line.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|n| q.options.get(n)) {
+            Some(choice) => {
+                questions::answer(kb, q, choice, chrono::Local::now().fixed_offset())?;
+                println!("  done");
+            }
+            None => println!("  not an option, skipped"),
+        }
+    }
     Ok(())
 }
 
@@ -139,6 +192,25 @@ fn main() -> Result<()> {
             }
         }
         Command::Status => status(&open_kb(cli.kb)?)?,
+        Command::Questions => run_questions(&open_kb(cli.kb)?, &mut std::io::stdin().lock())?,
+        Command::Fix { fact, retract, set } => {
+            let kb = open_kb(cli.kb)?;
+            let (fact, now) = (FactId::new(fact), chrono::Local::now().fixed_offset());
+            let batch = match (retract, set) {
+                (true, None) => questions::retract(&kb, &fact, now)?,
+                (false, Some(kv)) => {
+                    let (field, value) = kv.split_once('=').context("use --set field=value")?;
+                    questions::replace_field(&kb, &fact, field.trim(), value.trim(), now)?
+                }
+                _ => bail!("pass exactly one of --retract or --set field=value"),
+            };
+            println!("{batch}");
+        }
+        Command::Undo { batch } => {
+            let kb = open_kb(cli.kb)?;
+            let undo = questions::undo_batch(&kb, &BatchId::new(batch), chrono::Local::now().fixed_offset())?;
+            println!("{undo}");
+        }
         Command::Rebuild => {
             filer::rebuild(&open_kb(cli.kb)?)?;
             println!("rebuilt state, views and index");
