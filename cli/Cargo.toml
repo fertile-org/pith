@@ -1,0 +1,9 @@
+[package]
+name = "pith"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[[bin]]
+name = "pith"
+path = "src/main.rs"

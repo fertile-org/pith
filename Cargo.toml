@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["connectors"]
+members = ["connectors", "core", "cli"]
 
 [workspace.package]
 license = "Apache-2.0"

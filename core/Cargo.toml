@@ -1,0 +1,17 @@
+[package]
+name = "pith-core"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[lib]
+name = "pith_core"
+
+[dependencies]
+chrono = "0.4"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+unicode-normalization = "0.1"
+
+[dev-dependencies]
+regex = "1"
