@@ -315,6 +315,7 @@ pub fn validate(
                 op,
                 source: CorrectionSource::Model { note: ne.note.clone(), quote: c.quote.clone() },
                 status: Status::Unconfirmed,
+                resolves: None,
                 at: now,
             }));
         }

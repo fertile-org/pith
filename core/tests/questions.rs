@@ -278,6 +278,7 @@ fn model_correction(id: &str, fact: &str) -> Correction {
         op: CorrectionOp::Retract { fact: FactId::new(fact) },
         source: CorrectionSource::Model { note: NoteId::new("n_x"), quote: "forget ABC-1506".into() },
         status: Status::Unconfirmed,
+        resolves: None,
         at: ts(13, 0),
     }
 }
@@ -397,4 +398,98 @@ fn replace_field_errors_and_values() {
     );
     let err = questions::replace_field(&kb, &FactId::new("fm"), "owner", "Lan", ts(30, 8)).unwrap_err().to_string();
     assert!(err.contains("when"), "{err}");
+}
+
+fn two_doubt_kb() -> (TempDir, Kb) {
+    let (d, kb) = setup();
+    write(
+        &kb,
+        "b0",
+        vec![],
+        vec![
+            create("b0", "person/nhật-quân", EntityKind::Person, "Nhật Quân", true, 0),
+            create("b0", "item/abc-1506", EntityKind::Item, "ABC-1506", true, 1),
+        ],
+    );
+    write(
+        &kb,
+        "b1",
+        vec![fact(
+            "fx",
+            "b1",
+            item_body("item/abc-1506", Some("person/nhật-quân")),
+            "Quân takes ABC-1506",
+            &[Doubt::AmbiguousEntity, Doubt::Conflict],
+            1,
+        )],
+        vec![],
+    );
+    (d, kb)
+}
+
+#[test]
+fn answers_clear_only_their_own_doubt() {
+    let (_d, kb) = two_doubt_kb();
+    let qs = ask(&kb);
+    assert_eq!(qs.len(), 2);
+    let q = qs.iter().find(|q| q.kind == Doubt::AmbiguousEntity).unwrap();
+    questions::answer(&kb, q, &AnswerOption::Yes, ts(30, 1)).unwrap();
+    let (_, _, st) = world(&kb);
+    let f = &st.facts[&FactId::new("fx")];
+    assert_eq!(f.status, Status::Unconfirmed);
+    assert_eq!(f.doubts, vec![Doubt::Conflict]);
+    let qs = ask(&kb);
+    assert_eq!(qs.len(), 1);
+    assert_eq!(qs[0].kind, Doubt::Conflict);
+    questions::answer(&kb, &qs[0], &AnswerOption::Yes, ts(30, 2)).unwrap();
+    let (_, _, st) = world(&kb);
+    assert_eq!(st.facts[&FactId::new("fx")].status, Status::Confirmed);
+    assert!(ask(&kb).is_empty());
+}
+
+#[test]
+fn replace_answers_also_keep_other_doubts() {
+    let (_d, kb) = two_doubt_kb();
+    let q = ask(&kb).into_iter().find(|q| q.kind == Doubt::AmbiguousEntity).unwrap();
+    questions::answer(&kb, &q, &AnswerOption::NoNewEntity, ts(30, 1)).unwrap();
+    let (_, _, st) = world(&kb);
+    assert_eq!(st.facts[&FactId::new("fx")].status, Status::Unconfirmed);
+    assert_eq!(ask(&kb).len(), 1);
+}
+
+#[test]
+fn undo_of_create_does_not_delete_merge_target() {
+    let (_d, kb) = new_entity_kb();
+    let q = ask(&kb).remove(0);
+    questions::answer(&kb, &q, &AnswerOption::PickEntity(eid("person/lân")), ts(30, 1)).unwrap();
+    questions::undo_batch(&kb, &BatchId::new("b1"), ts(30, 2)).unwrap();
+    let (_, reg, _) = world(&kb);
+    assert!(reg.get(&eid("person/lân")).is_some());
+}
+
+#[test]
+fn later_create_after_undo_exists_again() {
+    let (_d, kb) = new_entity_kb();
+    questions::undo_batch(&kb, &BatchId::new("b1"), ts(30, 1)).unwrap();
+    let again = EntityRecord {
+        batch: BatchId::new("b7"),
+        op: EntityOp::Create { id: eid("person/lan"), kind: EntityKind::Person, name: "Lan".into() },
+        status: Status::Confirmed,
+        at: ts(31, 0),
+    };
+    store::append_batch(&kb, &BatchId::new("b7"), &[], &[again], &[], ts(31, 0)).unwrap();
+    let (_, reg, _) = world(&kb);
+    assert_eq!(reg.resolve(EntityKind::Person, "Lan"), Resolution::Known(eid("person/lan")));
+}
+
+#[test]
+fn undo_of_yes_removes_alias_and_requeues_question() {
+    let (_d, kb) = ambiguous_kb();
+    let q = ask(&kb).remove(0);
+    let b = questions::answer(&kb, &q, &AnswerOption::Yes, ts(30, 1)).unwrap();
+    assert!(ask(&kb).is_empty());
+    questions::undo_batch(&kb, &b, ts(30, 2)).unwrap();
+    let (_, reg, _) = world(&kb);
+    assert!(matches!(reg.resolve(EntityKind::Person, "Quân"), Resolution::Ambiguous { .. }));
+    assert_eq!(ask(&kb).len(), 1);
 }

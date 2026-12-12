@@ -79,6 +79,17 @@ pub struct State {
     pub facts: BTreeMap<FactId, Fact>,
 }
 
+/// Drop the doubts an owner correction settles; model corrections settle none.
+fn settle(f: &mut Fact, c: &Correction) {
+    if c.source != CorrectionSource::Owner {
+        return;
+    }
+    match &c.resolves {
+        None => f.doubts.clear(),
+        Some(r) => f.doubts.retain(|d| !r.contains(d)),
+    }
+}
+
 /// Apply corrections (in `at` order, then id) to the facts of `k`.
 /// Facts retracted by an unconfirmed (model-made) correction are also returned.
 fn effective_facts(k: &Knowledge) -> (BTreeMap<FactId, Fact>, Vec<Fact>) {
@@ -106,7 +117,10 @@ fn effective_facts(k: &Knowledge) -> (BTreeMap<FactId, Fact>, Vec<Fact>) {
             CorrectionOp::Confirm { fact } => {
                 if owner_confirmed {
                     if let Some(f) = facts.get_mut(fact) {
-                        f.status = Status::Confirmed;
+                        settle(f, &c);
+                        if f.doubts.is_empty() {
+                            f.status = Status::Confirmed;
+                        }
                     }
                 }
             }
@@ -116,12 +130,18 @@ fn effective_facts(k: &Knowledge) -> (BTreeMap<FactId, Fact>, Vec<Fact>) {
                     if when.is_some() {
                         f.when = when.clone();
                     }
-                    f.status = c.status;
+                    settle(f, &c);
+                    f.status = if c.status == Status::Confirmed && f.doubts.is_empty() {
+                        Status::Confirmed
+                    } else {
+                        Status::Unconfirmed
+                    };
                 }
             }
             CorrectionOp::MergeEntity { .. }
             | CorrectionOp::ConfirmEntity { .. }
-            | CorrectionOp::RetractEntity { .. } => {}
+            | CorrectionOp::RetractEntity { .. }
+            | CorrectionOp::RetractAlias { .. } => {}
         }
     }
     (facts, model_retracted)

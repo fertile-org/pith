@@ -69,19 +69,37 @@ pub struct Registry {
 
 impl Registry {
     pub fn from_records(recs: &[EntityRecord]) -> Registry {
-        let mut reg = Registry::default();
-        let mut sorted: Vec<&EntityRecord> = recs.iter().collect();
-        sorted.sort_by_key(|r| r.at);
-        for r in &sorted {
-            if let EntityOp::Create { id, kind, name } = &r.op {
-                reg.create(id, *kind, name, r.status == Status::Confirmed, r.at);
-            }
+        Registry::build(recs, &[])
+    }
+
+    /// Entity records and effective corrections as one stream ordered by
+    /// (at, id): a Create comes before the other entity ops of the same
+    /// instant, and corrections after them.
+    fn build(recs: &[EntityRecord], corrections: &[Correction]) -> Registry {
+        enum Ev<'a> {
+            Rec(&'a EntityRecord),
+            Corr(&'a Correction),
         }
-        for r in &sorted {
-            match &r.op {
-                EntityOp::Create { .. } => {}
-                EntityOp::Alias { id, alias } => reg.alias(id, alias),
-                EntityOp::Merge { from, into } => reg.merge(from, into),
+        let mut evs: Vec<(DateTime<FixedOffset>, u8, &str, Ev)> = Vec::new();
+        for r in recs {
+            let rank = u8::from(!matches!(r.op, EntityOp::Create { .. }));
+            evs.push((r.at, rank, "", Ev::Rec(r)));
+        }
+        for c in corrections {
+            evs.push((c.at, 2, c.id.as_str(), Ev::Corr(c)));
+        }
+        evs.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+        let mut reg = Registry::default();
+        for (_, _, _, ev) in evs {
+            match ev {
+                Ev::Rec(r) => match &r.op {
+                    EntityOp::Create { id, kind, name } => {
+                        reg.create(id, *kind, name, r.status == Status::Confirmed, r.at)
+                    }
+                    EntityOp::Alias { id, alias } => reg.alias(id, alias),
+                    EntityOp::Merge { from, into } => reg.merge(from, into),
+                },
+                Ev::Corr(c) => reg.apply_one(c),
             }
         }
         reg
@@ -89,7 +107,6 @@ impl Registry {
 
     /// Entity records, then merges and confirmations from the corrections in `k`.
     pub fn from_knowledge(k: &Knowledge) -> Registry {
-        let mut reg = Registry::from_records(&k.entities);
         let corrections: Vec<Correction> = k
             .records
             .iter()
@@ -98,27 +115,39 @@ impl Registry {
                 _ => None,
             })
             .collect();
-        reg.apply_corrections(&corrections);
-        reg
+        Registry::build(&k.entities, &effective_corrections(&corrections))
     }
 
-    /// Apply merges and entity confirmations from corrections, in `at` order.
+    /// Apply merges and entity corrections on top of what is already here, in order.
     pub fn apply_corrections(&mut self, corrections: &[Correction]) {
         for c in effective_corrections(corrections) {
-            match &c.op {
-                CorrectionOp::MergeEntity { from, into } => self.merge(from, into),
-                CorrectionOp::ConfirmEntity { entity } => {
-                    let id = self.canon(entity);
-                    if let Some(e) = self.entities.get_mut(&id) {
-                        e.confirmed = true;
-                    }
+            self.apply_one(&c);
+        }
+    }
+
+    fn apply_one(&mut self, c: &Correction) {
+        match &c.op {
+            CorrectionOp::MergeEntity { from, into } => self.merge(from, into),
+            CorrectionOp::ConfirmEntity { entity } => {
+                let id = self.canon(entity);
+                if let Some(e) = self.entities.get_mut(&id) {
+                    e.confirmed = true;
                 }
-                CorrectionOp::RetractEntity { entity } => {
-                    let id = self.canon(entity);
-                    self.entities.remove(&id);
-                }
-                _ => {}
             }
+            // Exactly the given id: never the entity it was merged into.
+            CorrectionOp::RetractEntity { entity } => {
+                self.entities.remove(entity);
+                self.created.remove(entity);
+                self.redirect.remove(entity);
+            }
+            CorrectionOp::RetractAlias { entity, alias } => {
+                let id = self.canon(entity);
+                let f = fold(alias);
+                if let Some(e) = self.entities.get_mut(&id) {
+                    e.aliases.retain(|a| fold(a) != f);
+                }
+            }
+            _ => {}
         }
     }
 

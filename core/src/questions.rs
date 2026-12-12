@@ -301,12 +301,16 @@ impl Batch {
         Batch { id: new_batch_id(), now, records: Vec::new(), entities: Vec::new() }
     }
     fn correct(&mut self, op: CorrectionOp) {
+        self.correct_resolving(op, None);
+    }
+    fn correct_resolving(&mut self, op: CorrectionOp, resolves: Option<Vec<Doubt>>) {
         self.records.push(Record::Correction(Correction {
             id: new_fact_id(),
             batch: self.id.clone(),
             op,
             source: CorrectionSource::Owner,
             status: Status::Confirmed,
+            resolves,
             at: self.now,
         }));
     }
@@ -350,11 +354,12 @@ pub fn answer(kb: &Kb, q: &Question, choice: &AnswerOption, now: DateTime<FixedO
     let w = world(kb)?;
     let mut b = Batch::new(now);
     let ambiguous = q.kind == Doubt::AmbiguousEntity;
+    let resolves = || Some(vec![q.kind]);
     let entity = |q: &Question| q.entity.clone().context("question has no entity");
     match choice {
         AnswerOption::Drop => q.facts.iter().for_each(|f| b.correct(CorrectionOp::Retract { fact: f.clone() })),
         AnswerOption::Yes | AnswerOption::KeepDate => {
-            q.facts.iter().for_each(|f| b.correct(CorrectionOp::Confirm { fact: f.clone() }));
+            q.facts.iter().for_each(|f| b.correct_resolving(CorrectionOp::Confirm { fact: f.clone() }, resolves()));
             match (&q.entity, &q.name) {
                 (Some(e), Some(name)) if ambiguous => b.entity(EntityOp::Alias { id: e.clone(), alias: name.clone() }),
                 (Some(e), _) if q.kind == Doubt::NewEntity => b.correct(CorrectionOp::ConfirmEntity { entity: e.clone() }),
@@ -372,7 +377,7 @@ pub fn answer(kb: &Kb, q: &Question, choice: &AnswerOption, now: DateTime<FixedO
             b.correct(CorrectionOp::ConfirmEntity { entity: new.clone() });
             for id in &q.facts {
                 if let Some(f) = w.st.facts.get(id) {
-                    b.correct(CorrectionOp::Replace { fact: id.clone(), with: swap_entity(&f.body, &old, &new), when: None });
+                    b.correct_resolving(CorrectionOp::Replace { fact: id.clone(), with: swap_entity(&f.body, &old, &new), when: None }, resolves());
                 }
             }
         }
@@ -381,7 +386,7 @@ pub fn answer(kb: &Kb, q: &Question, choice: &AnswerOption, now: DateTime<FixedO
             if ambiguous {
                 for id in &q.facts {
                     if let Some(f) = w.st.facts.get(id) {
-                        b.correct(CorrectionOp::Replace { fact: id.clone(), with: swap_entity(&f.body, &old, pick), when: None });
+                        b.correct_resolving(CorrectionOp::Replace { fact: id.clone(), with: swap_entity(&f.body, &old, pick), when: None }, resolves());
                     }
                 }
                 if let Some(name) = &q.name {
@@ -389,13 +394,13 @@ pub fn answer(kb: &Kb, q: &Question, choice: &AnswerOption, now: DateTime<FixedO
                 }
             } else {
                 b.correct(CorrectionOp::MergeEntity { from: old, into: pick.clone() });
-                q.facts.iter().for_each(|f| b.correct(CorrectionOp::Confirm { fact: f.clone() }));
+                q.facts.iter().for_each(|f| b.correct_resolving(CorrectionOp::Confirm { fact: f.clone() }, resolves()));
             }
         }
         AnswerOption::SetDate(when) => {
             for id in &q.facts {
                 if let Some(f) = w.st.facts.get(id) {
-                    b.correct(CorrectionOp::Replace { fact: id.clone(), with: f.body.clone(), when: Some(when.clone()) });
+                    b.correct_resolving(CorrectionOp::Replace { fact: id.clone(), with: f.body.clone(), when: Some(when.clone()) }, resolves());
                 }
             }
         }
@@ -485,15 +490,21 @@ pub fn undo_batch(kb: &Kb, batch: &BatchId, now: DateTime<FixedOffset>) -> Resul
         }
     }
     let mut created = Vec::new();
+    let mut touched = !b.records.is_empty();
     for e in w.k.entities.iter().filter(|e| e.batch == *batch) {
-        if let EntityOp::Create { id, .. } = &e.op {
-            if !created.contains(id) {
+        touched = true;
+        match &e.op {
+            EntityOp::Create { id, .. } if !created.contains(id) => {
                 created.push(id.clone());
                 b.correct(CorrectionOp::RetractEntity { entity: id.clone() });
             }
+            EntityOp::Alias { id, alias } => {
+                b.correct(CorrectionOp::RetractAlias { entity: id.clone(), alias: alias.clone() })
+            }
+            _ => {}
         }
     }
-    if b.records.is_empty() {
+    if !touched || b.records.is_empty() {
         bail!("no such batch, or nothing in it to undo: {batch}");
     }
     b.commit(kb, &format!("undo batch {batch}"))

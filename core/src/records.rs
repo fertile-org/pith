@@ -167,6 +167,8 @@ pub enum CorrectionOp {
     ConfirmEntity { entity: EntityId },
     /// Remove an entity: it no longer exists in the registry.
     RetractEntity { entity: EntityId },
+    /// Remove one alias from an entity.
+    RetractAlias { entity: EntityId, alias: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,6 +186,9 @@ pub struct Correction {
     pub op: CorrectionOp,
     pub source: CorrectionSource,
     pub status: Status,
+    /// Doubts an owner Confirm or Replace settles; None means all of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolves: Option<Vec<Doubt>>,
     pub at: DateTime<FixedOffset>,
 }
 

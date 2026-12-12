@@ -103,6 +103,7 @@ fn all_bodies_and_corrections_round_trip() {
         },
         source: CorrectionSource::Model { note: n, quote: "q".into() },
         status: Status::Unconfirmed,
+        resolves: None,
         at: t("2026-12-12T10:15:00+07:00"),
     });
     let back: Record = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
@@ -180,6 +181,7 @@ fn duplicate_drops_only_that_note_and_keeps_corrections() {
         op: CorrectionOp::ConfirmEntity { entity: EntityId::new("person/x") },
         source: CorrectionSource::Owner,
         status: Status::Confirmed,
+        resolves: None,
         at: t(at),
     };
     append_batch(

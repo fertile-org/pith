@@ -52,6 +52,7 @@ fn corr(id: &str, op: CorrectionOp, source: CorrectionSource, status: Status, se
         op,
         source,
         status,
+        resolves: None,
         at: ts(21, sec),
     })
 }

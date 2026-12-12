@@ -127,6 +127,7 @@ fn corrections_merge_and_confirm() {
         op,
         source: CorrectionSource::Owner,
         status: Status::Confirmed,
+        resolves: None,
         at: at(5),
     };
     r.apply_corrections(&[
@@ -148,6 +149,7 @@ fn retract_entity_removes_it() {
         op: CorrectionOp::RetractEntity { entity: gone.id.clone() },
         source: CorrectionSource::Owner,
         status: Status::Confirmed,
+        resolves: None,
         at: at(50),
     }]);
     assert!(r.get(&gone.id).is_none());
