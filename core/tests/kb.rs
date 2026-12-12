@@ -67,3 +67,22 @@ fn config_roundtrip() {
     c.save_to(&p).unwrap();
     assert_eq!(Config::load_from(&p).unwrap(), c);
 }
+
+#[test]
+fn owner_and_aliases_are_nfc_and_deduped() {
+    let d = tempfile::tempdir().unwrap();
+    let nfd = "Hu\u{031B}\u{0300}ng";
+    let kb = Kb::init(d.path(), nfd, &[nfd.to_string(), "H".to_string()]).unwrap();
+    let ents = std::fs::read_to_string(kb.facts_dir().join("entities.jsonl")).unwrap();
+    let rows: Vec<serde_json::Value> = ents.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(rows[0]["name"], "H\u{1eeb}ng");
+    let aliases: Vec<&str> = rows.iter().filter(|r| r["op"] == "alias").map(|r| r["alias"].as_str().unwrap()).collect();
+    assert_eq!(aliases, vec!["H\u{1eeb}ng", "H"]);
+}
+
+#[test]
+fn empty_owner_rejected() {
+    let d = tempfile::tempdir().unwrap();
+    assert!(Kb::init(d.path(), "  ", &[]).is_err());
+    assert!(!d.path().join("facts").exists());
+}

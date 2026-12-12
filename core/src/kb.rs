@@ -1,5 +1,6 @@
 //! A knowledge base folder: layout, device id, init/open.
 
+use crate::text::nfc;
 use crate::ids::{new_batch_id, new_device_id};
 use anyhow::{bail, Context, Result};
 use chrono::{Local, SecondsFormat};
@@ -18,6 +19,10 @@ pub struct Kb {
 
 impl Kb {
     pub fn init(root: &Path, owner: &str, aliases: &[String]) -> Result<Kb> {
+        let owner = nfc(owner.trim());
+        if owner.is_empty() {
+            bail!("owner name must not be empty");
+        }
         if root.join("facts").exists() || root.join("AGENTS.md").exists() || root.join(".pith").exists() {
             bail!("{} is already a knowledge base", root.display());
         }
@@ -29,7 +34,7 @@ impl Kb {
         fs::create_dir_all(kb.state_dir())?;
         fs::write(root.join(".gitignore"), ".pith/\n")?;
         fs::write(root.join("AGENTS.md"), AGENTS_TEMPLATE)?;
-        kb.write_owner(owner, aliases)?;
+        kb.write_owner(&owner, aliases)?;
         if !root.join(".git").exists() {
             crate::git::init(root)?;
         }
@@ -74,7 +79,9 @@ impl Kb {
             "batch": batch, "op": "create", "id": "person/me", "kind": "person",
             "name": owner, "status": "confirmed", "at": at,
         })];
-        for alias in std::iter::once(owner).chain(aliases.iter().map(String::as_str)) {
+        let mut seen = std::collections::HashSet::new();
+        let all = std::iter::once(owner.to_string()).chain(aliases.iter().map(|a| nfc(a.trim())));
+        for alias in all.filter(|a| !a.is_empty() && seen.insert(a.clone())) {
             lines.push(json!({
                 "batch": batch, "op": "alias", "id": "person/me",
                 "alias": alias, "status": "confirmed", "at": at,

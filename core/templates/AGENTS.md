@@ -13,13 +13,17 @@ Each device writes only under its own `inbox/<device>/` and `facts/<device>/`; r
 
 ## Fact types
 
-| Type | Meaning |
-| --- | --- |
-| `status` | Something is in a state (a ticket is blocked, a task is done) |
-| `decision` | A choice that was made, with who and why |
-| `commitment` | Someone promised to do something, possibly by a date |
-| `question` | Something asked that is still unanswered |
-| `info` | Any other durable detail worth remembering |
+| Type | Ops | Meaning |
+| --- | --- | --- |
+| `item` | `create`, `assign`, `status`, `due`, `link_project`, `comment` | Tickets, tasks, todos, plan steps |
+| `decision` | `make`, `reverse`, `supersede` | A choice that was made, and changes to it |
+| `shipped` | `record` | Something delivered (what, project, impact) |
+| `metric` | `record` | A named measurement (value, unit, as-of) |
+| `meeting` | `held` | A meeting (kind, attendees, date) |
+| `idea` | `log`, `status` | An idea, open/parked/done |
+| `note` | `keep` | Topic tags only; searchable, nothing else |
+
+People and projects are entities, not fact types. One note may yield several facts.
 
 Every fact carries a quote from the source note that supports it.
 
