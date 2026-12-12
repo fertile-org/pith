@@ -1,0 +1,156 @@
+//! Conflict rules. A conflict never rejects a fact; it marks it unconfirmed
+//! so the owner gets a one-tap question.
+
+use crate::ids::EntityId;
+use crate::inbox::Note;
+use crate::records::*;
+use crate::state::State;
+use crate::text::fold;
+use chrono::{Duration, NaiveDate};
+
+/// The KB owner; reporting status as them is normal.
+const ME: &str = "person/me";
+
+fn start_of(w: &When) -> NaiveDate {
+    match w {
+        When::Day(d) => *d,
+        When::Range { from, .. } => *from,
+    }
+}
+
+/// Effective date of the fact being checked.
+fn effective(f: &Fact, note: &Note) -> NaiveDate {
+    f.when.as_ref().map(start_of).unwrap_or_else(|| note.captured_at.date_naive())
+}
+
+/// Effective date of an already-filed fact.
+fn effective_existing(f: &Fact) -> NaiveDate {
+    f.when.as_ref().map(start_of).unwrap_or_else(|| f.at.date_naive())
+}
+
+fn name(id: &EntityId) -> String {
+    let s = id.to_string();
+    s.rsplit('/').next().unwrap_or(&s).to_string()
+}
+
+fn item_name(id: &EntityId) -> String {
+    name(id).to_uppercase()
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Field {
+    Owner,
+    Status,
+    Due,
+    Project,
+}
+
+fn field_of(body: &FactBody) -> Option<Field> {
+    match body {
+        FactBody::Item { op: ItemOp::Create, to: Some(_), .. } | FactBody::Item { op: ItemOp::Assign, .. } => {
+            Some(Field::Owner)
+        }
+        FactBody::Item { op: ItemOp::Status, .. } => Some(Field::Status),
+        FactBody::Item { op: ItemOp::Due, .. } => Some(Field::Due),
+        FactBody::Item { op: ItemOp::LinkProject, .. } => Some(Field::Project),
+        _ => None,
+    }
+}
+
+/// Human-readable reasons the fact conflicts with what is known; empty means none.
+pub fn check(fact: &Fact, note: &Note, state: &State, same_batch: &[Fact]) -> Vec<String> {
+    let mut reasons = Vec::new();
+    let date = effective(fact, note);
+    match &fact.body {
+        FactBody::Item { op, item, to, to_status, .. } => {
+            let st = state.items.get(item);
+            // Rule 1: done by someone who is not the owner.
+            if *op == ItemOp::Status && *to_status == Some(ItemStatus::Done) {
+                let me = EntityId::new(ME);
+                let actor = match (to, &fact.speaker) {
+                    (Some(t), _) => Some(t),
+                    (None, Some(s)) if *s != me => Some(s),
+                    _ => None,
+                };
+                if let (Some(owner), Some(actor)) = (st.and_then(|s| s.owner.as_ref()), actor) {
+                    if actor != owner {
+                        reasons.push(format!(
+                            "{} is owned by {}, but {} marked it done",
+                            item_name(item),
+                            name(owner),
+                            name(actor)
+                        ));
+                    }
+                }
+            }
+            // Rule 2: reassigned right after being assigned.
+            if *op == ItemOp::Assign {
+                if let (Some(b), Some(st)) = (to, st) {
+                    if let Some(a) = st.owner.as_ref().filter(|a| *a != b) {
+                        let recent = st
+                            .facts
+                            .iter()
+                            .filter_map(|id| state.facts.get(id))
+                            .filter(|f| matches!(&f.body, FactBody::Item { op: ItemOp::Create | ItemOp::Assign, item: i, to: Some(_), .. } if i == item))
+                            .map(effective_existing)
+                            .max()
+                            .is_some_and(|owned| owned >= date - Duration::days(1));
+                        let in_batch = same_batch.iter().any(|o| {
+                            matches!(&o.body, FactBody::Item { op: ItemOp::Assign, item: i, to: Some(t), .. } if i == item && t != b)
+                        });
+                        if recent || in_batch {
+                            reasons.push(format!(
+                                "{} was assigned to {} just before, now to {}",
+                                item_name(item),
+                                name(a),
+                                name(b)
+                            ));
+                        }
+                    }
+                }
+            }
+            // Rule 5: out of order.
+            if let (Some(field), Some(st)) = (field_of(&fact.body), st) {
+                let late = st.facts.iter().filter_map(|id| state.facts.get(id)).any(|e| {
+                    e.id != fact.id
+                        && field_of(&e.body) == Some(field)
+                        && effective_existing(e) > date
+                        && note.captured_at > e.at
+                });
+                if late {
+                    reasons.push(format!(
+                        "{} already has a later {} entry, but this note was written afterwards",
+                        item_name(item),
+                        match field {
+                            Field::Owner => "owner",
+                            Field::Status => "status",
+                            Field::Due => "due date",
+                            Field::Project => "project",
+                        }
+                    ));
+                }
+            }
+        }
+        // Rule 3: metric jump.
+        FactBody::Metric { name: mname, value, .. } => {
+            if let Some(m) = state.metrics.get(&fold(mname)) {
+                let latest = m.latest.0.abs();
+                if latest != 0.0 && (value.abs() > latest * 10.0 || value.abs() < latest * 0.1) {
+                    reasons.push(format!("{} is {}, but it was {} last time", mname, value, m.latest.0));
+                }
+            }
+        }
+        // Rule 4: reversed the day it was made.
+        FactBody::Decision { op: DecisionOp::Reverse | DecisionOp::Supersede, project, target, .. } => {
+            let row = match target {
+                Some(t) => state.decisions.iter().find(|d| d.facts.first() == Some(t)),
+                None => state.decisions.iter().rev().find(|d| d.in_force && d.project == *project),
+            };
+            if let Some(d) = row.filter(|d| d.when == date) {
+                reasons.push(format!("The decision \"{}\" was made on the same day it is now reversed", d.text));
+            }
+        }
+        _ => {}
+    }
+    reasons
+}
