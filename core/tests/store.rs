@@ -217,7 +217,7 @@ fn torn_trailing_line_skipped_but_bad_middle_line_errors() {
     let good = fs::read_to_string(&month).unwrap();
     fs::write(&month, format!("{good}{{\"kind\":\"fact\",\"id\":")).unwrap();
     assert_eq!(load(&kb).unwrap().records, vec![Record::Fact(f)]);
-    fs::write(&month, format!("{good}{{\"bad\n{good}")).unwrap();
+    fs::write(&month, format!("{good}not json\n{good}")).unwrap();
     let err = format!("{:#}", load(&kb).unwrap_err());
     assert!(err.contains("2026-12.jsonl:2"), "{err}");
 }
@@ -229,4 +229,58 @@ fn init_owner_loads_through_store() {
     let k = load(&kb).unwrap();
     assert_eq!(k.entities.len(), 3);
     assert!(k.records.is_empty() && k.filed.is_empty());
+}
+
+fn failed(note: &NoteId, batch: &BatchId, at: &str) -> FiledLine {
+    FiledLine {
+        note: note.clone(),
+        batch: batch.clone(),
+        outcome: Outcome::Failed { reason: "timeout".into(), attempts: 3 },
+        at: t(at),
+    }
+}
+
+#[test]
+fn failed_line_never_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    let kb = kb_for(dir.path(), "d_a");
+    let note = NoteId::new("n_20261212101500_aaaaaaaaaaaaa");
+    let a = new_batch_id();
+    append_batch(&kb, &a, &[], &[], &[failed(&note, &a, "2026-12-12T10:00:00+07:00")], t("2026-12-12T10:00:00+07:00")).unwrap();
+    let fb = write(&kb, &note, "2026-12-12T10:05:00+07:00");
+    let k = load(&kb).unwrap();
+    assert_eq!(k.records, vec![Record::Fact(fb.clone())]);
+    assert_eq!(k.filed.len(), 2, "failed history is kept");
+    assert!(k.filed.iter().any(|l| l.batch == fb.batch && l.outcome == Outcome::Filed));
+}
+
+#[test]
+fn no_facts_can_win_over_later_filed() {
+    let dir = tempfile::tempdir().unwrap();
+    let kb = kb_for(dir.path(), "d_a");
+    let note = NoteId::new("n_20261212101500_aaaaaaaaaaaaa");
+    let a = new_batch_id();
+    let nf = FiledLine { note: note.clone(), batch: a.clone(), outcome: Outcome::NoFacts, at: t("2026-12-12T10:00:00+07:00") };
+    append_batch(&kb, &a, &[], &[], &[nf], t("2026-12-12T10:00:00+07:00")).unwrap();
+    write(&kb, &note, "2026-12-12T10:05:00+07:00");
+    let k = load(&kb).unwrap();
+    assert!(k.records.is_empty());
+    assert_eq!(k.filed.len(), 1);
+    assert_eq!(k.filed[0].outcome, Outcome::NoFacts);
+}
+
+#[test]
+fn append_after_torn_tail_recovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let kb = kb_for(dir.path(), "d_a");
+    let n1 = NoteId::new("n_20261212101500_aaaaaaaaaaaaa");
+    let n2 = NoteId::new("n_20261212101600_bbbbbbbbbbbbb");
+    let f1 = write(&kb, &n1, "2026-12-12T10:00:00+07:00");
+    let month = dir.path().join("facts/d_a/2026-12.jsonl");
+    let mut s = fs::read_to_string(&month).unwrap();
+    s.push_str("{\"kind\":\"fact\",\"id\":");
+    fs::write(&month, s).unwrap();
+    let f2 = write(&kb, &n2, "2026-12-12T10:05:00+07:00");
+    let k = load(&kb).unwrap();
+    assert_eq!(k.records, vec![Record::Fact(f1), Record::Fact(f2)]);
 }

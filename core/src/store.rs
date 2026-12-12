@@ -4,14 +4,14 @@
 use crate::entities::EntityRecord;
 use crate::ids::{BatchId, NoteId};
 use crate::kb::Kb;
-use crate::records::{FiledLine, Record};
+use crate::records::{FiledLine, Outcome, Record};
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, FixedOffset};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 const ENTITIES: &str = "entities.jsonl";
@@ -42,9 +42,20 @@ fn append_lines<T: Serialize>(path: &Path, items: &[T]) -> Result<()> {
     }
     let mut f = OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(path)
         .with_context(|| format!("opening {}", path.display()))?;
+    // A torn tail must not swallow the first new line.
+    let len = f.metadata()?.len();
+    if len > 0 {
+        f.seek(SeekFrom::Start(len - 1))?;
+        let mut last = [0u8; 1];
+        f.read_exact(&mut last)?;
+        if last[0] != b'\n' {
+            buf.insert(0, '\n');
+        }
+    }
     f.write_all(buf.as_bytes())?;
     f.sync_all()?;
     Ok(())
@@ -109,7 +120,9 @@ fn read_jsonl<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
         }
         match serde_json::from_str::<T>(line) {
             Ok(v) => out.push(v),
-            Err(_) if i == lines.len() - 1 && !complete => {}
+            // A torn write (EOF mid-value) is skipped: at the tail, or anywhere
+            // once a later append repaired the tail with a newline.
+            Err(e) if e.is_eof() || (i == lines.len() - 1 && !complete) => {}
             Err(e) => bail!("{}:{}: {}", path.display(), i + 1, e),
         }
     }
@@ -134,6 +147,10 @@ fn sorted_dir(path: &Path) -> Result<Vec<PathBuf>> {
         .collect();
     v.sort();
     Ok(v)
+}
+
+fn is_failed(l: &FiledLine) -> bool {
+    matches!(l.outcome, Outcome::Failed { .. })
 }
 
 /// Read every device folder and apply the completeness and dedupe rules.
@@ -166,9 +183,10 @@ pub fn load(kb: &Kb) -> Result<Knowledge> {
         }
     }
 
-    // Per note, the complete batch with the earliest end marker wins.
+    // Per note, the complete batch with the earliest end marker wins; failed
+    // lines never take part.
     let mut winner: HashMap<NoteId, (DateTime<FixedOffset>, BatchId)> = HashMap::new();
-    for l in lines.iter().filter(|l| ends.contains_key(&l.batch)) {
+    for l in lines.iter().filter(|l| ends.contains_key(&l.batch) && !is_failed(l)) {
         let key = (ends[&l.batch], l.batch.clone());
         winner
             .entry(l.note.clone())
@@ -182,7 +200,7 @@ pub fn load(kb: &Kb) -> Result<Knowledge> {
     let keeps = |note: &NoteId, batch: &BatchId| winner.get(note).map_or(true, |w| &w.1 == batch);
 
     entities.retain(|e| ends.contains_key(&e.batch));
-    lines.retain(|l| ends.contains_key(&l.batch) && keeps(&l.note, &l.batch));
+    lines.retain(|l| ends.contains_key(&l.batch) && (is_failed(l) || keeps(&l.note, &l.batch)));
     records.retain(|r| match r {
         Record::Fact(f) => ends.contains_key(&f.batch) && keeps(&f.note, &f.batch),
         Record::Correction(c) => ends.contains_key(&c.batch),

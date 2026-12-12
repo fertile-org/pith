@@ -8,7 +8,7 @@ use chrono::{DateTime, FixedOffset};
 use fs4::FileExt;
 use regex::Regex;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::OnceLock;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,7 +60,18 @@ pub fn append(kb: &Kb, text: &str, now: DateTime<FixedOffset>) -> Result<Note> {
         .context("opening inbox lock")?;
     FileExt::lock(&lock).context("locking inbox")?;
     let result = (|| -> Result<()> {
-        let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
+        let mut f = OpenOptions::new().create(true).read(true).append(true).open(&path)?;
+        // A torn tail must not swallow the new header.
+        let len = f.metadata()?.len();
+        let mut entry = entry;
+        if len > 0 {
+            f.seek(SeekFrom::Start(len - 1))?;
+            let mut last = [0u8; 1];
+            f.read_exact(&mut last)?;
+            if last[0] != b'\n' {
+                entry.insert(0, '\n');
+            }
+        }
         f.write_all(entry.as_bytes())?;
         f.sync_data()?;
         Ok(())

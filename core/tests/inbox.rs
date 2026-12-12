@@ -116,3 +116,17 @@ fn incomplete_trailing_entry_is_skipped() {
     assert_eq!(all.len(), 1);
     assert_eq!(all[0].text, "whole");
 }
+
+#[test]
+fn append_after_torn_tail_is_not_swallowed() {
+    let (_d, kb) = kb();
+    append(&kb, "whole", now()).unwrap();
+    let f = kb.inbox_dir().join("2026-12-12.md");
+    let mut s = std::fs::read_to_string(&f).unwrap();
+    s.push_str("## 14:40:00+07:00 · n_20261212144000_abcdefghijklm\nhalf writt");
+    std::fs::write(&f, s).unwrap();
+    let n = append(&kb, "after", now()).unwrap();
+    let all = read_all(&kb).unwrap();
+    assert_eq!(all.len(), 2);
+    assert!(all.iter().any(|x| x.id == n.id && x.text == "after"));
+}
