@@ -29,6 +29,9 @@ enum Command {
     },
     /// Capture a note into the inbox (`-` reads stdin)
     Add { text: Option<String> },
+    /// Send a prompt to the configured model and print the JSON reply
+    #[command(hide = true)]
+    DebugModel { prompt: String },
 }
 
 fn open_kb(flag: Option<PathBuf>) -> Result<Kb> {
@@ -61,6 +64,18 @@ fn main() -> Result<()> {
             let kb = open_kb(cli.kb)?;
             let note = inbox::append(&kb, &text, chrono::Local::now().fixed_offset())?;
             println!("{}", note.id);
+        }
+        Command::DebugModel { prompt } => {
+            // Config is per-machine; a missing file means defaults.
+            let cfg = Config::load_from(&Config::path())?;
+            let model = pith_core::llm::model_from_config(&cfg)?;
+            let req = pith_core::llm::JsonRequest {
+                system: "Answer the user's request.".into(),
+                user: prompt,
+                schema: serde_json::json!({"type": "object"}),
+            };
+            let v = model.complete_json(&req)?;
+            println!("{}", serde_json::to_string_pretty(&v)?);
         }
     }
     Ok(())
