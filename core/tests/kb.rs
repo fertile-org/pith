@@ -1,0 +1,69 @@
+use pith_core::config::{Config, Provider};
+use pith_core::kb::Kb;
+
+#[test]
+fn init_creates_layout() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("kb");
+    let kb = Kb::init(&root, "Hung", &["Hùng".to_string()]).unwrap();
+    assert!(kb.inbox_dir().is_dir());
+    assert!(kb.facts_dir().is_dir());
+    assert!(kb.state_dir().is_dir());
+    assert!(root.join(".pith/device").is_file());
+    assert!(kb.device.starts_with("d_") && kb.device.len() == 15);
+    assert!(std::fs::read_to_string(root.join(".gitignore")).unwrap().contains(".pith/"));
+    assert!(root.join("AGENTS.md").is_file());
+    assert!(root.join(".git").exists());
+    let ents = std::fs::read_to_string(kb.facts_dir().join("entities.jsonl")).unwrap();
+    let rows: Vec<serde_json::Value> = ents.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(rows[0]["op"], "create");
+    assert_eq!(rows[0]["id"], "person/me");
+    assert_eq!(rows.iter().filter(|r| r["op"] == "alias").count(), 2);
+    let batch = rows[0]["batch"].as_str().unwrap();
+    assert!(rows.iter().all(|r| r["batch"] == batch));
+    let filed = std::fs::read_to_string(kb.facts_dir().join("filed.jsonl")).unwrap();
+    let end: serde_json::Value = serde_json::from_str(filed.lines().next().unwrap()).unwrap();
+    assert_eq!(end["kind"], "batch_end");
+    assert_eq!(end["batch"], batch);
+}
+
+#[test]
+fn open_reuses_device_id() {
+    let d = tempfile::tempdir().unwrap();
+    let kb = Kb::init(d.path(), "Hung", &[]).unwrap();
+    assert_eq!(Kb::open(d.path()).unwrap().device, kb.device);
+    assert_eq!(Kb::open(d.path()).unwrap().device, kb.device);
+}
+
+#[test]
+fn init_twice_fails() {
+    let d = tempfile::tempdir().unwrap();
+    Kb::init(d.path(), "Hung", &[]).unwrap();
+    assert!(Kb::init(d.path(), "Hung", &[]).is_err());
+}
+
+#[test]
+fn config_defaults_when_missing() {
+    let d = tempfile::tempdir().unwrap();
+    let c = Config::load_from(&d.path().join("nope.toml")).unwrap();
+    assert_eq!(c.batch_window_secs, 120);
+    assert_eq!(c.batch_max, 10);
+    assert!(c.day_first);
+    assert_eq!(c.bundle_budget_tokens, 30_000);
+    assert_eq!(c.provider, Provider::Connector { id: "claude-code".into(), model: None });
+}
+
+#[test]
+fn config_roundtrip() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("sub/config.toml");
+    let c = Config {
+        kb_path: Some(d.path().join("kb")),
+        provider: Provider::Anthropic { model: "m".into() },
+        batch_window_secs: 5,
+        day_first: false,
+        ..Config::default()
+    };
+    c.save_to(&p).unwrap();
+    assert_eq!(Config::load_from(&p).unwrap(), c);
+}

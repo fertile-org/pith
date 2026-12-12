@@ -56,3 +56,8 @@ pub fn new_fact_id() -> FactId {
 pub fn new_batch_id() -> BatchId {
     BatchId(format!("b_{}", random_suffix()))
 }
+
+/// Device id `d_<13 base32>`, created once per machine.
+pub fn new_device_id() -> String {
+    format!("d_{}", random_suffix())
+}

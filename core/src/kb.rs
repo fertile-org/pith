@@ -1,0 +1,110 @@
+//! A knowledge base folder: layout, device id, init/open.
+
+use crate::ids::{new_batch_id, new_device_id};
+use anyhow::{bail, Context, Result};
+use chrono::{Local, SecondsFormat};
+use serde_json::json;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+const AGENTS_TEMPLATE: &str = include_str!("../templates/AGENTS.md");
+
+#[derive(Debug, Clone)]
+pub struct Kb {
+    pub root: PathBuf,
+    pub device: String,
+}
+
+impl Kb {
+    pub fn init(root: &Path, owner: &str, aliases: &[String]) -> Result<Kb> {
+        if root.join("facts").exists() || root.join("AGENTS.md").exists() || root.join(".pith").exists() {
+            bail!("{} is already a knowledge base", root.display());
+        }
+        fs::create_dir_all(root)?;
+        let device = load_or_create_device(root)?;
+        let kb = Kb { root: root.to_path_buf(), device };
+        fs::create_dir_all(kb.inbox_dir())?;
+        fs::create_dir_all(kb.facts_dir())?;
+        fs::create_dir_all(kb.state_dir())?;
+        fs::write(root.join(".gitignore"), ".pith/\n")?;
+        fs::write(root.join("AGENTS.md"), AGENTS_TEMPLATE)?;
+        kb.write_owner(owner, aliases)?;
+        if !root.join(".git").exists() {
+            crate::git::init(root)?;
+        }
+        Ok(kb)
+    }
+
+    pub fn open(root: &Path) -> Result<Kb> {
+        if !root.join("facts").is_dir() {
+            bail!("{} is not a knowledge base (run `pith init`)", root.display());
+        }
+        let device = load_or_create_device(root)?;
+        let kb = Kb { root: root.to_path_buf(), device };
+        fs::create_dir_all(kb.inbox_dir())?;
+        fs::create_dir_all(kb.facts_dir())?;
+        Ok(kb)
+    }
+
+    pub fn inbox_root(&self) -> PathBuf {
+        self.root.join("inbox")
+    }
+    pub fn facts_root(&self) -> PathBuf {
+        self.root.join("facts")
+    }
+    pub fn inbox_dir(&self) -> PathBuf {
+        self.inbox_root().join(&self.device)
+    }
+    pub fn facts_dir(&self) -> PathBuf {
+        self.facts_root().join(&self.device)
+    }
+    pub fn state_dir(&self) -> PathBuf {
+        self.root.join("state")
+    }
+    pub fn pith_dir(&self) -> PathBuf {
+        self.root.join(".pith")
+    }
+
+    /// Interim: Task 4 replaces this with `store::append_batch`; same on-disk shape.
+    fn write_owner(&self, owner: &str, aliases: &[String]) -> Result<()> {
+        let batch = new_batch_id();
+        let at = Local::now().to_rfc3339_opts(SecondsFormat::Secs, false);
+        let mut lines = vec![json!({
+            "batch": batch, "op": "create", "id": "person/me", "kind": "person",
+            "name": owner, "status": "confirmed", "at": at,
+        })];
+        for alias in std::iter::once(owner).chain(aliases.iter().map(String::as_str)) {
+            lines.push(json!({
+                "batch": batch, "op": "alias", "id": "person/me",
+                "alias": alias, "status": "confirmed", "at": at,
+            }));
+        }
+        append_lines(&self.facts_dir().join("entities.jsonl"), &lines)?;
+        let end = json!({"kind": "batch_end", "batch": batch, "at": at});
+        append_lines(&self.facts_dir().join("filed.jsonl"), &[end])
+    }
+}
+
+fn append_lines(path: &Path, lines: &[serde_json::Value]) -> Result<()> {
+    let mut f = fs::OpenOptions::new().create(true).append(true).open(path)?;
+    for l in lines {
+        writeln!(f, "{l}")?;
+    }
+    f.sync_all()?;
+    Ok(())
+}
+
+fn load_or_create_device(root: &Path) -> Result<String> {
+    let path = root.join(".pith").join("device");
+    if let Ok(s) = fs::read_to_string(&path) {
+        let s = s.trim();
+        if !s.is_empty() {
+            return Ok(s.to_string());
+        }
+    }
+    fs::create_dir_all(root.join(".pith"))?;
+    let id = new_device_id();
+    fs::write(&path, format!("{id}\n")).with_context(|| format!("writing {}", path.display()))?;
+    Ok(id)
+}
