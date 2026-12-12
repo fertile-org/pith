@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ask — Pith</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <a class="brand" href="index.html">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#0E6E64" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3" fill="#0E6E64"/></svg>
+      <b>Pith</b><span class="mono">~/notes/work-kb</span>
+    </a>
+    <span class="spacer"></span>
+    <a class="btn" href="capture.html">Capture note <kbd>Ctrl Alt Space</kbd></a>
+    <span class="provider-dot">Claude Code · local</span>
+  </header>
+
+  <div class="body">
+    <nav class="sidenav" aria-label="Main">
+      <a href="ask.html" aria-current="page">Ask</a>
+      <a href="library.html">Library <span class="muted" style="font-size:12px">412</span></a>
+      <a href="changes.html">Changes <span class="chip chip-count">3 new</span></a>
+      <a href="settings.html">Settings</a>
+      <span class="label">RECENT</span>
+      <a class="sub" href="ask.html" style="color:var(--ink)">Team right now</a>
+      <a class="sub" href="deck.html">2026 review deck</a>
+      <a class="sub" href="ask.html">Mobile sync decisions</a>
+    </nav>
+
+    <section class="chat" aria-label="Conversation">
+      <div class="chat-log">
+        <div class="msg-user">What is each team member working on right now?</div>
+        <p>Four people have active work. I built the board from <b>state/people/</b> and checked each item against the latest inbox note.</p>
+        <div class="tool-call">
+          <b>Read 7 files</b>
+          <span class="mono muted" style="font-size:12px">state/people/*.md · inbox/2026-12-02 … 12-11</span>
+        </div>
+        <p>One flag: <b>Sam</b> has had no update on <b>ABC-221</b> for 34 days. It may be stale.</p>
+        <div style="display:flex;flex-wrap:wrap;gap:8px">
+          <button class="pill" type="button">Group by project</button>
+          <button class="pill" type="button">Only stale items</button>
+        </div>
+      </div>
+      <form class="composer" onsubmit="return false">
+        <label for="ask" class="sr-only">Ask your knowledge base</label>
+        <div class="composer-box">
+          <textarea id="ask" rows="2" placeholder="Ask anything, or refine the board…"></textarea>
+          <button class="btn btn-primary icon-btn" aria-label="Send"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>
+        </div>
+      </form>
+    </section>
+
+    <main class="main">
+      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:12px">
+        <div class="seg" role="group" aria-label="View">
+          <button type="button" aria-pressed="true">Board</button>
+          <button type="button" aria-pressed="false">Table</button>
+          <button type="button" aria-pressed="false">Source</button>
+        </div>
+        <span class="muted" style="font-size:12px">Version 2 of 2 · sandboxed HTML</span>
+        <span class="spacer"></span>
+        <button class="btn" type="button">Copy Markdown</button>
+        <button class="btn" type="button">Export ▾</button>
+      </div>
+
+      <!-- The answer pane. In the app this is a sandboxed iframe the agent writes. -->
+      <div class="card" style="flex:1;padding:24px;display:flex;flex-direction:column;gap:20px;border-radius:14px">
+        <div>
+          <h1 style="font-size:24px;letter-spacing:-.01em">Team right now</h1>
+          <p class="muted" style="margin-top:6px;font-size:13px">As of Sat 12 Dec 2026 · from 4 people files and 11 inbox notes</p>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px">
+          <div class="stat"><span>Active items</span><span>6</span></div>
+          <div class="stat"><span>Started this week</span><span>2</span></div>
+          <div class="stat"><span>Finished this week</span><span>1</span></div>
+          <div class="stat warn"><span>Stale (30+ days)</span><span>1</span></div>
+        </div>
+        <div class="table-wrap">
+          <table class="tbl">
+            <thead><tr>
+              <th scope="col" style="width:16%">Person</th>
+              <th scope="col" style="width:34%">Working on</th>
+              <th scope="col" style="width:14%">Since</th>
+              <th scope="col" style="width:14%">Status</th>
+              <th scope="col" style="width:22%">Source</th>
+            </tr></thead>
+            <tbody>
+              <tr>
+                <th scope="row">Alex</th>
+                <td>Auth migration<span class="sub">Finished ABC-XYZ on 1 Dec</span></td>
+                <td class="mono" style="font-size:12px">2026-12-02</td>
+                <td><span class="chip chip-ok">Active</span></td>
+                <td><a class="mono" style="font-size:12px" href="library.html">inbox/2026-12-02.md</a></td>
+              </tr>
+              <tr>
+                <th scope="row">Priya</th>
+                <td>Billing refactor<span class="sub">Pairing with Alex on review</span></td>
+                <td class="mono" style="font-size:12px">2026-11-18</td>
+                <td><span class="chip chip-ok">Active</span></td>
+                <td><a class="mono" style="font-size:12px" href="library.html">inbox/2026-11-18.md</a></td>
+              </tr>
+              <tr>
+                <th scope="row">Jordan</th>
+                <td>Events index rollout<span class="sub">Waiting on staging window</span></td>
+                <td class="mono" style="font-size:12px">2026-12-09</td>
+                <td><span class="chip chip-info">Blocked</span></td>
+                <td><a class="mono" style="font-size:12px" href="library.html">inbox/2026-12-09.md</a></td>
+              </tr>
+              <tr>
+                <th scope="row">Sam</th>
+                <td>ABC-221 export bug<span class="sub">No update since assignment</span></td>
+                <td class="mono" style="font-size:12px">2026-11-08</td>
+                <td><span class="chip chip-warn">Stale · 34d</span></td>
+                <td><a class="mono" style="font-size:12px" href="library.html">inbox/2026-11-08.md</a></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </main>
+  </div>
+</div>
+<script>
+  document.querySelectorAll('.seg').forEach((seg) => seg.addEventListener('click', (e) => {
+    const b = e.target.closest('button'); if (!b) return;
+    seg.querySelectorAll('button').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+  }));
+</script>
+</body>
+</html>

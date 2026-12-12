@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent changes — Pith</title>
+<link rel="stylesheet" href="styles.css">
+<style>
+  .commits { flex: 1 1 320px; max-width: 380px; min-width: 0; border-right: 1px solid var(--line); background: var(--surface); }
+  .commit { display: flex; flex-direction: column; gap: 6px; padding: 14px 20px; border-top: 1px solid var(--line-soft); border-left: 3px solid transparent; text-decoration: none; color: var(--ink); }
+  .commit[aria-current="true"] { border-left-color: var(--accent); background: #f2f8f6; }
+  .commit .meta { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); }
+  .commit .new { color: var(--warn); font-weight: 600; }
+  .commit.done { color: var(--muted); }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <a class="brand" href="index.html">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#0E6E64" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3" fill="#0E6E64"/></svg>
+      <b>Pith</b><span class="mono">~/notes/work-kb</span>
+    </a>
+    <span class="spacer"></span>
+    <span class="provider-dot">Claude Code · local</span>
+  </header>
+
+  <div class="body">
+    <nav class="sidenav" aria-label="Main">
+      <a href="ask.html">Ask</a>
+      <a href="library.html">Library <span class="muted" style="font-size:12px">412</span></a>
+      <a href="changes.html" aria-current="page">Changes <span class="chip chip-count">3 new</span></a>
+      <a href="settings.html">Settings</a>
+    </nav>
+
+    <section class="commits" aria-label="Change list">
+      <div style="padding:20px 20px 12px;display:flex;flex-direction:column;gap:4px">
+        <h1 style="font-size:20px">Agent changes</h1>
+        <p class="muted" style="font-size:13px">Each note the agent files is one git commit.</p>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px;padding:0 20px 12px">
+        <button class="pill" type="button" aria-pressed="true">Needs review · 3</button>
+        <button class="pill" type="button" aria-pressed="false">All</button>
+        <button class="pill warn" type="button" aria-pressed="false">Lint flags · 2</button>
+      </div>
+      <a class="commit" href="#diff" aria-current="true">
+        <span class="meta"><span class="mono">a41f9c2 · 14:32</span><span class="new">New</span></span>
+        <span style="font-weight:500">“Assigned ticket ABC-XYZ to Alex”</span>
+        <span class="muted" style="font-size:12px">2 files · +6 −1</span>
+      </a>
+      <a class="commit" href="#diff">
+        <span class="meta"><span class="mono">7c02e1d · 11:05</span><span class="new">New</span></span>
+        <span style="font-weight:500">“Decided to hold mobile sync until Q2”</span>
+        <span class="muted" style="font-size:12px">1 file · +4</span>
+      </a>
+      <a class="commit" href="#diff">
+        <span class="meta"><span class="mono">e93b770 · 09:41</span><span class="new">New</span></span>
+        <span style="font-weight:500">“Cut API latency 40% with the events index”</span>
+        <span class="muted" style="font-size:12px">2 files · +5 −0</span>
+      </a>
+      <a class="commit done" href="#diff">
+        <span class="meta"><span class="mono">51d0a8e · Fri</span><span>Reviewed</span></span>
+        <span>“Alex finished ABC-118”</span>
+      </a>
+      <a class="commit done" href="#diff">
+        <span class="meta"><span class="mono">0be44f1 · Fri</span><span style="text-decoration:line-through">Undone</span></span>
+        <span>“Priya out Thursday”: misread as a task</span>
+      </a>
+    </section>
+
+    <main class="main" id="diff">
+      <div class="card" style="display:flex;flex-wrap:wrap;align-items:flex-start;gap:16px;padding:18px 20px">
+        <div style="flex:1 1 320px;display:flex;flex-direction:column;gap:6px">
+          <span class="muted" style="font-size:12px">From note in <a class="mono" href="library.html">inbox/2026-12-12.md</a> at 14:32</span>
+          <span style="font-size:18px;font-weight:600">Assigned ticket ABC-XYZ to Alex</span>
+          <span class="muted" style="font-size:13px;line-height:1.5">Agent: set Alex as owner of ABC-XYZ, status <b>in progress</b> since 2026-12-12, and added it to Alex's current tasks.</span>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:8px">
+          <button class="btn btn-lg" type="button">Edit file</button>
+          <button class="btn btn-lg btn-danger" type="button" id="undo"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M9 14L4 9l5-5"/><path d="M4 9h11a5 5 0 010 10h-3"/></svg>Undo change</button>
+          <button class="btn btn-lg btn-primary" type="button">Looks right</button>
+        </div>
+      </div>
+
+      <div class="card" style="overflow:hidden">
+        <div class="card-head"><span class="mono" style="font-weight:500">state/tickets/ABC-XYZ.md</span><span class="muted">+3 −1</span></div>
+        <div class="diff">
+          <div class="ln">title: CSV export drops unicode</div>
+          <div class="ln del">owner: unassigned</div>
+          <div class="ln add">owner: [[people/alex]]</div>
+          <div class="ln add">status: in-progress  since: 2026-12-12</div>
+          <div class="ln add">- 2026-12-12 assigned to Alex ([note](../../inbox/2026-12-12.md#1432))</div>
+        </div>
+      </div>
+
+      <div class="card" style="overflow:hidden">
+        <div class="card-head"><span class="mono" style="font-weight:500">state/people/alex.md</span><span class="muted">+3 −0</span></div>
+        <div class="diff">
+          <div class="ln">## Current</div>
+          <div class="ln">- Auth migration (since 2026-12-02)</div>
+          <div class="ln add">- ABC-XYZ CSV export bug (since 2026-12-12)</div>
+          <div class="ln">## History</div>
+          <div class="ln add">- 2026-12-12 picked up [[tickets/ABC-XYZ]]</div>
+        </div>
+      </div>
+
+      <div class="note-warn">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#7A4E00" stroke-width="2" aria-hidden="true" style="flex:none;margin-top:1px"><path d="M12 3l9 16H3z"/><path d="M12 10v4M12 17v.5"/></svg>
+        <span><b>Lint:</b> Alex now has 2 active items. Earlier you noted “Alex is heads-down on auth until January”. Keep both?</span>
+      </div>
+    </main>
+  </div>
+</div>
+
+<div id="undoDialog" hidden>
+  <div class="scrim"></div>
+  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="undoTitle">
+    <h2 id="undoTitle" style="font-size:16px">Undo this change?</h2>
+    <p class="muted" style="font-size:13px;line-height:1.5">Pith reverts commit <span class="mono">a41f9c2</span> in <span class="mono">state/</span>. Your note stays in the inbox, and you can file it again later.</p>
+    <div style="display:flex;justify-content:flex-end;gap:8px">
+      <button class="btn" type="button" data-close>Cancel</button>
+      <button class="btn btn-danger" type="button" data-close>Undo change</button>
+    </div>
+  </div>
+</div>
+<script>
+  const dlg = document.getElementById('undoDialog');
+  document.getElementById('undo').addEventListener('click', () => { dlg.hidden = false; });
+  dlg.addEventListener('click', (e) => { if (e.target.matches('[data-close], .scrim')) dlg.hidden = true; });
+  document.querySelectorAll('.commit').forEach((c) => c.addEventListener('click', () => {
+    document.querySelectorAll('.commit').forEach((x) => x.setAttribute('aria-current', String(x === c)));
+  }));
+</script>
+</body>
+</html>

@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Year-end review deck — Pith</title>
+<link rel="stylesheet" href="styles.css">
+<style>
+  .slide { width: 100%; max-width: 960px; aspect-ratio: 16 / 9; align-self: center; border-radius: 12px; background: #141f1d; color: #f3f1ea; box-shadow: 0 12px 32px rgba(28,27,24,.12); padding: 6%; display: flex; flex-direction: column; justify-content: space-between; container-type: inline-size; }
+  .slide h1 { font-size: clamp(22px, 4.6cqi, 44px); line-height: 1.1; letter-spacing: -.02em; max-width: 80%; }
+  .slide .kicker { font-size: 13px; font-weight: 600; letter-spacing: .1em; color: #7fd1c4; }
+  .slide .points { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 24px; }
+  .slide .points div { display: flex; flex-direction: column; gap: 6px; border-top: 1px solid #3a4a47; padding-top: 12px; }
+  .slide .points b { font-size: 15px; }
+  .slide .points span { font-size: 13px; color: #b9c4c1; line-height: 1.45; }
+  .slide .src { font-family: var(--mono); font-size: 11px; color: #8a9895; }
+  .thumbs { display: flex; gap: 12px; overflow-x: auto; padding: 4px; align-self: center; max-width: 960px; width: 100%; }
+  .thumb { flex: 0 0 140px; aspect-ratio: 16 / 9; border-radius: 6px; background: var(--surface); border: 1px solid var(--line); padding: 10px; font-size: 10px; font-weight: 600; text-align: left; cursor: pointer; }
+  .thumb[aria-current="true"] { background: #141f1d; color: #f3f1ea; outline: 2px solid var(--accent); outline-offset: 2px; border-color: transparent; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <a class="brand" href="index.html">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#0E6E64" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3" fill="#0E6E64"/></svg>
+      <b>Pith</b><span class="mono">~/notes/work-kb</span>
+    </a>
+    <span class="spacer"></span>
+    <span class="provider-dot">Claude Code · local</span>
+  </header>
+
+  <div class="body">
+    <section class="chat" aria-label="Conversation" style="max-width:420px">
+      <div style="padding:14px 20px;border-bottom:1px solid var(--line-soft);display:flex;align-items:center;gap:10px">
+        <a href="ask.html" class="btn icon-btn" aria-label="Back to Ask" style="border:0"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg></a>
+        <b>2026 review deck</b>
+      </div>
+      <div class="chat-log" style="padding:20px">
+        <div class="msg-user">I need to write my performance review for this year. Draft a slide deck from everything I shipped and led.</div>
+        <p>Drafted 9 slides from <b>accomplishments/2026.md</b> and 38 dated notes, grouped into three themes. Every claim links to its note.</p>
+        <div class="msg-user">Cut it to 6 slides and lead with the latency win.</div>
+        <p>Done: 6 slides, performance first. I merged “Team &amp; process” into one slide.</p>
+      </div>
+      <form class="composer" onsubmit="return false">
+        <label for="ask2" class="sr-only">Refine the deck</label>
+        <div class="composer-box" style="align-items:center">
+          <input id="ask2" placeholder="Refine the deck…">
+          <button class="btn btn-primary icon-btn" aria-label="Send"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>
+        </div>
+      </form>
+    </section>
+
+    <main class="main">
+      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px">
+        <b style="font-size:13px">Slides</b>
+        <span class="muted" style="font-size:12px">Version 2 · slide 1 of 6</span>
+        <span class="spacer"></span>
+        <button class="btn" type="button">Present</button>
+        <button class="btn" type="button">HTML</button>
+        <button class="btn" type="button">PDF</button>
+        <button class="btn btn-primary" type="button">Export .pptx</button>
+      </div>
+
+      <div class="slide">
+        <div style="display:flex;flex-direction:column;gap:14px">
+          <span class="kicker">01 · PERFORMANCE</span>
+          <h1>API latency down 40% with one index change</h1>
+        </div>
+        <div class="points">
+          <div><b>Found it</b><span>Traced slow reads to the <code class="mono">events</code> table</span></div>
+          <div><b>Shipped it</b><span>Index migration, PR 912</span></div>
+          <div><b>Led the rollout</b><span>Paired with Jordan on staging</span></div>
+        </div>
+        <span class="src">Sources: inbox/2026-12-12.md · inbox/2026-12-09.md · accomplishments/2026.md</span>
+      </div>
+
+      <div class="thumbs" role="group" aria-label="Slides">
+        <button class="thumb" type="button" aria-current="true">1 · Latency −40%</button>
+        <button class="thumb" type="button">2 · Auth migration</button>
+        <button class="thumb" type="button">3 · Billing refactor</button>
+        <button class="thumb" type="button">4 · Decisions led</button>
+        <button class="thumb" type="button">5 · Team &amp; process</button>
+        <button class="thumb" type="button">6 · Next year</button>
+      </div>
+    </main>
+  </div>
+</div>
+</body>
+</html>

@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Library — Pith</title>
+<link rel="stylesheet" href="styles.css">
+<style>
+  .tree { display: flex; flex-direction: column; gap: 2px; font-family: var(--mono); font-size: 12.5px; }
+  .tree span { padding: 6px 12px; border-radius: 6px; }
+  .tree .in { padding-left: 28px; }
+  .ledger-row { display: flex; gap: 16px; padding: 16px 18px; border-top: 1px solid var(--line-soft); }
+  .ledger-row:first-child { border-top: 0; }
+  .ledger-row time { font-family: var(--mono); font-size: 12px; color: var(--muted); padding-top: 2px; }
+  .ledger-row .text { font-size: 15px; }
+  .tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .preview { flex: 1 1 360px; max-width: 460px; min-width: 0; border-left: 1px solid var(--line); background: var(--surface); padding: 24px; display: flex; flex-direction: column; gap: 16px; }
+  .task { display: flex; justify-content: space-between; gap: 12px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; }
+  .hist { display: flex; gap: 12px; font-size: 13px; line-height: 1.45; }
+  .hist .mono { font-size: 12px; color: var(--muted); flex: none; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <a class="brand" href="index.html">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#0E6E64" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3" fill="#0E6E64"/></svg>
+      <b>Pith</b><span class="mono">~/notes/work-kb</span>
+    </a>
+    <span class="spacer"></span>
+    <label for="find" class="sr-only">Search notes</label>
+    <input id="find" class="field" type="search" placeholder="Search notes and state…" style="flex:0 1 320px">
+  </header>
+
+  <div class="body">
+    <nav class="sidenav" aria-label="Main">
+      <a href="ask.html">Ask</a>
+      <a href="library.html" aria-current="page">Library <span style="font-size:12px">412</span></a>
+      <a href="changes.html">Changes <span class="chip chip-count">3 new</span></a>
+      <a href="settings.html">Settings</a>
+      <span class="label">FILES</span>
+      <div class="tree">
+        <span style="background:#eceae3;font-weight:500">▾ inbox/</span>
+        <span class="in" style="color:var(--accent-ink);font-weight:500">2026-12-12.md</span>
+        <span class="in muted">2026-12-11.md</span>
+        <span class="in muted">2026-12-10.md</span>
+        <span>▾ state/</span>
+        <span class="in">people/ <span class="muted" style="padding:0">4</span></span>
+        <span class="in">projects/ <span class="muted" style="padding:0">6</span></span>
+        <span class="in">tickets/ <span class="muted" style="padding:0">31</span></span>
+        <span class="in">accomplishments/</span>
+        <span>index.md</span>
+        <span>AGENTS.md</span>
+      </div>
+    </nav>
+
+    <section aria-label="Inbox ledger" style="flex:1 1 420px;min-width:0;padding:24px;display:flex;flex-direction:column;gap:16px">
+      <div style="display:flex;flex-wrap:wrap;align-items:baseline;gap:12px">
+        <h1 style="font-size:22px">Saturday 12 December</h1>
+        <span class="mono muted" style="font-size:12px">inbox/2026-12-12.md · append-only</span>
+      </div>
+      <div style="display:flex;gap:10px;align-items:center;padding:10px 12px;border:1px dashed var(--line-strong);border-radius:10px;font-size:13px" class="muted">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 018 0v3"/></svg>
+        The agent never edits or deletes raw notes. It only files them into state.
+      </div>
+
+      <div class="card">
+        <div class="ledger-row"><time datetime="2026-12-12T14:32">14:32</time><div>
+          <div class="text">Assigned ticket ABC-XYZ to Alex</div>
+          <div class="tags"><span class="tag">→ tickets/ABC-XYZ</span><span class="tag">→ people/alex</span><a class="tag" href="changes.html" style="background:var(--warn-soft);color:var(--warn);text-decoration:none">needs review</a></div>
+        </div></div>
+        <div class="ledger-row"><time datetime="2026-12-12T11:05">11:05</time><div>
+          <div class="text">Decided to hold off on mobile sync until Q2 because of support load.</div>
+          <div class="tags"><span class="tag">→ projects/mobile-sync · decision</span></div>
+        </div></div>
+        <div class="ledger-row"><time datetime="2026-12-12T09:41">09:41</time><div>
+          <div class="text">Cut API latency by 40% after switching the index on <code class="tag">events</code>.</div>
+          <div class="tags"><span class="tag">→ accomplishments/2026</span><span class="tag">→ projects/api-perf</span></div>
+        </div></div>
+        <div class="ledger-row"><time datetime="2026-12-12T08:50">08:50</time><div>
+          <div class="text">https://github.com/acme/api/pull/912 <span class="muted">— index migration PR</span></div>
+          <div class="tags"><span class="tag">link</span><span class="tag">→ projects/api-perf</span></div>
+        </div></div>
+      </div>
+    </section>
+
+    <aside class="preview" aria-label="State file preview">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+        <span class="mono" style="font-size:12.5px;font-weight:500">state/people/alex.md</span>
+        <button class="btn btn-sm" type="button">Open in editor</button>
+      </div>
+      <h2 style="font-size:22px">Alex</h2>
+      <div style="display:flex;flex-direction:column;gap:8px">
+        <span class="eyebrow">CURRENT</span>
+        <div class="task"><span>Auth migration</span><span class="mono muted" style="font-size:12px">since 12-02</span></div>
+        <div class="task" style="border-color:var(--warn-line);background:#fffaee"><span>ABC-XYZ CSV export bug</span><span class="mono" style="font-size:12px;color:var(--warn)">since 12-12</span></div>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:10px">
+        <span class="eyebrow">HISTORY</span>
+        <div class="hist"><span class="mono">12-12</span><span>Picked up ABC-XYZ</span></div>
+        <div class="hist"><span class="mono">12-02</span><span>Started auth migration</span></div>
+        <div class="hist"><span class="mono">12-01</span><span>Finished ABC-118, moved to auth</span></div>
+        <div class="hist"><span class="mono">11-14</span><span>1:1 — wants more backend ownership</span></div>
+      </div>
+      <div class="muted" style="margin-top:auto;padding-top:12px;border-top:1px solid var(--line-soft);font-size:12px">Last changed by agent · commit <span class="mono">a41f9c2</span> · <a href="changes.html">Review</a></div>
+    </aside>
+  </div>
+</div>
+</body>
+</html>

@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pith — UI screens</title>
+<link rel="stylesheet" href="styles.css">
+<style>
+  .wrap { max-width: 960px; margin: 0 auto; padding: 48px 24px; display: flex; flex-direction: column; gap: 28px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 14px; }
+  .screen { display: flex; flex-direction: column; gap: 6px; padding: 18px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); text-decoration: none; color: var(--ink); }
+  .screen:hover { border-color: var(--accent); }
+  .screen b { font-size: 15px; }
+  .screen span { color: var(--muted); font-size: 13px; line-height: 1.5; }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div style="display:flex;flex-direction:column;gap:8px">
+      <span class="brand"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#0E6E64" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3" fill="#0E6E64"/></svg><b>Pith</b></span>
+      <h1 style="font-size:28px;letter-spacing:-.01em">Send a quick note, ask anything.</h1>
+      <p class="muted" style="line-height:1.5">Static HTML mockups of the v1 screens. Plain files, no build step: open any of them in a browser.</p>
+    </div>
+    <div class="grid">
+      <a class="screen" href="ask.html"><b>1 · Ask</b><span>Conversation on the left, rich answer on the right: a live status board with sources.</span></a>
+      <a class="screen" href="capture.html"><b>2 · Quick capture</b><span>The global-hotkey box. Type, press Enter, it closes. Works in this mockup.</span></a>
+      <a class="screen" href="changes.html"><b>3 · Agent changes</b><span>Every filed note is a git commit. Review the diff, undo in one click.</span></a>
+      <a class="screen" href="library.html"><b>4 · Library</b><span>Append-only inbox ledger, where each note was filed, and state file previews.</span></a>
+      <a class="screen" href="deck.html"><b>5 · Review deck</b><span>A slide-deck answer with citations and export to HTML, PDF and .pptx.</span></a>
+      <a class="screen" href="settings.html"><b>6 · Settings</b><span>Connectors (shared with Coppice), API keys, and knowledge base options.</span></a>
+    </div>
+  </div>
+</body>
+</html>

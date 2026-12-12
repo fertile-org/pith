@@ -1,0 +1,351 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Settings — Pith</title>
+<link rel="stylesheet" href="styles.css">
+<style>
+  /* Connector list: same structure as Coppice's ConnectorsTab / ConnectorRow / ConnectorDetails. */
+  .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); }
+  .tabs a { padding: 10px 14px; text-decoration: none; color: var(--muted); border-bottom: 2px solid transparent; margin-bottom: -1px; font-weight: 500; }
+  .tabs a[aria-current="page"] { color: var(--ink); border-bottom-color: var(--accent); }
+  .conn-list { list-style: none; margin: 0; padding: 0; overflow: hidden; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+  .conn-row { display: flex; align-items: center; gap: 12px; height: 56px; padding: 0 14px; border-top: 1px solid var(--line); }
+  .conn-row:first-child { border-top: 0; }
+  .conn-row:hover { background: #f2f8f6; }
+  .conn-row.selected { background: var(--accent-soft); }
+  .conn-open { display: flex; flex: 1; min-width: 0; align-items: center; gap: 12px; border: 0; background: transparent; padding: 0; text-align: left; cursor: pointer; border-radius: 4px; }
+  .conn-open:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .conn-name { display: flex; align-items: center; gap: 8px; }
+  .conn-name b { font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .conn-name .mono { font-size: 12px; color: var(--muted); flex: none; }
+  .conn-line { display: block; margin-top: 2px; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .conn-meta { flex: none; font-size: 12px; color: var(--muted); text-align: right; }
+  .tone-muted { color: var(--muted); } .tone-warning { color: var(--warn); } .tone-danger { color: var(--danger); } .tone-info { color: var(--info); }
+  .t-success { color: var(--success); } .t-warning { color: var(--warn); } .t-danger { color: var(--danger); }
+  .dl { margin: 12px 0 0; display: flex; flex-direction: column; gap: 8px; font-size: 12px; }
+  .dl > div { display: flex; gap: 12px; }
+  .dl dt { width: 96px; flex: none; color: var(--muted); }
+  .dl dd { margin: 0; min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }
+  .help { margin-top: 12px; padding: 8px 12px; border: 1px solid var(--warn-line); border-radius: 8px; background: #fffaee; font-size: 12px; color: var(--muted); display: flex; flex-direction: column; gap: 4px; }
+  .cmd { display: flex; align-items: center; gap: 8px; padding: 8px 8px 8px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-sunk); font-family: var(--mono); font-size: 13px; }
+  .key-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
+  .key-card { display: flex; flex-direction: column; gap: 8px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+  @media (max-width: 640px) { .conn-meta { display: none; } }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <a class="brand" href="index.html">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#0E6E64" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3" fill="#0E6E64"/></svg>
+      <b>Pith</b><span class="mono">~/notes/work-kb</span>
+    </a>
+  </header>
+
+  <div class="body">
+    <nav class="sidenav" aria-label="Main">
+      <a href="ask.html">Ask</a>
+      <a href="library.html">Library <span class="muted" style="font-size:12px">412</span></a>
+      <a href="changes.html">Changes <span class="chip chip-count">3 new</span></a>
+      <a href="settings.html" aria-current="page">Settings</a>
+    </nav>
+
+    <main class="main" style="padding:28px 24px;align-items:center">
+      <div style="width:100%;max-width:880px;display:flex;flex-direction:column;gap:20px">
+        <h1 style="font-size:24px">Settings</h1>
+        <nav class="tabs" aria-label="Settings sections">
+          <a href="#connectors" aria-current="page">Connectors</a>
+          <a href="#api-keys">API keys</a>
+          <a href="#kb">Knowledge base</a>
+        </nav>
+
+        <!-- ===== Connectors (shared with Coppice: coppice-connectors crate) ===== -->
+        <section id="connectors" style="display:flex;flex-direction:column;gap:16px">
+          <p class="muted" style="max-width:640px;line-height:1.5">Each connector runs a CLI installed and logged in on this machine. Run check re-probes the CLI locally; Test connection runs a short agent run against your notes folder.</p>
+
+          <div style="display:flex;flex-wrap:wrap;align-items:center;gap:12px;padding:14px 16px" class="card">
+            <label for="useFor" style="font-weight:600">Pith uses</label>
+            <select id="useFor" class="field" style="min-width:200px"></select>
+            <span class="muted" style="font-size:12px">to file new notes and answer questions. Only enabled connectors are listed.</span>
+          </div>
+
+          <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px">
+            <input id="search" type="search" class="field" aria-label="Search connectors" placeholder="Search connectors" style="flex:1 1 220px;min-width:0">
+            <div id="filters" style="display:flex;flex-wrap:wrap;gap:6px"></div>
+          </div>
+          <ul class="conn-list" id="list"></ul>
+          <p id="empty" class="card muted" style="padding:32px 16px;text-align:center" hidden>No connectors match.</p>
+        </section>
+
+        <!-- ===== API keys (Pith only; not part of the shared connector library yet) ===== -->
+        <section id="api-keys" style="display:flex;flex-direction:column;gap:12px;margin-top:12px">
+          <h2 style="font-size:18px">API keys</h2>
+          <p class="muted" style="line-height:1.5">Or skip the CLI and call a model directly. Keys stay in your OS keychain.</p>
+          <div class="key-grid">
+            <div class="key-card"><b>Anthropic</b><span class="mono muted" style="font-size:12px">sk-ant-••••3f2a</span><button class="btn btn-sm" type="button" style="align-self:flex-start">Replace key</button></div>
+            <div class="key-card"><b>OpenAI-compatible</b><span class="muted" style="font-size:12px">Base URL and key</span><button class="btn btn-sm" type="button" style="align-self:flex-start">Add</button></div>
+            <div class="key-card"><b>Ollama</b><span class="mono muted" style="font-size:12px">localhost:11434</span><button class="btn btn-sm" type="button" style="align-self:flex-start">Test</button></div>
+          </div>
+        </section>
+
+        <!-- ===== Knowledge base ===== -->
+        <section id="kb" style="display:flex;flex-direction:column;gap:12px;margin-top:12px">
+          <h2 style="font-size:18px">Knowledge base</h2>
+          <div class="card" style="display:flex;flex-wrap:wrap;align-items:center;gap:12px;padding:14px 16px">
+            <span style="flex:1 1 240px;display:flex;flex-direction:column;gap:2px"><b>Folder</b><span class="mono muted" style="font-size:12px">~/notes/work-kb · git, 412 commits</span></span>
+            <button class="btn" type="button">Edit AGENTS.md</button>
+            <button class="btn" type="button">Change</button>
+          </div>
+          <fieldset class="card" style="margin:0;padding:14px 16px;display:flex;flex-wrap:wrap;gap:8px 24px;align-items:center">
+            <legend style="padding:0 4px;font-weight:600">File new notes into state</legend>
+            <label style="display:flex;align-items:center;gap:8px;min-height:40px"><input type="radio" name="ing" checked style="width:18px;height:18px;accent-color:var(--accent)">Right away</label>
+            <label style="display:flex;align-items:center;gap:8px;min-height:40px"><input type="radio" name="ing" style="width:18px;height:18px;accent-color:var(--accent)">Every 10 minutes</label>
+            <label style="display:flex;align-items:center;gap:8px;min-height:40px"><input type="radio" name="ing" style="width:18px;height:18px;accent-color:var(--accent)">Only when I ask</label>
+            <label style="display:flex;align-items:center;gap:8px;min-height:40px;margin-left:auto"><input type="checkbox" checked style="width:18px;height:18px;accent-color:var(--accent)">Weekly lint pass</label>
+          </fieldset>
+        </section>
+      </div>
+    </main>
+  </div>
+</div>
+
+<!-- Connector details drawer (Coppice: RepoDrawer + ConnectorDetails) -->
+<div id="drawer" hidden>
+  <div class="scrim" data-close></div>
+  <aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="drawerTitle">
+    <div class="drawer-head">
+      <h2 id="drawerTitle" style="font-size:16px"></h2>
+      <button class="btn icon-btn" type="button" data-close aria-label="Close" style="border:0"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+    </div>
+    <div class="drawer-body" id="drawerBody"></div>
+  </aside>
+</div>
+
+<!-- Turn-off confirm (Coppice: ConnectorRow dialog) -->
+<div id="confirm" hidden>
+  <div class="scrim" data-cancel></div>
+  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="confirmText">
+    <p id="confirmText" style="line-height:1.5"></p>
+    <div style="display:flex;justify-content:flex-end;gap:8px">
+      <button class="btn" type="button" data-cancel>Cancel</button>
+      <button class="btn btn-danger" type="button" id="confirmOff">Turn off</button>
+    </div>
+  </div>
+</div>
+
+<!-- Sign-in help (Coppice: SignInHelpDialog) -->
+<div id="signin" hidden>
+  <div class="scrim" data-close></div>
+  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="signinTitle">
+    <h2 id="signinTitle" style="font-size:16px"></h2>
+    <p id="signinBody" class="muted" style="font-size:13px;line-height:1.5"></p>
+    <div class="cmd"><span id="signinCmd" style="flex:1"></span><button class="btn btn-sm" type="button" id="copyCmd">Copy</button></div>
+    <p id="signinStatus" style="font-size:13px" aria-live="polite"></p>
+    <div style="display:flex;justify-content:flex-end;gap:8px">
+      <button class="btn" type="button" data-close>Close</button>
+      <button class="btn btn-primary" type="button" id="checkAgain">Check again</button>
+    </div>
+  </div>
+</div>
+
+<script>
+// Sample data in the shape of Coppice's ConnectorStatus. Names, ids, docs URLs,
+// auth hints and sign-in commands come from connectors/src/lib.rs.
+const connectors = [
+  { id: 'cursor', displayName: 'Cursor', enabled: true, readiness: 'found_not_signed_in', probedAt: '4 min ago',
+    cli: { found: true, path: '/home/me/.local/bin/cursor-agent', probe: { status: 'ok', detail: '2026.10.22-27dcf5f' } },
+    auth: { status: 'not_found', envSet: [], pathsFound: [] }, authHint: 'cursor-agent login (copy URL)',
+    docsUrl: 'https://cursor.com/docs/cli/installation', signIn: 'cursor-agent login', inUse: false, lastRun: null, lastCheck: null },
+  { id: 'claude-code', displayName: 'Claude Code', enabled: true, readiness: 'ready', probedAt: '4 min ago',
+    cli: { found: true, path: '/usr/local/bin/claude', probe: { status: 'ok', detail: '2.1.4 (Claude Code)' } },
+    auth: { status: 'detected', envSet: [], pathsFound: ['.claude/.credentials.json'] }, authHint: 'ANTHROPIC_API_KEY or claude setup-token',
+    docsUrl: 'https://docs.anthropic.com/en/docs/claude-code/setup', signIn: 'claude login', inUse: true,
+    lastRun: { when: '2 minutes ago', status: 'passed', note: 'Filed “Assigned ticket ABC-XYZ to Alex”' },
+    lastCheck: { status: 'passed', when: '3 days ago' } },
+  { id: 'codex', displayName: 'Codex', enabled: true, readiness: 'ready', probedAt: '4 min ago',
+    cli: { found: true, path: '/home/me/.local/bin/codex', probe: { status: 'ok', detail: 'codex-cli 0.163.0' } },
+    auth: { status: 'detected', envSet: [], pathsFound: ['.codex/auth.json'] }, authHint: 'codex login --device-auth',
+    docsUrl: 'https://developers.openai.com/codex/cli', signIn: 'codex login --device-auth', inUse: false, lastRun: null, lastCheck: null },
+  { id: 'kilo-code', displayName: 'Kilo Code', enabled: false, readiness: 'not_on_path', probedAt: '4 min ago',
+    cli: { found: false, path: null, probe: { status: 'not_run' } }, auth: { status: 'not_found', envSet: [], pathsFound: [] },
+    authHint: 'kilo auth / TUI /connect', docsUrl: 'https://kilo.ai/docs/cli', signIn: null, inUse: false, lastRun: null, lastCheck: null },
+  { id: 'opencode', displayName: 'OpenCode', enabled: false, readiness: 'not_on_path', probedAt: '4 min ago',
+    cli: { found: false, path: null, probe: { status: 'not_run' } }, auth: { status: 'not_found', envSet: [], pathsFound: [] },
+    authHint: 'opencode auth login', docsUrl: 'https://opencode.ai/docs/', signIn: 'opencode auth login', inUse: false, lastRun: null, lastCheck: null },
+  { id: 'copilot', displayName: 'GitHub Copilot', enabled: false, readiness: 'found', probedAt: '4 min ago',
+    cli: { found: true, path: '/usr/bin/copilot', probe: { status: 'ok', detail: '0.0.354' } }, auth: { status: 'not_found', envSet: [], pathsFound: [] },
+    authHint: 'Run copilot login, or set COPILOT_GITHUB_TOKEN', docsUrl: 'https://docs.github.com/en/copilot/how-tos/copilot-cli', signIn: null, inUse: false, lastRun: null, lastCheck: null },
+  { id: 'qwen-code', displayName: 'Qwen Code', enabled: false, readiness: 'not_on_path', probedAt: '4 min ago',
+    cli: { found: false, path: null, probe: { status: 'not_run' } }, auth: { status: 'not_found', envSet: [], pathsFound: [] },
+    authHint: 'Run qwen and sign in, or set OPENAI_API_KEY', docsUrl: 'https://github.com/QwenLM/qwen-code', signIn: null, inUse: false, lastRun: null, lastCheck: null },
+  { id: 'kimi', displayName: 'Kimi Code', enabled: false, readiness: 'not_on_path', probedAt: '4 min ago',
+    cli: { found: false, path: null, probe: { status: 'not_run' } }, auth: { status: 'not_found', envSet: [], pathsFound: [] },
+    authHint: 'Run kimi login', docsUrl: 'https://moonshotai.github.io/kimi-code/', signIn: null, inUse: false, lastRun: null, lastCheck: null },
+  { id: 'grok', displayName: 'Grok', enabled: false, readiness: 'not_on_path', probedAt: '4 min ago',
+    cli: { found: false, path: null, probe: { status: 'not_run' } }, auth: { status: 'not_found', envSet: [], pathsFound: [] },
+    authHint: 'Run grok login', docsUrl: 'https://x.ai/cli', signIn: 'grok login', inUse: false, lastRun: null, lastCheck: null },
+];
+
+// --- Copy ported from Coppice connectorCopy.ts / connectorList.ts / signInHelp.ts ("Coppice" -> "Pith") ---
+const READINESS = { ready: 'Ready', found_not_signed_in: 'Found, not signed in', not_on_path: 'Not on your PATH', found: 'Installed' };
+const NO_FREE_SIGN_IN_CHECK = ['kilo-code', 'copilot', 'qwen-code', 'kimi'];
+const SIGN_IN_UNCHECKED_HINT = "Pith can't check this sign-in without using your plan. A run will show an error if you're signed out.";
+const turnOffConfirm = (name) => `Turn off ${name}? Pith uses it to file notes and answer questions, and can't do either until you turn it back on or pick another connector.`;
+
+function needsAttention(c) {
+  if (!c.enabled || !c.probedAt) return false;
+  if (c.readiness === 'not_on_path' || c.readiness === 'found_not_signed_in') return true;
+  if (c.cli.probe.status === 'failed' || c.cli.probe.status === 'timed_out') return true;
+  return c.lastCheck?.status === 'failed';
+}
+function attentionReason(c) {
+  if (!needsAttention(c)) return null;
+  if (c.readiness === 'not_on_path') return 'Not on your PATH';
+  if (c.readiness === 'found_not_signed_in') return 'Found, not signed in';
+  if (c.cli.probe.status === 'failed') return 'Probe failed';
+  if (c.cli.probe.status === 'timed_out') return 'Probe timed out';
+  return 'Last test failed';
+}
+function rowSecondary(c) {
+  const reason = attentionReason(c);
+  if (reason) return { text: reason, tone: reason.startsWith('Last test') ? 'danger' : 'warning' };
+  if (!c.probedAt) return { text: 'Checking…', tone: 'muted' };
+  const label = READINESS[c.readiness];
+  const version = c.cli.probe.status === 'ok' ? c.cli.probe.detail : null;
+  return { text: version ? `${label} · ${version}` : label, tone: 'muted' };
+}
+
+// --- List ---
+let query = '', filter = 'all', selectedId = null, pendingOff = null;
+const FILTERS = [['all', 'All'], ['enabled', 'Enabled'], ['disabled', 'Disabled'], ['attention', 'Needs attention']];
+const matchFilter = (c, f) => f === 'all' || (f === 'enabled' && c.enabled) || (f === 'disabled' && !c.enabled) || (f === 'attention' && needsAttention(c));
+const matchSearch = (c) => query.trim().toLowerCase().split(/\s+/).filter(Boolean).every((t) => `${c.displayName} ${c.id}`.toLowerCase().includes(t));
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
+
+function render() {
+  const searched = connectors.filter(matchSearch);
+  $('filters').innerHTML = FILTERS.map(([id, label]) =>
+    `<button type="button" class="pill${id === 'attention' ? ' warn' : ''}" aria-pressed="${filter === id}" data-filter="${id}">${label} ${searched.filter((c) => matchFilter(c, id)).length}</button>`).join('');
+  const visible = searched.filter((c) => matchFilter(c, filter));
+  $('empty').hidden = visible.length > 0;
+  $('list').hidden = visible.length === 0;
+  $('list').innerHTML = visible.map((c) => {
+    const line = rowSecondary(c);
+    const meta = `${c.inUse ? 'In use' : 'Not used'} · ${c.lastRun ? 'Last run ' + c.lastRun.when : 'No runs yet'}`;
+    return `<li class="conn-row${c.id === selectedId ? ' selected' : ''}">
+      <button type="button" class="conn-open" data-open="${c.id}">
+        <span style="flex:1;min-width:0">
+          <span class="conn-name"><b>${esc(c.displayName)}</b><span class="mono">${c.id}</span></span>
+          <span class="conn-line tone-${line.tone}">${esc(line.text)}</span>
+        </span>
+        <span class="conn-meta">${meta}</span>
+      </button>
+      <button type="button" class="switch" role="switch" aria-checked="${c.enabled}" aria-label="Enabled ${esc(c.displayName)}" data-toggle="${c.id}"></button>
+    </li>`;
+  }).join('');
+  const sel = $('useFor'), current = connectors.find((c) => c.inUse);
+  sel.innerHTML = connectors.filter((c) => c.enabled).map((c) => `<option value="${c.id}"${c === current ? ' selected' : ''}>${esc(c.displayName)}</option>`).join('');
+}
+
+$('search').addEventListener('input', (e) => { query = e.target.value; render(); });
+$('filters').addEventListener('click', (e) => { const b = e.target.closest('[data-filter]'); if (b) { filter = b.dataset.filter; render(); } });
+$('useFor').addEventListener('change', (e) => { connectors.forEach((c) => { c.inUse = c.id === e.target.value; }); render(); });
+$('list').addEventListener('click', (e) => {
+  const open = e.target.closest('[data-open]');
+  if (open) return openDrawer(open.dataset.open);
+  const t = e.target.closest('[data-toggle]');
+  if (!t) return;
+  const c = connectors.find((x) => x.id === t.dataset.toggle);
+  if (c.enabled && c.inUse) { pendingOff = c; $('confirmText').textContent = turnOffConfirm(c.displayName); $('confirm').hidden = false; return; }
+  c.enabled = !c.enabled; render();
+});
+$('confirm').addEventListener('click', (e) => { if (e.target.matches('[data-cancel]')) { $('confirm').hidden = true; pendingOff = null; } });
+$('confirmOff').addEventListener('click', () => {
+  pendingOff.enabled = false; pendingOff.inUse = false;
+  const next = connectors.find((c) => c.enabled && c.readiness === 'ready'); if (next) next.inUse = true;
+  $('confirm').hidden = true; pendingOff = null; render();
+});
+
+// --- Details drawer ---
+function cliValue(c) {
+  const label = READINESS[c.readiness];
+  const hint = c.readiness === 'found' && NO_FREE_SIGN_IN_CHECK.includes(c.id) ? SIGN_IN_UNCHECKED_HINT : null;
+  return `<span class="${c.readiness === 'ready' ? 't-success' : 't-warning'}">${label}</span>` +
+    (hint ? `<span class="muted">${hint}</span>` : '') +
+    (c.cli.path ? `<span class="mono" style="font-size:12px">${esc(c.cli.path)}</span>` : '');
+}
+function authValue(c) {
+  const a = c.auth;
+  if (a.status === 'detected') return `<span class="t-success">Detected</span>` +
+    (a.envSet.length ? `<span class="mono">Env: ${a.envSet.join(', ')}</span>` : '') +
+    (a.pathsFound.length ? `<span class="mono">Files: ${a.pathsFound.join(', ')}</span>` : '');
+  if (a.status === 'verified_by_probe') return `<span class="t-success">Verified by probe</span>`;
+  return `<span class="t-warning">Not found</span>`;
+}
+function openDrawer(id) {
+  selectedId = id; render();
+  const c = connectors.find((x) => x.id === id);
+  const help = c.probedAt && (!c.cli.found || c.auth.status === 'not_found');
+  $('drawerTitle').textContent = c.displayName;
+  $('drawerBody').innerHTML = `
+    <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px">
+      <span class="mono muted" style="font-size:12px">${c.id}</span>
+      <button class="btn btn-sm" type="button">Run check</button>
+    </div>
+    <dl class="dl">
+      <div><dt>CLI</dt><dd>${cliValue(c)}</dd></div>
+      ${c.cli.found ? `<div><dt>Probe</dt><dd><span class="mono">${esc(c.cli.probe.detail)}</span></dd></div>` : ''}
+      <div><dt>Auth</dt><dd>${authValue(c)}</dd></div>
+      <div><dt>Checked</dt><dd><span class="muted">${c.probedAt}</span></dd></div>
+      <div><dt>Last real run</dt><dd>${c.lastRun ? `<span>${c.lastRun.when} <span class="muted" style="text-transform:capitalize">${c.lastRun.status}</span></span><span class="muted">${esc(c.lastRun.note)}</span>` : '<span class="muted">No runs yet</span>'}</dd></div>
+      <div><dt>Last test</dt><dd>${c.lastCheck ? `<span><span class="t-success">Passed</span> <span class="muted">${c.lastCheck.when}</span></span>` : '<span class="muted">Never</span>'}</dd></div>
+    </dl>
+    ${help ? `<div class="help">${c.authHint ? `<p>${esc(c.authHint)}</p>` : ''}<span style="display:flex;gap:12px;flex-wrap:wrap">${c.docsUrl ? `<a href="${c.docsUrl}" target="_blank" rel="noreferrer" style="font-weight:500">Install docs</a>` : ''}${c.readiness === 'found_not_signed_in' && c.signIn ? `<a href="#" data-signin="${c.id}" style="font-weight:500">Sign in…</a>` : ''}</span></div>` : ''}
+    <div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--line)">
+      <button class="btn btn-sm" type="button" ${c.enabled ? '' : 'disabled title="Enable this connector first"'} id="testBtn">Test connection</button>
+      <p id="testResult" style="margin-top:8px;font-size:12px" aria-live="polite"></p>
+    </div>`;
+  $('drawer').hidden = false;
+}
+$('drawer').addEventListener('click', (e) => {
+  if (e.target.closest('[data-close]')) { $('drawer').hidden = true; selectedId = null; render(); return; }
+  const s = e.target.closest('[data-signin]');
+  if (s) { e.preventDefault(); openSignIn(s.dataset.signin); return; }
+  if (e.target.id === 'testBtn') {
+    const r = $('testResult'); r.className = 'tone-info'; r.textContent = 'Running…';
+    setTimeout(() => { r.className = 't-success'; r.textContent = 'Passed'; }, 1200);
+  }
+});
+
+// --- Sign-in help dialog ---
+let signInFor = null;
+function openSignIn(id) {
+  const c = signInFor = connectors.find((x) => x.id === id);
+  $('signinTitle').textContent = `Sign in to ${c.displayName} again`;
+  $('signinBody').textContent = `${c.displayName}'s sign-in has expired or you signed out. Run this command in a terminal and finish signing in. You don't need to restart Pith.`;
+  $('signinCmd').textContent = c.signIn;
+  $('signinStatus').className = 'muted'; $('signinStatus').textContent = "When you're done, click Check again.";
+  $('signin').hidden = false;
+}
+$('signin').addEventListener('click', (e) => { if (e.target.closest('[data-close]')) $('signin').hidden = true; });
+$('copyCmd').addEventListener('click', () => {
+  navigator.clipboard?.writeText(signInFor.signIn); $('copyCmd').textContent = 'Copied';
+  setTimeout(() => { $('copyCmd').textContent = 'Copy'; }, 2000);
+});
+$('checkAgain').addEventListener('click', () => {
+  const st = $('signinStatus'), c = signInFor;
+  st.className = 'muted'; st.textContent = `Checking ${c.displayName}…`;
+  setTimeout(() => {
+    c.readiness = 'ready'; c.auth = { status: 'verified_by_probe', envSet: [], pathsFound: [] };
+    st.className = 't-success'; st.textContent = `${c.displayName} is signed in. You can use it now.`;
+    render(); openDrawer(c.id);
+  }, 900);
+});
+
+render();
+</script>
+</body>
+</html>
