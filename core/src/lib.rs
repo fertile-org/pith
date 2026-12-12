@@ -18,3 +18,4 @@ pub mod index;
 pub mod views;
 pub mod filer;
 pub mod questions;
+pub mod ask;

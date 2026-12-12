@@ -1,0 +1,345 @@
+mod common;
+
+use chrono::NaiveDate;
+use common::*;
+use pith_core::ask::{self, Answer, Bundle, BundleItem, Claim, Flag, Mode, QueryPlan};
+use pith_core::config::Config;
+use pith_core::entities::Registry;
+use pith_core::filer;
+use pith_core::ids::{new_fact_id, BatchId, FactId, NoteId};
+use pith_core::index::Index;
+use pith_core::inbox;
+use pith_core::kb::Kb;
+use pith_core::llm::replay::Replay;
+use pith_core::llm::{JsonRequest, Model, ModelError};
+use pith_core::records::*;
+use pith_core::{state, store};
+use serde_json::{json, Value};
+
+fn d(s: &str) -> NaiveDate {
+    s.parse().unwrap()
+}
+
+fn item(id: &str, text: &str, quote: Option<&str>, date: Option<&str>, confirmed: bool) -> BundleItem {
+    BundleItem {
+        id: id.into(),
+        kind: if id.starts_with("row:") { "row" } else { "fact" }.into(),
+        text: text.into(),
+        quote: quote.map(str::to_string),
+        date: date.map(d),
+        confirmed,
+        facts: vec![],
+    }
+}
+
+fn bundle(items: Vec<BundleItem>) -> Bundle {
+    Bundle { items, truncated: None }
+}
+
+fn answer(claims: Vec<(&str, Vec<&str>)>) -> Answer {
+    Answer {
+        summary: "s".into(),
+        claims: claims
+            .into_iter()
+            .map(|(t, c)| Claim { text: t.into(), cites: c.into_iter().map(String::from).collect(), flag: None })
+            .collect(),
+        suggested_view: String::new(),
+        data: Value::Null,
+    }
+}
+
+fn flags(b: &Bundle, claims: Vec<(&str, Vec<&str>)>) -> Vec<Option<Flag>> {
+    ask::verify(answer(claims), b).claims.into_iter().map(|c| c.flag).collect()
+}
+
+fn plan(entities: &[&str], types: &[&str], mode: Mode) -> QueryPlan {
+    QueryPlan {
+        entities: entities.iter().map(|s| s.to_string()).collect(),
+        types: types.iter().map(|s| s.to_string()).collect(),
+        from: None,
+        to: None,
+        mode,
+        terms: vec![],
+    }
+}
+
+#[test]
+fn verify_flags_missing_cite() {
+    let b = bundle(vec![item("f_1", "x", Some("x"), None, true)]);
+    assert_eq!(flags(&b, vec![("Alex owns it", vec![])]), vec![Some(Flag::Unsupported)]);
+}
+
+#[test]
+fn verify_flags_fake_cite() {
+    let b = bundle(vec![item("f_1", "x", Some("x"), None, true)]);
+    assert_eq!(flags(&b, vec![("Alex owns it", vec!["f_nope"]), ("ok", vec!["f_1", "f_nope"])]), vec![
+        Some(Flag::Unsupported),
+        Some(Flag::Unsupported)
+    ]);
+}
+
+#[test]
+fn verify_flags_number_not_in_source() {
+    let b = bundle(vec![item("f_1", "metric latency 40", Some("latency is down 40%"), None, true)]);
+    assert_eq!(flags(&b, vec![("latency down 50%", vec!["f_1"])]), vec![Some(Flag::Unsupported)]);
+    assert_eq!(flags(&b, vec![("latency down 40%", vec!["f_1"])]), vec![None]);
+}
+
+#[test]
+fn verify_numbers_are_whole_tokens_and_decimal_separators_interchange() {
+    let b = bundle(vec![item("f_1", "ABC-1406 has 40 open and 3,5 days", Some("q"), None, true)]);
+    assert_eq!(flags(&b, vec![("4 open", vec!["f_1"])]), vec![Some(Flag::Unsupported)]);
+    assert_eq!(flags(&b, vec![("40 open", vec!["f_1"])]), vec![None]);
+    assert_eq!(flags(&b, vec![("1406", vec!["f_1"])]), vec![None]);
+    assert_eq!(flags(&b, vec![("3.5 days", vec!["f_1"])]), vec![None]);
+    assert_eq!(flags(&b, vec![("3 days", vec!["f_1"])]), vec![Some(Flag::Unsupported)]);
+}
+
+#[test]
+fn verify_checks_iso_and_day_month_dates() {
+    let b = bundle(vec![
+        item("f_1", "shipped", Some("shipped on 15/12 as planned"), Some("2026-12-02"), true),
+        item("f_2", "due 2026-12-05", Some("q"), None, true),
+    ]);
+    // ISO date matches a cited item's date field or text.
+    assert_eq!(flags(&b, vec![("started 2026-12-02", vec!["f_1"])]), vec![None]);
+    assert_eq!(flags(&b, vec![("due 2026-12-05", vec!["f_2"])]), vec![None]);
+    assert_eq!(flags(&b, vec![("due 2026-12-06", vec!["f_2"])]), vec![Some(Flag::Unsupported)]);
+    // d/m dates match source text; the digits are not also checked as numbers.
+    assert_eq!(flags(&b, vec![("shipped 15/12", vec!["f_1"])]), vec![None]);
+    assert_eq!(flags(&b, vec![("shipped 16/12", vec!["f_1"])]), vec![Some(Flag::Unsupported)]);
+}
+
+#[test]
+fn verify_marks_unconfirmed_source() {
+    let b = bundle(vec![
+        item("row:item/abc-1", "ABC-1: owner Alex", None, None, false),
+        item("f_2", "x", Some("x"), None, true),
+    ]);
+    assert_eq!(
+        flags(&b, vec![("Alex has it", vec!["row:item/abc-1"]), ("fine", vec!["f_2"]), ("mixed", vec!["f_2", "row:item/abc-1"])]),
+        vec![Some(Flag::Unconfirmed), None, Some(Flag::Unconfirmed)]
+    );
+}
+
+/// A KB with ABC-1 owned by Alex and DEF-2 owned by Lan; everything unconfirmed.
+fn filed_kb() -> (tempfile::TempDir, Kb) {
+    let (dir, kb) = setup();
+    let notes = vec![
+        add(&kb, "Alex will fix ABC-1 the login bug by Friday", t0()),
+        add(&kb, "Lan takes DEF-2 the export job, down 40% in latency", t0() + secs(1)),
+    ];
+    let reply = json!({"notes":[
+        {"note": notes[0].id, "no_facts": false, "corrections": [], "facts": [
+            {"type":"item","op":"create","item":"ABC-1","text":"Fix the login bug","quote":"fix ABC-1 the login bug"},
+            {"type":"item","op":"assign","item":"ABC-1","to":"Alex","quote":"Alex will fix"}]},
+        {"note": notes[1].id, "no_facts": false, "corrections": [], "facts": [
+            {"type":"item","op":"create","item":"DEF-2","text":"Export job","quote":"DEF-2 the export job"},
+            {"type":"item","op":"assign","item":"DEF-2","to":"Lan","quote":"Lan takes DEF-2"}]}
+    ]});
+    let report = file(&kb, &dir.path().join("rec"), &notes, reply, t0() + secs(600));
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    (dir, kb)
+}
+
+struct Loaded {
+    reg: Registry,
+    st: state::State,
+    idx: Index,
+}
+
+fn load(kb: &Kb) -> Loaded {
+    let notes = inbox::read_all(kb).unwrap();
+    let k = store::load(kb).unwrap();
+    let reg = Registry::from_knowledge(&k);
+    let st = state::compute(&k, &notes, &reg);
+    Loaded { reg, st, idx: Index::open(kb).unwrap() }
+}
+
+#[test]
+fn retrieve_current_uses_state_rows() {
+    let (_d, kb) = filed_kb();
+    let l = load(&kb);
+    let b = ask::retrieve(&l.idx, &l.st, &l.reg, &plan(&["ABC-1"], &["item"], Mode::Current), &[], 30_000);
+    assert_eq!(b.items.len(), 1, "{:?}", b.items);
+    let it = &b.items[0];
+    assert_eq!(it.id, "row:item/abc-1");
+    assert_eq!(it.kind, "row");
+    assert!(it.text.starts_with("ABC-1: owner Alex, in_progress since 2026-12-12"), "{}", it.text);
+    assert!(!it.confirmed);
+    assert!(!it.facts.is_empty());
+    // No planned entities and no types: every item row.
+    let all = ask::retrieve(&l.idx, &l.st, &l.reg, &plan(&[], &[], Mode::Current), &[], 30_000);
+    assert_eq!(all.items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), vec!["row:item/abc-1", "row:item/def-2"]);
+    // A person selects the items they own.
+    let alex = ask::retrieve(&l.idx, &l.st, &l.reg, &plan(&["Alex"], &["item"], Mode::Current), &[], 30_000);
+    assert_eq!(alex.items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), vec!["row:item/abc-1"]);
+}
+
+#[test]
+fn retrieve_history_uses_facts_and_search_uses_terms() {
+    let (_d, kb) = filed_kb();
+    let l = load(&kb);
+    let h = ask::retrieve(&l.idx, &l.st, &l.reg, &plan(&["DEF-2"], &["item"], Mode::History), &[], 30_000);
+    assert!(!h.items.is_empty());
+    assert!(h.items.iter().all(|i| i.kind == "fact" && i.id.starts_with("f_") && i.quote.is_some()), "{:?}", h.items);
+    let mut p = plan(&[], &[], Mode::Search);
+    p.terms = vec!["export".into()];
+    let s = ask::retrieve(&l.idx, &l.st, &l.reg, &p, &[], 30_000);
+    assert!(s.items.iter().any(|i| i.kind == "note" && i.text.contains("DEF-2")), "{:?}", s.items);
+}
+
+#[test]
+fn retrieve_includes_matching_unfiled_note() {
+    let (_d, kb) = filed_kb();
+    let waiting = add(&kb, "Lan is also looking at ABC-1 flaky retries", t0() + secs(700));
+    let other = add(&kb, "Lunch was good", t0() + secs(701));
+    let l = load(&kb);
+    let b = ask::retrieve(
+        &l.idx,
+        &l.st,
+        &l.reg,
+        &plan(&["ABC-1"], &["item"], Mode::Current),
+        &[waiting.clone(), other],
+        30_000,
+    );
+    let un: Vec<_> = b.items.iter().filter(|i| i.kind == "unfiled").collect();
+    assert_eq!(un.len(), 1, "{:?}", b.items);
+    assert_eq!(un[0].id, waiting.id.as_str());
+    assert!(!un[0].confirmed);
+    assert!(un[0].text.contains("flaky retries"));
+}
+
+#[test]
+fn retrieve_respects_budget() {
+    let (_d, kb) = setup();
+    let note = NoteId::new("n_20261201000000_aaaaaaaaaaaaa");
+    let batch = BatchId::new("b_bulk");
+    let at = t0();
+    let records: Vec<Record> = (0..5000)
+        .map(|i| {
+            Record::Fact(Fact {
+                id: new_fact_id(),
+                note: note.clone(),
+                batch: batch.clone(),
+                body: FactBody::Item {
+                    op: ItemOp::Comment,
+                    item: pith_core::ids::EntityId::new(format!("item/i-{:04}", i % 2500)),
+                    to: None,
+                    to_status: None,
+                    due: None,
+                    project: None,
+                    text: Some(format!("progress comment number {i} on the long running task")),
+                },
+                when: Some(When::Day(d("2026-12-01") + chrono::Duration::days((i % 10) as i64))),
+                when_text: None,
+                quote: format!("quote text for the comment number {i} in the original note"),
+                speaker: None,
+                status: Status::Confirmed,
+                doubts: vec![],
+                by: "test".into(),
+                at,
+            })
+        })
+        .collect();
+    let line = FiledLine { note: note.clone(), batch: batch.clone(), outcome: Outcome::Filed, at };
+    store::append_batch(&kb, &batch, &records, &[], &[line], at).unwrap();
+    filer::rebuild(&kb).unwrap();
+    let l = load(&kb);
+    let b = ask::retrieve(&l.idx, &l.st, &l.reg, &plan(&[], &["item"], Mode::History), &[], 30_000);
+    let size = serde_json::to_string(&b).unwrap().chars().count() / 3;
+    assert!(size <= 30_000, "{size}");
+    assert!(!b.items.is_empty());
+    assert!(b.truncated.is_some());
+    // A small budget still holds, and what is kept is the newest.
+    let tiny = ask::retrieve(&l.idx, &l.st, &l.reg, &plan(&[], &["item"], Mode::History), &[], 2_000);
+    assert!(serde_json::to_string(&tiny).unwrap().chars().count() / 3 <= 2_000);
+    assert!(tiny.truncated.is_some());
+}
+
+#[test]
+fn plan_resolves_untrusted_output_leniently() {
+    let (_d, kb) = filed_kb();
+    let l = load(&kb);
+    let raw = json!({"entities": ["ABC-1", 7], "types": ["item", "bogus", "metric"], "mode": "weird",
+                     "from": "2026-12-01", "to": "not a date", "terms": ["x"], "extra": 1});
+    let p = QueryPlan::from_value(&raw).unwrap();
+    assert_eq!(p.types, vec!["item", "metric"]);
+    assert_eq!(p.mode, Mode::Current);
+    assert_eq!(p.from, Some(d("2026-12-01")));
+    assert_eq!(p.to, None);
+    assert_eq!(p.entities, vec!["ABC-1"]);
+    assert!(QueryPlan::from_value(&json!("nope")).is_err());
+    // A plan with an unknown name retrieves nothing from state, and does not fail.
+    let b = ask::retrieve(&l.idx, &l.st, &l.reg, &plan(&["ZZZ-9"], &["item"], Mode::Current), &[], 30_000);
+    assert!(b.items.is_empty());
+}
+
+struct Canned(Value);
+impl Model for Canned {
+    fn complete_json(&self, _: &JsonRequest) -> Result<Value, ModelError> {
+        Ok(self.0.clone())
+    }
+    fn label(&self) -> String {
+        "canned".into()
+    }
+}
+
+#[test]
+fn malformed_answer_is_an_error() {
+    let b = bundle(vec![]);
+    assert!(ask::answer(&Canned(json!({"claims": "no"})), "q?", &b).is_err());
+    assert!(ask::answer(&Canned(json!([1, 2])), "q?", &b).is_err());
+    let ok = ask::answer(
+        &Canned(json!({"summary": "s", "claims": [{"text": "t", "cites": ["f_1"], "surprise": true}]})),
+        "q?",
+        &b,
+    )
+    .unwrap();
+    assert_eq!(ok.claims.len(), 1);
+}
+
+#[test]
+fn ask_end_to_end_replay() {
+    let (dir, kb) = filed_kb();
+    let rec = dir.path().join("ask-rec");
+    let question = "What is each team member working on right now?";
+    let now = t0() + secs(900);
+    let today = now.date_naive();
+    let l = load(&kb);
+
+    record(
+        &rec,
+        &ask::plan_request(question, &l.reg, today),
+        json!({"entities": [], "types": ["item"], "mode": "current", "terms": []}),
+    );
+    let planned = plan(&[], &["item"], Mode::Current);
+    let b = ask::retrieve(&l.idx, &l.st, &l.reg, &planned, &[], Config::default().bundle_budget_tokens);
+    record(
+        &rec,
+        &ask::answer_request(question, &b),
+        json!({
+            "summary": "Alex and Lan each have one item.",
+            "claims": [
+                {"text": "Alex is working on ABC-1", "cites": ["row:item/abc-1"]},
+                {"text": "Lan is working on DEF-2", "cites": ["row:item/def-2"]},
+                {"text": "Minh is working on 3 reviews", "cites": []}
+            ],
+            "suggested_view": "state/items",
+            "data": {}
+        }),
+    );
+
+    let (ans, used) = ask::ask(&kb, &Replay::from_dir(&rec), &Config::default(), question, now).unwrap();
+    assert_eq!(used.items.len(), 2);
+    assert!(ans.claims[0].cites.iter().all(|c| c.starts_with("row:")));
+    assert_eq!(ans.claims[0].flag, Some(Flag::Unconfirmed));
+    assert_eq!(ans.claims[2].flag, Some(Flag::Unsupported));
+    let out = ask::render(&ans);
+    assert!(out.starts_with("Alex and Lan each have one item."), "{out}");
+    assert!(out.contains("Alex is working on ABC-1 [unconfirmed]"), "{out}");
+    assert!(out.contains("row:item/abc-1"), "{out}");
+    assert!(out.contains("[unsupported — no source]"), "{out}");
+    // Pin the id type used by tests above.
+    let _ = FactId::new("f_x");
+}

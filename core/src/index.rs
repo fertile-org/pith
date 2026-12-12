@@ -172,6 +172,13 @@ impl Index {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
+    /// The full text of one note, if it is indexed.
+    pub fn note_text(&self, id: &str) -> Result<Option<String>> {
+        let mut stmt = self.conn.prepare("SELECT text FROM notes WHERE id = ?1")?;
+        let mut rows = stmt.query_map(params![id], |r| r.get::<_, String>(0))?;
+        Ok(rows.next().transpose()?)
+    }
+
     pub fn facts_where(&self, f: &FactFilter) -> Result<Vec<Fact>> {
         let mut sql = String::from("SELECT json FROM facts WHERE 1=1");
         let mut args: Vec<String> = Vec::new();

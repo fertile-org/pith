@@ -60,6 +60,13 @@ enum Command {
     },
     /// Undo everything one batch wrote
     Undo { batch: String },
+    /// Ask a question about your notes; every claim is checked against its sources
+    Ask {
+        question: String,
+        /// Print the verified answer as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Recompute state, views and the index from the facts
     Rebuild,
     /// Send a prompt to the configured model and print the JSON reply
@@ -210,6 +217,17 @@ fn main() -> Result<()> {
             let kb = open_kb(cli.kb)?;
             let undo = questions::undo_batch(&kb, &BatchId::new(batch), chrono::Local::now().fixed_offset())?;
             println!("{undo}");
+        }
+        Command::Ask { question, json } => {
+            let kb = open_kb(cli.kb)?;
+            let cfg = Config::load_from(&Config::path())?;
+            let model = pith_core::llm::model_from_config(&cfg)?;
+            let (ans, _) = pith_core::ask::ask(&kb, model.as_ref(), &cfg, &question, chrono::Local::now().fixed_offset())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&ans)?);
+            } else {
+                print!("{}", pith_core::ask::render(&ans));
+            }
         }
         Command::Rebuild => {
             filer::rebuild(&open_kb(cli.kb)?)?;
