@@ -8,6 +8,12 @@ use std::sync::OnceLock;
 
 /// Parse a leading `[dd/mm/yyyy HH:MM(:SS)?]` (brackets optional; `mm/dd` when `!day_first`).
 pub fn chat_timestamp(line: &str, day_first: bool) -> Option<NaiveDateTime> {
+    chat_timestamp_prefix(line, day_first).map(|(t, _)| t)
+}
+
+/// Like [`chat_timestamp`], also returning the byte length of the timestamp prefix
+/// in the NFC-normalised line (identical to `line` when it is already NFC).
+pub fn chat_timestamp_prefix(line: &str, day_first: bool) -> Option<(NaiveDateTime, usize)> {
     static RES: OnceLock<[Regex; 2]> = OnceLock::new();
     let body = r"(\d{1,2})/(\d{1,2})/(\d{4})[ ,]+(\d{1,2}):(\d{2})(?::(\d{2}))?";
     let res = RES.get_or_init(|| {
@@ -22,7 +28,8 @@ pub fn chat_timestamp(line: &str, day_first: bool) -> Option<NaiveDateTime> {
     let (a, b) = (n(1)?, n(2)?);
     let (day, month) = if day_first { (a, b) } else { (b, a) };
     let year: i32 = c.get(3)?.as_str().parse().ok()?;
-    NaiveDate::from_ymd_opt(year, month, day)?.and_hms_opt(n(4)?, n(5)?, n(6).unwrap_or(0))
+    let t = NaiveDate::from_ymd_opt(year, month, day)?.and_hms_opt(n(4)?, n(5)?, n(6).unwrap_or(0))?;
+    Some((t, c.get(0)?.end()))
 }
 
 #[derive(Clone, Copy)]
