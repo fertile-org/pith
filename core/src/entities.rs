@@ -1,7 +1,8 @@
 //! Entity records, the registry built from them, and name resolution.
 
 use crate::ids::{BatchId, EntityId};
-use crate::records::{Correction, CorrectionOp, Status};
+use crate::records::{Correction, CorrectionOp, Record, Status};
+use crate::store::Knowledge;
 use crate::text::fold;
 use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
@@ -83,6 +84,21 @@ impl Registry {
                 EntityOp::Merge { from, into } => reg.merge(from, into),
             }
         }
+        reg
+    }
+
+    /// Entity records, then merges and confirmations from the corrections in `k`.
+    pub fn from_knowledge(k: &Knowledge) -> Registry {
+        let mut reg = Registry::from_records(&k.entities);
+        let corrections: Vec<Correction> = k
+            .records
+            .iter()
+            .filter_map(|r| match r {
+                Record::Correction(c) => Some(c.clone()),
+                _ => None,
+            })
+            .collect();
+        reg.apply_corrections(&corrections);
         reg
     }
 

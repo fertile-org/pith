@@ -1,0 +1,419 @@
+//! Current state computed by code from facts: corrections applied, entities
+//! merged, facts folded in effective order. Output is deterministic.
+
+use crate::entities::Registry;
+use crate::ids::{EntityId, FactId, NoteId};
+use crate::inbox::Note;
+use crate::records::*;
+use crate::store::Knowledge;
+use crate::text::fold;
+use chrono::NaiveDate;
+use std::collections::{BTreeMap, HashMap};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ItemState {
+    pub owner: Option<EntityId>,
+    pub status: ItemStatus,
+    pub since: Option<NaiveDate>,
+    pub due: Option<When>,
+    pub project: Option<EntityId>,
+    pub facts: Vec<FactId>,
+    pub confirmed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecisionRow {
+    pub project: Option<EntityId>,
+    pub text: String,
+    pub when: NaiveDate,
+    pub in_force: bool,
+    pub facts: Vec<FactId>,
+    pub confirmed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShippedRow {
+    pub what: String,
+    pub project: Option<EntityId>,
+    pub impact: Option<String>,
+    pub when: NaiveDate,
+    pub facts: Vec<FactId>,
+    pub confirmed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MetricState {
+    pub latest: (f64, Option<String>, NaiveDate),
+    pub series: Vec<(NaiveDate, f64)>,
+    pub facts: Vec<FactId>,
+    pub confirmed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeetingRow {
+    pub kind: Option<String>,
+    pub attendees: Vec<EntityId>,
+    pub when: NaiveDate,
+    pub facts: Vec<FactId>,
+    pub confirmed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct IdeaRow {
+    pub text: String,
+    pub status: IdeaStatus,
+    pub when: NaiveDate,
+    pub facts: Vec<FactId>,
+    pub confirmed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct State {
+    pub items: BTreeMap<EntityId, ItemState>,
+    pub decisions: Vec<DecisionRow>,
+    pub shipped: Vec<ShippedRow>,
+    pub metrics: BTreeMap<String, MetricState>,
+    pub meetings: Vec<MeetingRow>,
+    pub ideas: Vec<IdeaRow>,
+    /// Effective facts after corrections.
+    pub facts: BTreeMap<FactId, Fact>,
+}
+
+/// Apply corrections (in `at` order, then id) to the facts of `k`.
+fn effective_facts(k: &Knowledge) -> BTreeMap<FactId, Fact> {
+    let mut facts: BTreeMap<FactId, Fact> = BTreeMap::new();
+    let mut corrections = Vec::new();
+    for r in &k.records {
+        match r {
+            Record::Fact(f) => {
+                facts.insert(f.id.clone(), f.clone());
+            }
+            Record::Correction(c) => corrections.push(c),
+        }
+    }
+    corrections.sort_by(|a, b| (a.at, &a.id).cmp(&(b.at, &b.id)));
+    for c in corrections {
+        let owner_confirmed = c.status == Status::Confirmed;
+        match &c.op {
+            CorrectionOp::Retract { fact } => {
+                facts.remove(fact);
+            }
+            CorrectionOp::Confirm { fact } => {
+                if owner_confirmed {
+                    if let Some(f) = facts.get_mut(fact) {
+                        f.status = Status::Confirmed;
+                    }
+                }
+            }
+            CorrectionOp::Replace { fact, with, when } => {
+                if let Some(f) = facts.get_mut(fact) {
+                    f.body = with.clone();
+                    if when.is_some() {
+                        f.when = when.clone();
+                    }
+                    f.status = c.status;
+                }
+            }
+            CorrectionOp::MergeEntity { .. } | CorrectionOp::ConfirmEntity { .. } => {}
+        }
+    }
+    facts
+}
+
+struct Ctx<'a> {
+    reg: &'a Registry,
+}
+
+impl Ctx<'_> {
+    fn map(&self, id: &EntityId) -> EntityId {
+        self.reg.get(id).map(|e| e.id.clone()).unwrap_or_else(|| id.clone())
+    }
+    fn map_opt(&self, id: &Option<EntityId>) -> Option<EntityId> {
+        id.as_ref().map(|i| self.map(i))
+    }
+    fn entity_confirmed(&self, id: &EntityId) -> bool {
+        self.reg.get(id).is_some_and(|e| e.confirmed)
+    }
+}
+
+fn start_of(w: &When) -> NaiveDate {
+    match w {
+        When::Day(d) => *d,
+        When::Range { from, .. } => *from,
+    }
+}
+
+/// Facts that contributed to one row, with the confirmation of what they name.
+#[derive(Default)]
+struct Trace {
+    facts: Vec<FactId>,
+    all_confirmed: bool,
+}
+
+impl Trace {
+    fn new() -> Self {
+        Trace { facts: Vec::new(), all_confirmed: true }
+    }
+    fn add(&mut self, f: &Fact) {
+        self.facts.push(f.id.clone());
+        self.all_confirmed &= f.status == Status::Confirmed;
+    }
+    fn confirmed(&self, ctx: &Ctx, entities: &[&EntityId]) -> bool {
+        self.all_confirmed && entities.iter().all(|e| ctx.entity_confirmed(e))
+    }
+}
+
+struct ItemAcc {
+    st: ItemState,
+    trace: Trace,
+    item: EntityId,
+}
+
+struct DecAcc {
+    row: DecisionRow,
+    trace: Trace,
+    head: FactId,
+}
+
+struct IdeaAcc {
+    row: IdeaRow,
+    trace: Trace,
+    key: String,
+}
+
+struct MetricAcc {
+    points: Vec<(NaiveDate, f64, Option<String>)>,
+    trace: Trace,
+}
+
+pub fn compute(k: &Knowledge, notes: &[Note], reg: &Registry) -> State {
+    let ctx = Ctx { reg };
+    let facts = effective_facts(k);
+    let captured: HashMap<&NoteId, _> = notes.iter().map(|n| (&n.id, n.captured_at)).collect();
+
+    let mut ordered: Vec<(NaiveDate, chrono::DateTime<chrono::FixedOffset>, &Fact)> = facts
+        .values()
+        .map(|f| {
+            let cap = captured.get(&f.note).copied();
+            let date = match &f.when {
+                Some(w) => start_of(w),
+                None => cap.unwrap_or(f.at).date_naive(),
+            };
+            (date, cap.unwrap_or(f.at), f)
+        })
+        .collect();
+    ordered.sort_by(|a, b| (a.0, a.1, &a.2.id).cmp(&(b.0, b.1, &b.2.id)));
+
+    let mut items: BTreeMap<EntityId, ItemAcc> = BTreeMap::new();
+    let mut decisions: Vec<DecAcc> = Vec::new();
+    let mut shipped = Vec::new();
+    let mut metrics: BTreeMap<String, MetricAcc> = BTreeMap::new();
+    let mut meetings = Vec::new();
+    let mut ideas: Vec<IdeaAcc> = Vec::new();
+
+    for (date, _, f) in &ordered {
+        let date = *date;
+        match &f.body {
+            FactBody::Item { op, item, to, to_status, due, project, .. } => {
+                let key = ctx.map(item);
+                let acc = items.entry(key.clone()).or_insert_with(|| ItemAcc {
+                    st: ItemState {
+                        owner: None,
+                        status: ItemStatus::Open,
+                        since: None,
+                        due: None,
+                        project: None,
+                        facts: Vec::new(),
+                        confirmed: false,
+                    },
+                    trace: Trace::new(),
+                    item: key,
+                });
+                acc.trace.add(f);
+                let st = &mut acc.st;
+                match op {
+                    ItemOp::Create | ItemOp::Assign => {
+                        if let Some(t) = to {
+                            st.owner = Some(ctx.map(t));
+                            st.since = Some(date);
+                            if *op == ItemOp::Assign && st.status == ItemStatus::Open {
+                                st.status = ItemStatus::InProgress;
+                            }
+                        }
+                        if let Some(p) = project {
+                            st.project = Some(ctx.map(p));
+                        }
+                    }
+                    ItemOp::Status => {
+                        if let Some(s) = to_status {
+                            st.status = *s;
+                            st.since = Some(date);
+                        }
+                    }
+                    ItemOp::Due => st.due = due.clone(),
+                    ItemOp::LinkProject => st.project = ctx.map_opt(project),
+                    ItemOp::Comment => {}
+                }
+            }
+            FactBody::Decision { op, project, text, target } => {
+                let project = ctx.map_opt(project);
+                match op {
+                    DecisionOp::Make => {
+                        let mut trace = Trace::new();
+                        trace.add(f);
+                        decisions.push(DecAcc {
+                            row: DecisionRow {
+                                project,
+                                text: text.clone(),
+                                when: date,
+                                in_force: true,
+                                facts: Vec::new(),
+                                confirmed: false,
+                            },
+                            trace,
+                            head: f.id.clone(),
+                        });
+                    }
+                    DecisionOp::Reverse | DecisionOp::Supersede => {
+                        let hit = match target {
+                            Some(t) => decisions.iter_mut().find(|d| &d.head == t),
+                            None => decisions.iter_mut().rev().find(|d| d.row.in_force && d.row.project == project),
+                        };
+                        if let Some(d) = hit {
+                            d.row.in_force = false;
+                            d.trace.add(f);
+                        }
+                    }
+                }
+            }
+            FactBody::Shipped { what, project, impact } => {
+                let mut trace = Trace::new();
+                trace.add(f);
+                shipped.push((
+                    ShippedRow {
+                        what: what.clone(),
+                        project: ctx.map_opt(project),
+                        impact: impact.clone(),
+                        when: date,
+                        facts: Vec::new(),
+                        confirmed: false,
+                    },
+                    trace,
+                ));
+            }
+            FactBody::Metric { name, value, unit } => {
+                let acc = metrics
+                    .entry(fold(name))
+                    .or_insert_with(|| MetricAcc { points: Vec::new(), trace: Trace::new() });
+                acc.trace.add(f);
+                acc.points.push((date, *value, unit.clone()));
+            }
+            FactBody::Meeting { meeting_kind, attendees } => {
+                let mut trace = Trace::new();
+                trace.add(f);
+                let mut mapped: Vec<EntityId> = Vec::new();
+                for a in attendees {
+                    let a = ctx.map(a);
+                    if !mapped.contains(&a) {
+                        mapped.push(a);
+                    }
+                }
+                meetings.push((
+                    MeetingRow { kind: meeting_kind.clone(), attendees: mapped, when: date, facts: Vec::new(), confirmed: false },
+                    trace,
+                ));
+            }
+            FactBody::Idea { op, text, to_status } => {
+                let key = fold(text);
+                let status = match op {
+                    IdeaOp::Log => IdeaStatus::Open,
+                    IdeaOp::Status => to_status.unwrap_or(IdeaStatus::Open),
+                };
+                match ideas.iter_mut().find(|i| i.key == key) {
+                    Some(i) => {
+                        i.trace.add(f);
+                        if *op == IdeaOp::Status {
+                            i.row.status = status;
+                            i.row.when = date;
+                        }
+                    }
+                    None => {
+                        let mut trace = Trace::new();
+                        trace.add(f);
+                        ideas.push(IdeaAcc {
+                            row: IdeaRow { text: text.clone(), status, when: date, facts: Vec::new(), confirmed: false },
+                            trace,
+                            key,
+                        });
+                    }
+                }
+            }
+            FactBody::Note { .. } => {}
+        }
+    }
+
+    State {
+        items: items
+            .into_values()
+            .map(|a| {
+                let mut st = a.st;
+                let mut named: Vec<&EntityId> = vec![&a.item];
+                named.extend(st.owner.iter());
+                named.extend(st.project.iter());
+                st.confirmed = a.trace.confirmed(&ctx, &named);
+                st.facts = a.trace.facts.clone();
+                (a.item.clone(), st)
+            })
+            .collect(),
+        decisions: decisions
+            .into_iter()
+            .map(|a| {
+                let mut row = a.row;
+                row.confirmed = a.trace.confirmed(&ctx, &row.project.iter().collect::<Vec<_>>());
+                row.facts = a.trace.facts;
+                row
+            })
+            .collect(),
+        shipped: shipped
+            .into_iter()
+            .map(|(mut row, t)| {
+                row.confirmed = t.confirmed(&ctx, &row.project.iter().collect::<Vec<_>>());
+                row.facts = t.facts;
+                row
+            })
+            .collect(),
+        metrics: metrics
+            .into_iter()
+            .map(|(name, mut a)| {
+                // Stable: points were pushed in effective order.
+                a.points.sort_by_key(|p| p.0);
+                let (d, v, u) = a.points.last().cloned().expect("at least one point");
+                let st = MetricState {
+                    latest: (v, u, d),
+                    series: a.points.iter().map(|p| (p.0, p.1)).collect(),
+                    confirmed: a.trace.confirmed(&ctx, &[]),
+                    facts: a.trace.facts,
+                };
+                (name, st)
+            })
+            .collect(),
+        meetings: meetings
+            .into_iter()
+            .map(|(mut row, t)| {
+                row.confirmed = t.confirmed(&ctx, &row.attendees.iter().collect::<Vec<_>>());
+                row.facts = t.facts;
+                row
+            })
+            .collect(),
+        ideas: ideas
+            .into_iter()
+            .map(|a| {
+                let mut row = a.row;
+                row.confirmed = a.trace.confirmed(&ctx, &[]);
+                row.facts = a.trace.facts;
+                row
+            })
+            .collect(),
+        facts,
+    }
+}
