@@ -80,9 +80,11 @@ pub struct State {
 }
 
 /// Apply corrections (in `at` order, then id) to the facts of `k`.
-fn effective_facts(k: &Knowledge) -> BTreeMap<FactId, Fact> {
+/// Facts retracted by an unconfirmed (model-made) correction are also returned.
+fn effective_facts(k: &Knowledge) -> (BTreeMap<FactId, Fact>, Vec<Fact>) {
     let mut facts: BTreeMap<FactId, Fact> = BTreeMap::new();
     let mut corrections = Vec::new();
+    let mut model_retracted = Vec::new();
     for r in &k.records {
         match r {
             Record::Fact(f) => {
@@ -96,7 +98,11 @@ fn effective_facts(k: &Knowledge) -> BTreeMap<FactId, Fact> {
         let owner_confirmed = c.status == Status::Confirmed;
         match &c.op {
             CorrectionOp::Retract { fact } => {
-                facts.remove(fact);
+                if let Some(f) = facts.remove(fact) {
+                    if c.status == Status::Unconfirmed {
+                        model_retracted.push(f);
+                    }
+                }
             }
             CorrectionOp::Confirm { fact } => {
                 if owner_confirmed {
@@ -117,7 +123,7 @@ fn effective_facts(k: &Knowledge) -> BTreeMap<FactId, Fact> {
             CorrectionOp::MergeEntity { .. } | CorrectionOp::ConfirmEntity { .. } => {}
         }
     }
-    facts
+    (facts, model_retracted)
 }
 
 struct Ctx<'a> {
@@ -148,15 +154,23 @@ fn start_of(w: &When) -> NaiveDate {
 struct Trace {
     facts: Vec<FactId>,
     all_confirmed: bool,
+    /// True once a fact with an effect on the row was applied.
+    applied: bool,
 }
 
 impl Trace {
     fn new() -> Self {
-        Trace { facts: Vec::new(), all_confirmed: true }
+        Trace { facts: Vec::new(), all_confirmed: true, applied: false }
     }
     fn add(&mut self, f: &Fact) {
         self.facts.push(f.id.clone());
         self.all_confirmed &= f.status == Status::Confirmed;
+        self.applied = true;
+    }
+    /// A fact the model retracted: listed and unconfirmed, but with no effect.
+    fn add_retracted(&mut self, f: &Fact) {
+        self.facts.push(f.id.clone());
+        self.all_confirmed = false;
     }
     fn confirmed(&self, ctx: &Ctx, entities: &[&EntityId]) -> bool {
         self.all_confirmed && entities.iter().all(|e| ctx.entity_confirmed(e))
@@ -188,11 +202,12 @@ struct MetricAcc {
 
 pub fn compute(k: &Knowledge, notes: &[Note], reg: &Registry) -> State {
     let ctx = Ctx { reg };
-    let facts = effective_facts(k);
+    let (facts, retracted) = effective_facts(k);
     let captured: HashMap<&NoteId, _> = notes.iter().map(|n| (&n.id, n.captured_at)).collect();
 
     let mut ordered: Vec<(NaiveDate, chrono::DateTime<chrono::FixedOffset>, &Fact)> = facts
         .values()
+        .chain(retracted.iter())
         .map(|f| {
             let cap = captured.get(&f.note).copied();
             let date = match &f.when {
@@ -213,6 +228,10 @@ pub fn compute(k: &Knowledge, notes: &[Note], reg: &Registry) -> State {
 
     for (date, _, f) in &ordered {
         let date = *date;
+        if !facts.contains_key(&f.id) {
+            attach_retracted(f, &ctx, &mut items, &mut decisions, &mut metrics);
+            continue;
+        }
         match &f.body {
             FactBody::Item { op, item, to, to_status, due, project, .. } => {
                 let key = ctx.map(item);
@@ -251,7 +270,11 @@ pub fn compute(k: &Knowledge, notes: &[Note], reg: &Registry) -> State {
                         }
                     }
                     ItemOp::Due => st.due = due.clone(),
-                    ItemOp::LinkProject => st.project = ctx.map_opt(project),
+                    ItemOp::LinkProject => {
+                        if project.is_some() {
+                            st.project = ctx.map_opt(project);
+                        }
+                    }
                     ItemOp::Comment => {}
                 }
             }
@@ -282,6 +305,22 @@ pub fn compute(k: &Knowledge, notes: &[Note], reg: &Registry) -> State {
                         if let Some(d) = hit {
                             d.row.in_force = false;
                             d.trace.add(f);
+                        }
+                        if *op == DecisionOp::Supersede {
+                            let mut trace = Trace::new();
+                            trace.add(f);
+                            decisions.push(DecAcc {
+                                row: DecisionRow {
+                                    project,
+                                    text: text.clone(),
+                                    when: date,
+                                    in_force: true,
+                                    facts: Vec::new(),
+                                    confirmed: false,
+                                },
+                                trace,
+                                head: f.id.clone(),
+                            });
                         }
                     }
                 }
@@ -355,6 +394,7 @@ pub fn compute(k: &Knowledge, notes: &[Note], reg: &Registry) -> State {
     State {
         items: items
             .into_values()
+            .filter(|a| a.trace.applied)
             .map(|a| {
                 let mut st = a.st;
                 let mut named: Vec<&EntityId> = vec![&a.item];
@@ -384,6 +424,7 @@ pub fn compute(k: &Knowledge, notes: &[Note], reg: &Registry) -> State {
             .collect(),
         metrics: metrics
             .into_iter()
+            .filter(|(_, a)| a.trace.applied)
             .map(|(name, mut a)| {
                 // Stable: points were pushed in effective order.
                 a.points.sort_by_key(|p| p.0);
@@ -415,5 +456,55 @@ pub fn compute(k: &Knowledge, notes: &[Note], reg: &Registry) -> State {
             })
             .collect(),
         facts,
+    }
+}
+
+/// Record a model-retracted fact against the row it would have fed, without applying it.
+fn attach_retracted(
+    f: &Fact,
+    ctx: &Ctx,
+    items: &mut BTreeMap<EntityId, ItemAcc>,
+    decisions: &mut [DecAcc],
+    metrics: &mut BTreeMap<String, MetricAcc>,
+) {
+    match &f.body {
+        FactBody::Item { item, .. } => {
+            let key = ctx.map(item);
+            items
+                .entry(key.clone())
+                .or_insert_with(|| ItemAcc {
+                    st: ItemState {
+                        owner: None,
+                        status: ItemStatus::Open,
+                        since: None,
+                        due: None,
+                        project: None,
+                        facts: Vec::new(),
+                        confirmed: false,
+                    },
+                    trace: Trace::new(),
+                    item: key,
+                })
+                .trace
+                .add_retracted(f);
+        }
+        FactBody::Metric { name, .. } => {
+            metrics
+                .entry(fold(name))
+                .or_insert_with(|| MetricAcc { points: Vec::new(), trace: Trace::new() })
+                .trace
+                .add_retracted(f);
+        }
+        FactBody::Decision { op: DecisionOp::Reverse | DecisionOp::Supersede, project, target, .. } => {
+            let project = ctx.map_opt(project);
+            let hit = match target {
+                Some(t) => decisions.iter_mut().find(|d| &d.head == t),
+                None => decisions.iter_mut().rev().find(|d| d.row.project == project),
+            };
+            if let Some(d) = hit {
+                d.trace.add_retracted(f);
+            }
+        }
+        _ => {}
     }
 }

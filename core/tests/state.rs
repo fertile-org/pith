@@ -212,7 +212,60 @@ fn reverse_decision_not_in_force() {
     );
     let s = run(&k, &[note("n1", 1), note("n2", 3), note("n3", 4)]);
     let by: Vec<(&str, bool)> = s.decisions.iter().map(|r| (r.text.as_str(), r.in_force)).collect();
-    assert_eq!(by, vec![("use A", false), ("use B", false), ("other", true)]);
+    assert_eq!(by, vec![("use A", false), ("use B", false), ("other", true), ("x", true)]);
+    assert_eq!(s.decisions[3].facts, vec![FactId::new("f5")]);
+    assert_eq!(s.decisions[3].when, d(4));
+}
+
+#[test]
+fn supersede_can_target_earlier_supersede() {
+    let k = knowledge(
+        vec![
+            fact("f1", "n1", "b1", decision(DecisionOp::Make, Some("project/web"), "A", None), Some(d(1)), 0),
+            fact("f2", "n1", "b1", decision(DecisionOp::Supersede, Some("project/web"), "B", None), Some(d(2)), 1),
+            fact("f3", "n1", "b1", decision(DecisionOp::Supersede, Some("project/web"), "C", Some("f2")), Some(d(3)), 2),
+        ],
+        base_entities(),
+    );
+    let s = run(&k, &[note("n1", 1)]);
+    let by: Vec<(&str, bool)> = s.decisions.iter().map(|r| (r.text.as_str(), r.in_force)).collect();
+    assert_eq!(by, vec![("A", false), ("B", false), ("C", true)]);
+}
+
+#[test]
+fn model_retract_leaves_unconfirmed_trace() {
+    let src = CorrectionSource::Model { note: NoteId::new("n2"), quote: "never mind".into() };
+    let k = knowledge(
+        vec![
+            fact("f1", "n1", "b1", item(ItemOp::Assign, "item/abc-1", Some("person/alex"), None), Some(d(1)), 0),
+            fact("f2", "n1", "b1", item(ItemOp::Status, "item/abc-1", None, Some(ItemStatus::Done)), Some(d(2)), 1),
+            corr("c1", CorrectionOp::Retract { fact: FactId::new("f2") }, src, Status::Unconfirmed, 0),
+        ],
+        base_entities(),
+    );
+    let s = run(&k, &[note("n1", 1)]);
+    let it = &s.items[&eid("item/abc-1")];
+    assert_eq!(it.status, ItemStatus::InProgress);
+    assert!(!it.confirmed);
+    assert_eq!(it.facts, vec![FactId::new("f1"), FactId::new("f2")]);
+    assert!(!s.facts.contains_key(&FactId::new("f2")));
+}
+
+#[test]
+fn link_project_none_keeps_project() {
+    let mut link = item(ItemOp::LinkProject, "item/abc-1", None, None);
+    if let FactBody::Item { project, .. } = &mut link {
+        *project = Some(eid("project/web"));
+    }
+    let k = knowledge(
+        vec![
+            fact("f1", "n1", "b1", link, Some(d(1)), 0),
+            fact("f2", "n1", "b1", item(ItemOp::LinkProject, "item/abc-1", None, None), Some(d(2)), 1),
+        ],
+        base_entities(),
+    );
+    let s = run(&k, &[note("n1", 1)]);
+    assert_eq!(s.items[&eid("item/abc-1")].project, Some(eid("project/web")));
 }
 
 fn metric(name: &str, v: f64, unit: Option<&str>) -> FactBody {
