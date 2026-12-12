@@ -39,6 +39,7 @@ fn bundle(items: Vec<BundleItem>) -> Bundle {
 fn answer(claims: Vec<(&str, Vec<&str>)>) -> Answer {
     Answer {
         summary: "s".into(),
+        summary_flag: None,
         claims: claims
             .into_iter()
             .map(|(t, c)| Claim { text: t.into(), cites: c.into_iter().map(String::from).collect(), flag: None })
@@ -186,7 +187,7 @@ fn retrieve_history_uses_facts_and_search_uses_terms() {
     let mut p = plan(&[], &[], Mode::Search);
     p.terms = vec!["export".into()];
     let s = ask::retrieve(&l.idx, &l.st, &l.reg, &p, &[], 30_000);
-    assert!(s.items.iter().any(|i| i.kind == "note" && i.text.contains("DEF-2")), "{:?}", s.items);
+    assert!(s.items.iter().any(|i| i.kind == "note" && i.text.contains("DEF-2") && !i.confirmed), "{:?}", s.items);
 }
 
 #[test]
@@ -335,11 +336,115 @@ fn ask_end_to_end_replay() {
     assert!(ans.claims[0].cites.iter().all(|c| c.starts_with("row:")));
     assert_eq!(ans.claims[0].flag, Some(Flag::Unconfirmed));
     assert_eq!(ans.claims[2].flag, Some(Flag::Unsupported));
-    let out = ask::render(&ans);
-    assert!(out.starts_with("Alex and Lan each have one item."), "{out}");
+    let out = ask::render(&ans, &used);
+    assert!(out.starts_with("Alex and Lan each have one item. [unconfirmed]\n"), "{out}");
     assert!(out.contains("Alex is working on ABC-1 [unconfirmed]"), "{out}");
     assert!(out.contains("row:item/abc-1"), "{out}");
     assert!(out.contains("[unsupported — no source]"), "{out}");
     // Pin the id type used by tests above.
     let _ = FactId::new("f_x");
+}
+
+fn summarised(summary: &str, claims: Vec<(&str, Vec<&str>)>, b: &Bundle) -> Answer {
+    let mut a = answer(claims);
+    a.summary = summary.into();
+    ask::verify(a, b)
+}
+
+#[test]
+fn summary_is_verified_and_labelled() {
+    let b = bundle(vec![item("f_1", "metric latency 40", Some("latency is down 40%"), Some("2026-12-02"), true)]);
+    let bad = summarised("Latency fell by 7 points", vec![("latency 40%", vec!["f_1"])], &b);
+    assert_eq!(bad.summary_flag, Some(Flag::Unsupported));
+    assert!(ask::render(&bad, &b).starts_with("Latency fell by 7 points [unverified summary]\n"));
+    let bad_date = summarised("Latency changed on 2026-12-09", vec![("latency 40%", vec!["f_1"])], &b);
+    assert_eq!(bad_date.summary_flag, Some(Flag::Unsupported));
+
+    let clean = summarised("Latency is down 40% since 2026-12-02", vec![("latency 40%", vec!["f_1"])], &b);
+    assert_eq!(clean.summary_flag, None);
+    assert!(ask::render(&clean, &b).starts_with("Latency is down 40% since 2026-12-02\n"));
+
+    let b2 = bundle(vec![item("f_2", "x", Some("x"), None, false)]);
+    let unconf = summarised("Something happened", vec![("x", vec!["f_2"])], &b2);
+    assert_eq!(unconf.summary_flag, Some(Flag::Unconfirmed));
+    assert!(ask::render(&unconf, &b2).starts_with("Something happened [unconfirmed]\n"));
+    let json = serde_json::to_value(&bad).unwrap();
+    assert_eq!(json["summary_flag"], "unsupported");
+    // A model-sent summary_flag is ignored.
+    let parsed: Answer = serde_json::from_value(json!({"summary": "s", "summary_flag": "bogus", "claims": []})).unwrap();
+    assert_eq!(parsed.summary_flag, None);
+}
+
+#[test]
+fn render_shows_partial_when_truncated() {
+    let mut b = bundle(vec![]);
+    let a = ask::verify(answer(vec![]), &b);
+    assert!(!ask::render(&a, &b).contains("Partial"));
+    b.truncated = Some("Over the size budget: 3 of the oldest items were left out.".into());
+    let out = ask::render(&a, &b);
+    assert!(out.contains("Partial: Over the size budget: 3 of the oldest items were left out."), "{out}");
+    assert!(include_str!("../prompts/answer.md").contains("partial"));
+}
+
+#[test]
+fn ask_errors_on_missing_or_corrupt_index() {
+    let (dir, kb) = filed_kb();
+    let rec = dir.path().join("err-rec");
+    let question = "What happened to DEF-2?";
+    let now = t0() + secs(900);
+    let l = load(&kb);
+    record(
+        &rec,
+        &ask::plan_request(question, &l.reg, now.date_naive()),
+        json!({"entities": ["DEF-2"], "types": ["item"], "mode": "history", "terms": []}),
+    );
+    let model = Replay::from_dir(&rec);
+    drop(l);
+    let index = kb.pith_dir().join("index.sqlite");
+    std::fs::write(&index, b"this is not a database, not even close, padding padding padding padding").unwrap();
+    assert!(ask::ask(&kb, &model, &Config::default(), question, now).is_err());
+    std::fs::remove_file(&index).unwrap();
+    assert!(ask::ask(&kb, &model, &Config::default(), question, now).is_err());
+}
+
+#[test]
+fn try_retrieve_propagates_index_errors() {
+    let (_d, kb) = filed_kb();
+    let l = load(&kb);
+    let index = kb.pith_dir().join("index.sqlite");
+    // Replace the file under the open handle's path with garbage and reopen.
+    std::fs::write(&index, b"garbage garbage garbage garbage garbage garbage garbage garbage garbage").unwrap();
+    let bad = Index::open(&kb).unwrap();
+    let p = plan(&["DEF-2"], &["item"], Mode::History);
+    assert!(ask::try_retrieve(&bad, &l.st, &l.reg, &p, &[], 30_000).is_err());
+    let mut s = plan(&[], &[], Mode::Search);
+    s.terms = vec!["export".into()];
+    assert!(ask::try_retrieve(&bad, &l.st, &l.reg, &s, &[], 30_000).is_err());
+}
+
+#[test]
+fn current_mode_falls_back_to_history_for_shipped_and_filters_metrics() {
+    let (dir, kb) = setup();
+    let notes = vec![
+        add(&kb, "Lan shipped the checkout page; latency is 40% lower", t0()),
+    ];
+    let reply = json!({"notes":[
+        {"note": notes[0].id, "no_facts": false, "corrections": [], "facts": [
+            {"type":"shipped","what":"checkout page","quote":"shipped the checkout page"},
+            {"type":"metric","name":"latency","value":40,"unit":"%","quote":"latency is 40% lower"}]}
+    ]});
+    let report = file(&kb, &dir.path().join("rec"), &notes, reply, t0() + secs(600));
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    let l = load(&kb);
+    let b = ask::retrieve(&l.idx, &l.st, &l.reg, &plan(&[], &["shipped"], Mode::Current), &[], 30_000);
+    assert_eq!(b.items.len(), 1, "{:?}", b.items);
+    assert_eq!(b.items[0].kind, "fact");
+    assert!(b.items[0].text.contains("checkout page"));
+
+    let all = ask::retrieve(&l.idx, &l.st, &l.reg, &plan(&[], &["metric"], Mode::Current), &[], 30_000);
+    assert_eq!(all.items.len(), 1, "{:?}", all.items);
+    let named = ask::retrieve(&l.idx, &l.st, &l.reg, &plan(&["latency"], &["metric"], Mode::Current), &[], 30_000);
+    assert_eq!(named.items.len(), 1);
+    let other = ask::retrieve(&l.idx, &l.st, &l.reg, &plan(&["Lan"], &["metric"], Mode::Current), &[], 30_000);
+    assert!(other.items.is_empty(), "{:?}", other.items);
 }

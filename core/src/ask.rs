@@ -115,6 +115,9 @@ pub struct Claim {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Answer {
     pub summary: String,
+    /// Only code sets this; whatever the model sends is ignored.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub summary_flag: Option<Flag>,
     pub claims: Vec<Claim>,
     #[serde(default)]
     pub suggested_view: String,
@@ -346,7 +349,11 @@ fn current_rows(state: &State, reg: &Registry, plan: &QueryPlan, ents: &BTreeSet
         }
     }
     if types.contains(&"metric") {
+        let names: Vec<String> = plan.entities.iter().map(|e| fold(e)).collect();
         for (key, m) in &state.metrics {
+            if !all && !names.iter().any(|n| !n.is_empty() && fold(key).contains(n.as_str())) {
+                continue;
+            }
             let (v, unit, when) = &m.latest;
             out.push(BundleItem {
                 id: format!("row:metric:{key}"),
@@ -373,6 +380,7 @@ struct Entry {
     agg: Option<(String, String)>,
 }
 
+/// `try_retrieve` for callers that accept an empty bundle when the index fails.
 pub fn retrieve(
     idx: &Index,
     state: &State,
@@ -381,31 +389,57 @@ pub fn retrieve(
     unfiled: &[Note],
     budget_tokens: usize,
 ) -> Bundle {
+    try_retrieve(idx, state, reg, plan, unfiled, budget_tokens).unwrap_or_default()
+}
+
+fn history_items(
+    idx: &Index,
+    reg: &Registry,
+    plan: &QueryPlan,
+    ents: &BTreeSet<EntityId>,
+    types: &[String],
+) -> Result<Vec<(BundleItem, Option<(String, String)>)>> {
+    // Planned names that matched nothing known select nothing.
+    if !plan.entities.is_empty() && ents.is_empty() {
+        return Ok(Vec::new());
+    }
+    let filter = FactFilter { entities: ents.iter().cloned().collect(), types: types.to_vec(), from: plan.from, to: plan.to };
+    let mut out = Vec::new();
+    for f in idx.facts_where(&filter)? {
+        let mut e: Vec<String> = f.body.entities().iter().map(|e| canon(reg, e).to_string()).collect();
+        e.sort();
+        let metric = match &f.body {
+            FactBody::Metric { name, .. } => name.clone(),
+            _ => String::new(),
+        };
+        let key = (format!("{}{}", e.join("|"), metric), f.body.type_name().to_string());
+        out.push((fact_item(&f, reg), Some(key)));
+    }
+    Ok(out)
+}
+
+/// Retrieve the bundle; any index failure is an error, never an empty bundle.
+pub fn try_retrieve(
+    idx: &Index,
+    state: &State,
+    reg: &Registry,
+    plan: &QueryPlan,
+    unfiled: &[Note],
+    budget_tokens: usize,
+) -> Result<Bundle> {
     let (ents, unknown) = resolve_names(reg, &plan.entities);
     let mut raw: Vec<(BundleItem, Option<(String, String)>)> = Vec::new();
     match plan.mode {
-        Mode::Current => raw.extend(current_rows(state, reg, plan, &ents).into_iter().map(|i| (i, None))),
-        Mode::History => {
-            let filter = FactFilter {
-                entities: ents.iter().cloned().collect(),
-                types: plan.types.clone(),
-                from: plan.from,
-                to: plan.to,
-            };
-            // Planned names that matched nothing known select nothing.
-            let nothing = !plan.entities.is_empty() && ents.is_empty();
-            let facts = if nothing { Vec::new() } else { idx.facts_where(&filter).unwrap_or_default() };
-            for f in &facts {
-                let mut e: Vec<String> = f.body.entities().iter().map(|e| canon(reg, e).to_string()).collect();
-                e.sort();
-                let metric = match &f.body {
-                    FactBody::Metric { name, .. } => name.clone(),
-                    _ => String::new(),
-                };
-                let key = (format!("{}{}", e.join("|"), metric), f.body.type_name().to_string());
-                raw.push((fact_item(f, reg), Some(key)));
+        Mode::Current => {
+            raw.extend(current_rows(state, reg, plan, &ents).into_iter().map(|i| (i, None)));
+            // Kinds with no state row come from the facts.
+            let hist: Vec<String> =
+                plan.types.iter().filter(|t| ["shipped", "meeting", "idea"].contains(&t.as_str())).cloned().collect();
+            if !hist.is_empty() {
+                raw.extend(history_items(idx, reg, plan, &ents, &hist)?);
             }
         }
+        Mode::History => raw.extend(history_items(idx, reg, plan, &ents, &plan.types)?),
         Mode::Search => {
             let mut terms: Vec<String> = plan.terms.iter().chain(unknown.iter()).cloned().collect();
             if terms.is_empty() {
@@ -413,7 +447,7 @@ pub fn retrieve(
             }
             let mut seen = HashSet::new();
             for t in &terms {
-                for hit in idx.search(t, SEARCH_LIMIT).unwrap_or_default() {
+                for hit in idx.search(t, SEARCH_LIMIT)? {
                     if !seen.insert(hit.id.clone()) {
                         continue;
                     }
@@ -421,7 +455,7 @@ pub fn retrieve(
                         if let Some(f) = state.facts.get(&FactId::new(hit.id.clone())) {
                             raw.push((fact_item(f, reg), None));
                         }
-                    } else if let Ok(Some(text)) = idx.note_text(&hit.id) {
+                    } else if let Some(text) = idx.note_text(&hit.id)? {
                         raw.push((
                             BundleItem {
                                 date: note_date(&hit.id),
@@ -429,7 +463,7 @@ pub fn retrieve(
                                 kind: "note".into(),
                                 text: cap(&text),
                                 quote: None,
-                                confirmed: true,
+                                confirmed: false,
                                 facts: vec![],
                             },
                             None,
@@ -472,7 +506,7 @@ pub fn retrieve(
     };
     let budget_chars = budget_tokens.saturating_mul(3);
     if size(&build(&entries, None)) <= budget_chars {
-        return build(&entries, None);
+        return Ok(build(&entries, None));
     }
 
     // Over budget: keep only the latest fact per (entity, type) ...
@@ -503,7 +537,7 @@ pub fn retrieve(
         let total = size(&bundle);
         if total <= budget_chars || entries.is_empty() {
             entries.sort_by_key(|e| e.pos);
-            return build(&entries, truncation_note(folded, dropped));
+            return Ok(build(&entries, truncation_note(folded, dropped)));
         }
         let avg = (total / entries.len()).max(1);
         let k = ((total - budget_chars) / (2 * avg)).clamp(1, entries.len());
@@ -598,32 +632,23 @@ fn numbers(s: &str) -> Vec<(String, bool)> {
     num_re().captures_iter(s).map(|c| (c[1].replace(',', "."), c.get(2).is_some())).collect()
 }
 
-fn claim_flag(c: &Claim, bundle: &Bundle) -> Option<Flag> {
-    if c.cites.is_empty() {
-        return Some(Flag::Unsupported);
-    }
-    let mut cited = Vec::new();
-    for id in &c.cites {
-        match bundle.items.iter().find(|i| &i.id == id) {
-            Some(i) => cited.push(i),
-            None => return Some(Flag::Unsupported),
-        }
-    }
+/// True when every date and number in `text` appears in the text, quote or
+/// date of one of `cited` (dates are not re-checked as numbers).
+fn tokens_supported(text: &str, cited: &[&BundleItem]) -> bool {
     let sources: Vec<String> =
         cited.iter().map(|i| format!("{}\n{}", i.text, i.quote.as_deref().unwrap_or(""))).collect();
-
-    let (isos, rest) = take(iso_re(), &c.text);
+    let (isos, rest) = take(iso_re(), text);
     let (dms, rest) = take(dm_re(), &rest);
     for iso in isos {
         let ok = cited.iter().zip(&sources).any(|(i, s)| {
             i.date.is_some_and(|d| d.to_string() == iso) || iso_re().find_iter(s).any(|m| m.as_str() == iso)
         });
         if !ok {
-            return Some(Flag::Unsupported);
+            return false;
         }
     }
     for dm in dms {
-        let Some((d, m, y)) = parse_dm(dm) else { return Some(Flag::Unsupported) };
+        let Some((d, m, y)) = parse_dm(dm) else { return false };
         let ok = cited.iter().zip(&sources).any(|(i, s)| {
             i.date.is_some_and(|x| x.day() == d && x.month() == m && y.is_none_or(|y| x.year() == y))
                 || dm_re().find_iter(s).filter_map(|t| parse_dm(t.as_str())).any(|(sd, sm, sy)| {
@@ -631,7 +656,7 @@ fn claim_flag(c: &Claim, bundle: &Bundle) -> Option<Flag> {
                 })
         });
         if !ok {
-            return Some(Flag::Unsupported);
+            return false;
         }
     }
     // Source numbers exclude the digits of dates.
@@ -643,11 +668,22 @@ fn claim_flag(c: &Claim, bundle: &Bundle) -> Option<Flag> {
             numbers(&s)
         })
         .collect();
-    for (n, pct) in numbers(&rest) {
-        let ok = have.contains(&(n.clone(), pct)) || (!pct && have.contains(&(n, true)));
-        if !ok {
-            return Some(Flag::Unsupported);
+    numbers(&rest).into_iter().all(|(n, pct)| have.contains(&(n.clone(), pct)) || (!pct && have.contains(&(n, true))))
+}
+
+fn claim_flag(c: &Claim, bundle: &Bundle) -> Option<Flag> {
+    if c.cites.is_empty() {
+        return Some(Flag::Unsupported);
+    }
+    let mut cited = Vec::new();
+    for id in &c.cites {
+        match bundle.items.iter().find(|i| &i.id == id) {
+            Some(i) => cited.push(i),
+            None => return Some(Flag::Unsupported),
         }
+    }
+    if !tokens_supported(&c.text, &cited) {
+        return Some(Flag::Unsupported);
     }
     if cited.iter().any(|i| !i.confirmed) {
         return Some(Flag::Unconfirmed);
@@ -660,6 +696,14 @@ pub fn verify(mut ans: Answer, bundle: &Bundle) -> Answer {
     for c in &mut ans.claims {
         c.flag = claim_flag(c, bundle);
     }
+    let all: Vec<&BundleItem> = bundle.items.iter().collect();
+    ans.summary_flag = if !tokens_supported(&ans.summary, &all) {
+        Some(Flag::Unsupported)
+    } else if ans.claims.iter().any(|c| c.flag.is_some()) {
+        Some(Flag::Unconfirmed)
+    } else {
+        None
+    };
     ans
 }
 
@@ -677,14 +721,21 @@ pub fn ask(
     let idx = Index::open(kb)?;
     let waiting = filer::unfiled(kb, &k, &notes, now);
     let planned = plan(model, question, &reg, now.date_naive()).context("planning the lookup")?;
-    let bundle = retrieve(&idx, &st, &reg, &planned, &waiting, cfg.bundle_budget_tokens);
+    let bundle = try_retrieve(&idx, &st, &reg, &planned, &waiting, cfg.bundle_budget_tokens)
+        .context("retrieving from the index")?;
     let ans = verify(answer(model, question, &bundle).context("answering")?, &bundle);
     Ok((ans, bundle))
 }
 
-/// The text the CLI prints: the summary, then each claim with its flag and sources.
-pub fn render(ans: &Answer) -> String {
-    let mut out = format!("{}\n", ans.summary);
+/// The text the CLI prints: the summary, then each claim with its flag and
+/// sources, then a note when the bundle was cut down.
+pub fn render(ans: &Answer, bundle: &Bundle) -> String {
+    let label = match ans.summary_flag {
+        Some(Flag::Unsupported) => " [unverified summary]",
+        Some(Flag::Unconfirmed) => " [unconfirmed]",
+        None => "",
+    };
+    let mut out = format!("{}{label}\n", ans.summary);
     for c in &ans.claims {
         let flag = match c.flag {
             Some(Flag::Unconfirmed) => " [unconfirmed]",
@@ -695,5 +746,8 @@ pub fn render(ans: &Answer) -> String {
         out += &format!("\n- {}{flag}{src}", c.text);
     }
     out.push('\n');
+    if let Some(t) = &bundle.truncated {
+        out += &format!("\nPartial: {t}\n");
+    }
     out
 }

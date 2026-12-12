@@ -222,11 +222,11 @@ fn main() -> Result<()> {
             let kb = open_kb(cli.kb)?;
             let cfg = Config::load_from(&Config::path())?;
             let model = pith_core::llm::model_from_config(&cfg)?;
-            let (ans, _) = pith_core::ask::ask(&kb, model.as_ref(), &cfg, &question, chrono::Local::now().fixed_offset())?;
+            let (ans, bundle) = pith_core::ask::ask(&kb, model.as_ref(), &cfg, &question, chrono::Local::now().fixed_offset())?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&ans)?);
             } else {
-                print!("{}", pith_core::ask::render(&ans));
+                print!("{}", pith_core::ask::render(&ans, &bundle));
             }
         }
         Command::Rebuild => {
