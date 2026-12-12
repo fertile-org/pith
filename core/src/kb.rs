@@ -3,10 +3,12 @@
 use crate::text::nfc;
 use crate::ids::{new_batch_id, new_device_id};
 use anyhow::{bail, Context, Result};
-use chrono::{Local, SecondsFormat};
-use serde_json::json;
+use crate::entities::{EntityKind, EntityOp, EntityRecord};
+use crate::ids::EntityId;
+use crate::records::Status;
+use crate::store;
+use chrono::{Local, Timelike};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 const AGENTS_TEMPLATE: &str = include_str!("../templates/AGENTS.md");
@@ -71,35 +73,23 @@ impl Kb {
         self.root.join(".pith")
     }
 
-    /// Interim: Task 4 replaces this with `store::append_batch`; same on-disk shape.
     fn write_owner(&self, owner: &str, aliases: &[String]) -> Result<()> {
         let batch = new_batch_id();
-        let at = Local::now().to_rfc3339_opts(SecondsFormat::Secs, false);
-        let mut lines = vec![json!({
-            "batch": batch, "op": "create", "id": "person/me", "kind": "person",
-            "name": owner, "status": "confirmed", "at": at,
+        let at = Local::now().fixed_offset().with_nanosecond(0).expect("zero nanos");
+        let me = EntityId::new("person/me");
+        let rec = |op| EntityRecord { batch: batch.clone(), op, status: Status::Confirmed, at };
+        let mut entities = vec![rec(EntityOp::Create {
+            id: me.clone(),
+            kind: EntityKind::Person,
+            name: owner.to_string(),
         })];
         let mut seen = std::collections::HashSet::new();
         let all = std::iter::once(owner.to_string()).chain(aliases.iter().map(|a| nfc(a.trim())));
         for alias in all.filter(|a| !a.is_empty() && seen.insert(a.clone())) {
-            lines.push(json!({
-                "batch": batch, "op": "alias", "id": "person/me",
-                "alias": alias, "status": "confirmed", "at": at,
-            }));
+            entities.push(rec(EntityOp::Alias { id: me.clone(), alias }));
         }
-        append_lines(&self.facts_dir().join("entities.jsonl"), &lines)?;
-        let end = json!({"kind": "batch_end", "batch": batch, "at": at});
-        append_lines(&self.facts_dir().join("filed.jsonl"), &[end])
+        store::append_batch(self, &batch, &[], &entities, &[], at)
     }
-}
-
-fn append_lines(path: &Path, lines: &[serde_json::Value]) -> Result<()> {
-    let mut f = fs::OpenOptions::new().create(true).append(true).open(path)?;
-    for l in lines {
-        writeln!(f, "{l}")?;
-    }
-    f.sync_all()?;
-    Ok(())
 }
 
 fn load_or_create_device(root: &Path) -> Result<String> {

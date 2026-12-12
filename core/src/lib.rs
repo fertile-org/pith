@@ -4,3 +4,6 @@ pub mod ids;
 pub mod kb;
 pub mod text;
 pub mod inbox;
+pub mod entities;
+pub mod records;
+pub mod store;
