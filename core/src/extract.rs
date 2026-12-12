@@ -1,0 +1,356 @@
+//! Extraction request: gather the context a batch needs, build the model
+//! request, and define the shape the model must answer in.
+
+use crate::config::Config;
+use crate::entities::{entity_id, EntityKind, Registry, Resolution};
+use crate::ids::{EntityId, FactId, NoteId};
+use crate::inbox::Note;
+use crate::llm::JsonRequest;
+use crate::prep::{prepare, Prepared};
+use crate::records::{DecisionOp, Fact, IdeaOp, IdeaStatus, ItemOp, ItemStatus, Outcome, When};
+use crate::state::{ItemState, State};
+use crate::store::Knowledge;
+use crate::text::fold;
+use chrono::{FixedOffset, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+const RECENT_NOTES: usize = 20;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EntitySummary {
+    pub id: EntityId,
+    pub kind: EntityKind,
+    pub name: String,
+    pub aliases: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BatchContext {
+    pub notes: Vec<Prepared>,
+    pub entities: Vec<EntitySummary>,
+    pub open_items: Vec<(EntityId, ItemState)>,
+    pub recent: Vec<(Note, Vec<Fact>)>,
+    pub today: NaiveDate,
+    pub tz: FixedOffset,
+}
+
+/// Model-facing mirror of `FactBody`: entities are names, not ids.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RawBody {
+    Item {
+        op: ItemOp,
+        item: String,
+        #[serde(default)]
+        to: Option<String>,
+        #[serde(default)]
+        to_status: Option<ItemStatus>,
+        #[serde(default)]
+        due: Option<When>,
+        #[serde(default)]
+        project: Option<String>,
+        #[serde(default)]
+        text: Option<String>,
+    },
+    Decision {
+        op: DecisionOp,
+        #[serde(default)]
+        project: Option<String>,
+        text: String,
+        #[serde(default)]
+        target: Option<FactId>,
+    },
+    Shipped {
+        what: String,
+        #[serde(default)]
+        project: Option<String>,
+        #[serde(default)]
+        impact: Option<String>,
+    },
+    Metric {
+        name: String,
+        value: f64,
+        #[serde(default)]
+        unit: Option<String>,
+    },
+    Meeting {
+        #[serde(default)]
+        meeting_kind: Option<String>,
+        #[serde(default)]
+        attendees: Vec<String>,
+    },
+    Idea {
+        op: IdeaOp,
+        text: String,
+        #[serde(default)]
+        to_status: Option<IdeaStatus>,
+    },
+    Note {
+        #[serde(default)]
+        tags: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RawFact {
+    #[serde(flatten)]
+    pub body: RawBody,
+    #[serde(default)]
+    pub when: Option<When>,
+    #[serde(default)]
+    pub when_text: Option<String>,
+    pub quote: String,
+    #[serde(default)]
+    pub speaker: Option<String>,
+    #[serde(default)]
+    pub unsure: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RawCorrection {
+    /// `retract` or `replace`.
+    pub op: String,
+    pub fact: FactId,
+    #[serde(default)]
+    pub with: Option<RawFact>,
+    pub quote: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NoteExtract {
+    pub note: NoteId,
+    #[serde(default)]
+    pub no_facts: bool,
+    #[serde(default)]
+    pub facts: Vec<RawFact>,
+    #[serde(default)]
+    pub corrections: Vec<RawCorrection>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExtractOutput {
+    pub notes: Vec<NoteExtract>,
+}
+
+/// True when `needle` occurs in `hay` (both folded) as whole words.
+fn appears(hay: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let mut from = 0;
+    while let Some(i) = hay[from..].find(needle) {
+        let (s, e) = (from + i, from + i + needle.len());
+        let before = hay[..s].chars().next_back().map_or(true, |c| !c.is_alphanumeric());
+        let after = hay[e..].chars().next().map_or(true, |c| !c.is_alphanumeric());
+        if before && after {
+            return true;
+        }
+        from = s + hay[s..].chars().next().map_or(1, |c| c.len_utf8());
+    }
+    false
+}
+
+fn summary(e: &crate::entities::Entity) -> EntitySummary {
+    EntitySummary { id: e.id.clone(), kind: e.kind, name: e.name.clone(), aliases: e.aliases.clone() }
+}
+
+pub fn gather(
+    k: &Knowledge,
+    all_notes: &[Note],
+    batch: &[Note],
+    reg: &Registry,
+    state: &State,
+    cfg: &Config,
+) -> BatchContext {
+    let notes: Vec<Prepared> = batch.iter().map(|n| prepare(n, cfg.day_first)).collect();
+    let hay = fold(&batch.iter().map(|n| n.text.as_str()).collect::<Vec<_>>().join("\n"));
+
+    let mut matched: BTreeMap<EntityId, EntitySummary> = BTreeMap::new();
+    for e in reg.all() {
+        let hit = std::iter::once(&e.name).chain(e.aliases.iter()).any(|n| appears(&hay, &fold(n)));
+        if hit {
+            matched.insert(e.id.clone(), summary(e));
+        }
+    }
+    let mut key_items: BTreeSet<EntityId> = BTreeSet::new();
+    for p in &notes {
+        for m in &p.mentions {
+            match reg.resolve(EntityKind::Person, m) {
+                Resolution::Known(id) => {
+                    if let Some(e) = reg.get(&id) {
+                        matched.insert(e.id.clone(), summary(e));
+                    }
+                }
+                Resolution::Ambiguous { candidates, .. } => {
+                    for id in candidates {
+                        if let Some(e) = reg.get(&id) {
+                            matched.insert(e.id.clone(), summary(e));
+                        }
+                    }
+                }
+                Resolution::New(_) => {}
+            }
+        }
+        for key in &p.ticket_keys {
+            let id = entity_id(EntityKind::Item, key);
+            if let Some(e) = reg.get(&id) {
+                matched.insert(e.id.clone(), summary(e));
+                key_items.insert(e.id.clone());
+            }
+        }
+    }
+
+    let people: BTreeSet<&EntityId> =
+        matched.values().filter(|e| e.kind == EntityKind::Person).map(|e| &e.id).collect();
+    let open_items: Vec<(EntityId, ItemState)> = state
+        .items
+        .iter()
+        .filter(|(id, st)| {
+            let named = key_items.contains(*id);
+            let open = !matches!(st.status, ItemStatus::Done | ItemStatus::Dropped);
+            let owned = st
+                .owner
+                .as_ref()
+                .and_then(|o| reg.get(o))
+                .map_or(false, |o| people.contains(&o.id));
+            named || (open && owned)
+        })
+        .map(|(id, st)| (id.clone(), st.clone()))
+        .collect();
+
+    let mut filed: Vec<&crate::records::FiledLine> =
+        k.filed.iter().filter(|l| !matches!(l.outcome, Outcome::Failed { .. })).collect();
+    filed.sort_by_key(|l| l.at);
+    let mut seen = BTreeSet::new();
+    let mut recent: Vec<(Note, Vec<Fact>)> = Vec::new();
+    for line in filed.iter().rev() {
+        if recent.len() == RECENT_NOTES {
+            break;
+        }
+        if !seen.insert(line.note.clone()) {
+            continue;
+        }
+        let Some(note) = all_notes.iter().find(|n| n.id == line.note) else { continue };
+        let facts: Vec<Fact> = state.facts.values().filter(|f| f.note == note.id).cloned().collect();
+        recent.push((note.clone(), facts));
+    }
+    recent.reverse();
+
+    let (today, tz) = match batch.iter().map(|n| n.captured_at).max() {
+        Some(t) => (t.date_naive(), *t.offset()),
+        None => (Utc::now().date_naive(), FixedOffset::east_opt(0).expect("utc")),
+    };
+    BatchContext { notes, entities: matched.into_values().collect(), open_items, recent, today, tz }
+}
+
+fn schema() -> Value {
+    let fact = json!({
+        "type": "object",
+        "required": ["type", "quote"],
+        "properties": {
+            "type": {"enum": ["item", "decision", "shipped", "metric", "meeting", "idea", "note"]},
+            "op": {"type": "string"},
+            "item": {"type": "string"},
+            "to": {"type": "string"},
+            "to_status": {"type": "string"},
+            "due": {},
+            "project": {"type": "string"},
+            "text": {"type": "string"},
+            "target": {"type": "string"},
+            "what": {"type": "string"},
+            "impact": {"type": "string"},
+            "name": {"type": "string"},
+            "value": {"type": "number"},
+            "unit": {"type": "string"},
+            "meeting_kind": {"type": "string"},
+            "attendees": {"type": "array", "items": {"type": "string"}},
+            "tags": {"type": "array", "items": {"type": "string"}},
+            "when": {},
+            "when_text": {"type": "string"},
+            "quote": {"type": "string"},
+            "speaker": {"type": "string"},
+            "unsure": {"type": "boolean"}
+        }
+    });
+    json!({
+        "type": "object",
+        "required": ["notes"],
+        "properties": {
+            "notes": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["note", "no_facts", "facts", "corrections"],
+                    "properties": {
+                        "note": {"type": "string"},
+                        "no_facts": {"type": "boolean"},
+                        "facts": {"type": "array", "items": fact},
+                        "corrections": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "required": ["op", "fact", "quote"],
+                                "properties": {
+                                    "op": {"enum": ["retract", "replace"]},
+                                    "fact": {"type": "string"},
+                                    "with": fact,
+                                    "quote": {"type": "string"}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+pub fn request(ctx: &BatchContext) -> JsonRequest {
+    let notes: Vec<Value> = ctx
+        .notes
+        .iter()
+        .map(|p| {
+            json!({
+                "id": p.note.id,
+                "captured_at": p.note.captured_at.to_rfc3339(),
+                "text": p.note.text,
+                "ticket_keys": p.ticket_keys,
+                "mentions": p.mentions,
+            })
+        })
+        .collect();
+    let open_items: Vec<Value> = ctx
+        .open_items
+        .iter()
+        .map(|(id, st)| {
+            json!({
+                "item": id,
+                "owner": st.owner,
+                "status": st.status,
+                "since": st.since,
+                "due": st.due,
+                "project": st.project,
+            })
+        })
+        .collect();
+    let recent: Vec<Value> = ctx
+        .recent
+        .iter()
+        .map(|(n, facts)| json!({"id": n.id, "text": n.text, "facts": facts}))
+        .collect();
+    let user = json!({
+        "today": ctx.today,
+        "tz": ctx.tz.to_string(),
+        "notes": notes,
+        "entities": ctx.entities,
+        "open_items": open_items,
+        "recent": recent,
+    });
+    JsonRequest {
+        system: include_str!("../prompts/extract.md").to_string(),
+        user: user.to_string(),
+        schema: schema(),
+    }
+}

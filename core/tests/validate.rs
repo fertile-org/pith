@@ -1,0 +1,398 @@
+use chrono::{DateTime, FixedOffset, NaiveDate};
+use pith_core::config::Config;
+use pith_core::entities::*;
+use pith_core::extract::{self, BatchContext, ExtractOutput};
+use pith_core::ids::{BatchId, EntityId, FactId, NoteId};
+use pith_core::inbox::Note;
+use pith_core::prep::prepare;
+use pith_core::records::*;
+use pith_core::state::{compute, State};
+use pith_core::store::Knowledge;
+use pith_core::validate::{validate, Validated};
+use serde_json::json;
+
+fn now() -> DateTime<FixedOffset> {
+    DateTime::parse_from_rfc3339("2026-12-12T10:00:00+07:00").unwrap()
+}
+fn eid(s: &str) -> EntityId {
+    EntityId::new(s)
+}
+fn ent(op: EntityOp, status: Status) -> EntityRecord {
+    EntityRecord { batch: BatchId::new("b_old"), op, status, at: now() }
+}
+fn person(id: &str, name: &str) -> EntityRecord {
+    ent(EntityOp::Create { id: eid(id), kind: EntityKind::Person, name: name.into() }, Status::Confirmed)
+}
+fn base_entities() -> Vec<EntityRecord> {
+    vec![
+        person("person/me", "Hùng"),
+        ent(EntityOp::Alias { id: eid("person/me"), alias: "Minh".into() }, Status::Confirmed),
+        person("person/lan", "Lan"),
+        person("person/nhật-quân", "Nhật Quân"),
+        person("person/bảo", "Bảo"),
+    ]
+}
+fn note(id: &str, text: &str) -> Note {
+    Note { id: NoteId::new(id), device: "d".into(), captured_at: now(), text: text.into() }
+}
+fn ctx(notes: &[Note]) -> BatchContext {
+    BatchContext {
+        notes: notes.iter().map(|n| prepare(n, true)).collect(),
+        entities: vec![],
+        open_items: vec![],
+        recent: vec![],
+        today: NaiveDate::from_ymd_opt(2026, 12, 12).unwrap(),
+        tz: FixedOffset::east_opt(7 * 3600).unwrap(),
+    }
+}
+fn registry() -> Registry {
+    Registry::from_records(&base_entities())
+}
+fn run(notes: &[Note], out: serde_json::Value) -> Validated {
+    run_with(notes, out, &registry(), &State::default(), &ctx(notes))
+}
+fn run_with(_n: &[Note], out: serde_json::Value, reg: &Registry, st: &State, c: &BatchContext) -> Validated {
+    let out: ExtractOutput = serde_json::from_value(out).unwrap();
+    validate(out, c, reg, st, "claude-code", &BatchId::new("b_new"), now())
+}
+fn one_fact(note: &str, fact: serde_json::Value) -> serde_json::Value {
+    json!({"notes":[{"note": note, "no_facts": false, "facts": [fact], "corrections": []}]})
+}
+fn facts(v: &Validated) -> Vec<&Fact> {
+    v.records
+        .iter()
+        .filter_map(|r| match r {
+            Record::Fact(f) => Some(f),
+            _ => None,
+        })
+        .collect()
+}
+fn day(m: u32, d: u32) -> When {
+    When::Day(NaiveDate::from_ymd_opt(2026, m, d).unwrap())
+}
+
+#[test]
+fn fabricated_quote_rejected() {
+    let n = note("n1", "Lan will ship the login page");
+    let v = run(&[n.clone()], one_fact("n1", json!({"type":"note","tags":[],"quote":"Lan shipped payments"})));
+    assert!(v.records.is_empty());
+    assert!(v.entities.is_empty());
+    assert_eq!(v.rejected, vec![(NoteId::new("n1"), "quote not in note".to_string())]);
+}
+
+#[test]
+fn unknown_note_rejected() {
+    let n = note("n1", "hello there");
+    let v = run(&[n], one_fact("n9", json!({"type":"note","tags":[],"quote":"hello"})));
+    assert!(v.records.is_empty());
+    assert_eq!(v.rejected.len(), 1);
+}
+
+#[test]
+fn no_facts_reported() {
+    let n = note("n1", "hello there");
+    let v = run(&[n], json!({"notes":[{"note":"n1","no_facts":true,"facts":[],"corrections":[]}]}));
+    assert_eq!(v.no_facts, vec![NoteId::new("n1")]);
+}
+
+#[test]
+fn chat_timestamp_overrides_model_date() {
+    let n = note("n1", "[08/12/2026 14:16:35] Lan: login page is done");
+    let v = run(
+        &[n],
+        one_fact(
+            "n1",
+            json!({"type":"note","tags":[],"quote":"login page is done","when":"2026-12-12"}),
+        ),
+    );
+    let f = facts(&v)[0].clone();
+    assert_eq!(f.when, Some(day(12, 8)));
+    assert_eq!(f.speaker, Some(eid("person/lan")));
+    assert_eq!(f.status, Status::Confirmed);
+    assert!(f.doubts.is_empty());
+}
+
+#[test]
+fn relative_date_disagreement_flags() {
+    let n = note("n1", "Minh: demo giữa tuần sau");
+    let v = run(
+        &[n],
+        one_fact(
+            "n1",
+            json!({"type":"meeting","meeting_kind":"demo","attendees":[],"quote":"demo giữa tuần sau",
+                   "when_text":"giữa tuần sau","when":"2026-12-16"}),
+        ),
+    );
+    let f = facts(&v)[0].clone();
+    // 2026-12-12 is a Saturday; next Monday is 12-14, mid-week is Tue..Thu 15-17.
+    assert_eq!(f.when, Some(When::Range { from: NaiveDate::from_ymd_opt(2026, 12, 15).unwrap(), to: NaiveDate::from_ymd_opt(2026, 12, 17).unwrap() }));
+    assert_eq!(f.doubts, vec![Doubt::RelativeDate]);
+    assert_eq!(f.status, Status::Unconfirmed);
+    assert_eq!(f.when_text.as_deref(), Some("giữa tuần sau"));
+}
+
+#[test]
+fn relative_date_agreement_is_clean() {
+    let n = note("n1", "ship it tomorrow");
+    let v = run(
+        &[n],
+        one_fact("n1", json!({"type":"shipped","what":"it","quote":"ship it tomorrow","when_text":"tomorrow","when":"2026-12-13"})),
+    );
+    let f = facts(&v)[0].clone();
+    assert_eq!(f.when, Some(day(12, 13)));
+    assert!(f.doubts.is_empty());
+}
+
+#[test]
+fn unparseable_when_text_keeps_model_date_with_doubt() {
+    let n = note("n1", "ship it after the offsite");
+    let v = run(
+        &[n],
+        one_fact("n1", json!({"type":"shipped","what":"it","quote":"after the offsite","when_text":"after the offsite","when":"2026-12-20"})),
+    );
+    let f = facts(&v)[0].clone();
+    assert_eq!(f.when, Some(day(12, 20)));
+    assert_eq!(f.doubts, vec![Doubt::RelativeDate]);
+}
+
+#[test]
+fn new_person_unconfirmed_and_created() {
+    let n = note("n1", "Hải will review the PR; Hải also owns deploys");
+    let out = json!({"notes":[{"note":"n1","no_facts":false,"corrections":[],"facts":[
+        {"type":"item","op":"assign","item":"review the PR","to":"Hải","quote":"Hải will review the PR"},
+        {"type":"item","op":"assign","item":"deploys","to":"Hải","quote":"Hải also owns deploys"}
+    ]}]});
+    let v = run(&[n], out);
+    let creates: Vec<_> = v
+        .entities
+        .iter()
+        .filter(|e| matches!(&e.op, EntityOp::Create { id, .. } if id.as_str() == "person/hải"))
+        .collect();
+    assert_eq!(creates.len(), 1, "deduped within one call");
+    assert_eq!(creates[0].status, Status::Unconfirmed);
+    for f in facts(&v) {
+        assert!(f.doubts.contains(&Doubt::NewEntity));
+        assert_eq!(f.status, Status::Unconfirmed);
+        match &f.body {
+            FactBody::Item { to, .. } => assert_eq!(to, &Some(eid("person/hải"))),
+            _ => panic!(),
+        }
+    }
+}
+
+#[test]
+fn ambiguous_person_best_guess() {
+    let n = note("n1", "Quân will fix the build");
+    let v = run(
+        &[n],
+        one_fact("n1", json!({"type":"item","op":"assign","item":"fix the build","to":"Quân","quote":"Quân will fix the build"})),
+    );
+    let f = facts(&v)[0].clone();
+    match &f.body {
+        FactBody::Item { to, .. } => assert_eq!(to, &Some(eid("person/nhật-quân"))),
+        _ => panic!(),
+    }
+    assert!(f.doubts.contains(&Doubt::AmbiguousEntity));
+    assert_eq!(f.status, Status::Unconfirmed);
+}
+
+#[test]
+fn ticket_key_from_link_confirmed() {
+    let n = note("n1", "Bảo finished https://jira.example.com/browse/ABC-1506 today");
+    let v = run(
+        &[n],
+        one_fact(
+            "n1",
+            json!({"type":"item","op":"status","item":"ABC-1506","to_status":"done","quote":"Bảo finished https://jira.example.com/browse/ABC-1506"}),
+        ),
+    );
+    let created: Vec<_> = v.entities.iter().filter(|e| matches!(&e.op, EntityOp::Create { id, kind: EntityKind::Item, .. } if id.as_str() == "item/abc-1506")).collect();
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0].status, Status::Confirmed);
+    let f = facts(&v)[0].clone();
+    assert!(!f.doubts.contains(&Doubt::NewEntity));
+    match &f.body {
+        FactBody::Item { item, .. } => assert_eq!(item, &eid("item/abc-1506")),
+        _ => panic!(),
+    }
+}
+
+#[test]
+fn ticket_key_in_rejected_fact_creates_nothing() {
+    let n = note("n1", "see ABC-1506");
+    let v = run(&[n], one_fact("n1", json!({"type":"item","op":"create","item":"ABC-1506","quote":"made up"})));
+    assert!(v.entities.is_empty());
+}
+
+#[test]
+fn speaker_from_chat_line() {
+    let n = note("n1", "[08/12/2026 14:16:35] Minh: I will update the docs\n[08/12/2026 14:17:00] Lan: ok");
+    let v = run(
+        &[n],
+        one_fact("n1", json!({"type":"note","tags":[],"quote":"I will update the docs","speaker":"Lan"})),
+    );
+    assert_eq!(facts(&v)[0].speaker, Some(eid("person/me")));
+}
+
+#[test]
+fn model_speaker_used_when_no_chat_line() {
+    let n = note("n1", "Lan will update the docs");
+    let v = run(&[n], one_fact("n1", json!({"type":"note","tags":[],"quote":"update the docs","speaker":"Lan"})));
+    assert_eq!(facts(&v)[0].speaker, Some(eid("person/lan")));
+}
+
+fn state_with_fact(target: &str) -> (State, Registry) {
+    let fact = Fact {
+        id: FactId::new(target),
+        note: NoteId::new("n0"),
+        batch: BatchId::new("b_old"),
+        body: FactBody::Note { tags: vec![] },
+        when: None,
+        when_text: None,
+        quote: "old".into(),
+        speaker: None,
+        status: Status::Confirmed,
+        doubts: vec![],
+        by: "t".into(),
+        at: now(),
+    };
+    let k = Knowledge { records: vec![Record::Fact(fact)], entities: base_entities(), filed: vec![] };
+    let reg = Registry::from_knowledge(&k);
+    let st = compute(&k, &[note("n0", "old")], &reg);
+    (st, reg)
+}
+
+fn correction(note_id: &str, fact: &str, quote: &str) -> serde_json::Value {
+    json!({"notes":[{"note":note_id,"no_facts":false,"facts":[],"corrections":[
+        {"op":"retract","fact":fact,"quote":quote}]}]})
+}
+
+#[test]
+fn correction_needs_existing_target() {
+    let n = note("n1", "Ignore what I said before, it was wrong");
+    let (st, reg) = state_with_fact("f_known");
+    let c = ctx(&[n.clone()]);
+    let v = run_with(&[n.clone()], correction("n1", "f_missing", "it was wrong"), &reg, &st, &c);
+    assert!(v.records.is_empty());
+    assert_eq!(v.rejected.len(), 1);
+    let v = run_with(&[n.clone()], correction("n1", "f_known", "not in the note"), &reg, &st, &c);
+    assert!(v.records.is_empty());
+    assert_eq!(v.rejected, vec![(NoteId::new("n1"), "quote not in note".to_string())]);
+}
+
+#[test]
+fn model_correction_is_unconfirmed() {
+    let n = note("n1", "Ignore what I said before, it was wrong");
+    let (st, reg) = state_with_fact("f_known");
+    let c = ctx(&[n.clone()]);
+    let v = run_with(&[n], correction("n1", "f_known", "it was wrong"), &reg, &st, &c);
+    assert!(v.rejected.is_empty());
+    match &v.records[..] {
+        [Record::Correction(c)] => {
+            assert_eq!(c.status, Status::Unconfirmed);
+            assert_eq!(c.op, CorrectionOp::Retract { fact: FactId::new("f_known") });
+            assert_eq!(c.source, CorrectionSource::Model { note: NoteId::new("n1"), quote: "it was wrong".into() });
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn correction_target_in_recent_is_accepted() {
+    let n = note("n1", "scratch that, it was wrong");
+    let (st, reg) = state_with_fact("f_known");
+    let mut c = ctx(&[n.clone()]);
+    let (st2, _) = state_with_fact("f_recent");
+    let f = st2.facts.values().next().unwrap().clone();
+    c.recent = vec![(note("n0", "old"), vec![f])];
+    let v = run_with(&[n], correction("n1", "f_recent", "scratch that"), &reg, &st, &c);
+    assert_eq!(v.records.len(), 1);
+}
+
+#[test]
+fn conflicts_become_doubts_and_reasons() {
+    let n = note("n1", "Bảo marked ABC-1 done");
+    let mut k = Knowledge { records: vec![], entities: base_entities(), filed: vec![] };
+    k.entities.push(ent(EntityOp::Create { id: eid("item/abc-1"), kind: EntityKind::Item, name: "ABC-1".into() }, Status::Confirmed));
+    let create = Fact {
+        id: FactId::new("f_old"),
+        note: NoteId::new("n0"),
+        batch: BatchId::new("b_old"),
+        body: FactBody::Item { op: ItemOp::Create, item: eid("item/abc-1"), to: Some(eid("person/lan")), to_status: None, due: None, project: None, text: None },
+        when: None,
+        when_text: None,
+        quote: "q".into(),
+        speaker: None,
+        status: Status::Confirmed,
+        doubts: vec![],
+        by: "t".into(),
+        at: now(),
+    };
+    k.records.push(Record::Fact(create));
+    let reg = Registry::from_knowledge(&k);
+    let st = compute(&k, &[note("n0", "x")], &reg);
+    let c = ctx(&[n.clone()]);
+    let v = run_with(
+        &[n],
+        one_fact("n1", json!({"type":"item","op":"status","item":"ABC-1","to_status":"done","quote":"Bảo marked ABC-1 done","speaker":"Bảo"})),
+        &reg,
+        &st,
+        &c,
+    );
+    let f = facts(&v)[0].clone();
+    assert_eq!(f.doubts, vec![Doubt::Conflict]);
+    assert_eq!(f.status, Status::Unconfirmed);
+    assert_eq!(v.conflicts.len(), 1);
+    assert_eq!(v.conflicts[0].0, f.id);
+}
+
+#[test]
+fn unsure_flag_makes_unconfirmed() {
+    let n = note("n1", "maybe ship friday");
+    let v = run(&[n], one_fact("n1", json!({"type":"note","tags":[],"quote":"maybe ship","unsure":true})));
+    let f = facts(&v)[0].clone();
+    assert_eq!(f.doubts, vec![Doubt::ModelUnsure]);
+    assert_eq!(f.status, Status::Unconfirmed);
+}
+
+#[test]
+fn request_contains_only_context() {
+    let n = note("n1", "Lan is working on ABC-1506 with @Nhật Quân");
+    let mut k = Knowledge { records: vec![], entities: base_entities(), filed: vec![] };
+    k.entities.push(person("person/zed", "Zed Unrelated"));
+    k.entities.push(ent(EntityOp::Create { id: eid("item/abc-1506"), kind: EntityKind::Item, name: "ABC-1506".into() }, Status::Confirmed));
+    let mk = |id: &str, item: &str, to: &str| {
+        Record::Fact(Fact {
+            id: FactId::new(id),
+            note: NoteId::new("n0"),
+            batch: BatchId::new("b_old"),
+            body: FactBody::Item { op: ItemOp::Create, item: eid(item), to: Some(eid(to)), to_status: None, due: None, project: None, text: Some(format!("task {id}")) },
+            when: None,
+            when_text: None,
+            quote: "q".into(),
+            speaker: None,
+            status: Status::Confirmed,
+            doubts: vec![],
+            by: "t".into(),
+            at: now(),
+        })
+    };
+    k.records.push(mk("f_lan", "item/lan-task", "person/lan"));
+    k.records.push(mk("f_zed", "item/zed-task", "person/zed"));
+    k.entities.push(ent(EntityOp::Create { id: eid("item/lan-task"), kind: EntityKind::Item, name: "lan task".into() }, Status::Confirmed));
+    k.entities.push(ent(EntityOp::Create { id: eid("item/zed-task"), kind: EntityKind::Item, name: "zed task".into() }, Status::Confirmed));
+    let reg = Registry::from_knowledge(&k);
+    let old = note("n0", "old note");
+    let st = compute(&k, &[old.clone()], &reg);
+    let c = extract::gather(&k, &[old, n.clone()], &[n], &reg, &st, &Config::default());
+    let req = extract::request(&c);
+    assert!(req.user.contains("n1"));
+    assert!(req.user.contains("Lan"));
+    assert!(req.user.contains("person/nhật-quân"));
+    assert!(req.user.contains("item/abc-1506"));
+    assert!(req.user.contains("item/lan-task"), "open item of a mentioned person");
+    assert!(!req.user.contains("Zed"), "unrelated entity must be absent");
+    assert!(!req.user.contains("item/zed-task"));
+    assert!(!req.system.is_empty());
+    assert!(req.schema.is_object());
+}

@@ -1,0 +1,289 @@
+//! The accuracy gate: every fact the model proposes is checked by code
+//! (quote, entities, speaker, dates, conflicts) before anything is stored.
+
+use crate::conflicts;
+use crate::dates::{chat_timestamp_prefix, resolve_relative};
+use crate::entities::{entity_id, EntityKind, EntityOp, EntityRecord, Registry, Resolution};
+use crate::extract::{BatchContext, ExtractOutput, RawBody, RawFact};
+use crate::ids::{new_fact_id, BatchId, EntityId, FactId, NoteId};
+use crate::prep::Prepared;
+use crate::records::*;
+use crate::state::State;
+use crate::text::{fold, quote_in};
+use chrono::{DateTime, FixedOffset};
+use regex::Regex;
+use std::collections::HashSet;
+use std::sync::OnceLock;
+
+#[derive(Debug, Clone, Default)]
+pub struct Validated {
+    pub records: Vec<Record>,
+    pub entities: Vec<EntityRecord>,
+    pub rejected: Vec<(NoteId, String)>,
+    pub no_facts: Vec<NoteId>,
+    /// Why each conflicting fact conflicts; later turned into questions.
+    pub conflicts: Vec<(FactId, String)>,
+}
+
+/// Entities a single fact would create, committed only if the fact is kept.
+#[derive(Default)]
+struct Pending {
+    doubts: Vec<Doubt>,
+    creates: Vec<(EntityId, EntityKind, String, Status)>,
+}
+
+impl Pending {
+    fn doubt(&mut self, d: Doubt) {
+        if !self.doubts.contains(&d) {
+            self.doubts.push(d);
+        }
+    }
+}
+
+fn ticket_key(name: &str) -> Option<&str> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"\b[A-Z][A-Z0-9]{1,9}-\d+\b").unwrap());
+    re.find(name).map(|m| m.as_str())
+}
+
+fn resolve(reg: &Registry, kind: EntityKind, name: &str, p: &mut Pending) -> EntityId {
+    if kind == EntityKind::Item {
+        if let Some(key) = ticket_key(name) {
+            let id = entity_id(EntityKind::Item, key);
+            if reg.get(&id).is_none() {
+                p.creates.push((id.clone(), kind, key.to_string(), Status::Confirmed));
+            }
+            return id;
+        }
+    }
+    match reg.resolve(kind, name) {
+        Resolution::Known(id) => id,
+        Resolution::New(id) => {
+            p.doubt(Doubt::NewEntity);
+            p.creates.push((id.clone(), kind, name.trim().to_string(), Status::Unconfirmed));
+            id
+        }
+        Resolution::Ambiguous { best, .. } => {
+            p.doubt(Doubt::AmbiguousEntity);
+            best
+        }
+    }
+}
+
+fn convert(reg: &Registry, body: &RawBody, p: &mut Pending) -> FactBody {
+    let mut person = |n: &String| resolve(reg, EntityKind::Person, n, p);
+    match body {
+        RawBody::Item { op, item, to, to_status, due, project, text } => {
+            let to = to.as_ref().map(&mut person);
+            let project = project.as_ref().map(|n| resolve(reg, EntityKind::Project, n, p));
+            let item = resolve(reg, EntityKind::Item, item, p);
+            FactBody::Item { op: *op, item, to, to_status: *to_status, due: due.clone(), project, text: text.clone() }
+        }
+        RawBody::Decision { op, project, text, target } => FactBody::Decision {
+            op: *op,
+            project: project.as_ref().map(|n| resolve(reg, EntityKind::Project, n, p)),
+            text: text.clone(),
+            target: target.clone(),
+        },
+        RawBody::Shipped { what, project, impact } => FactBody::Shipped {
+            what: what.clone(),
+            project: project.as_ref().map(|n| resolve(reg, EntityKind::Project, n, p)),
+            impact: impact.clone(),
+        },
+        RawBody::Metric { name, value, unit } => {
+            FactBody::Metric { name: name.clone(), value: *value, unit: unit.clone() }
+        }
+        RawBody::Meeting { meeting_kind, attendees } => FactBody::Meeting {
+            meeting_kind: meeting_kind.clone(),
+            attendees: attendees.iter().map(&mut person).collect(),
+        },
+        RawBody::Idea { op, text, to_status } => {
+            FactBody::Idea { op: *op, text: text.clone(), to_status: *to_status }
+        }
+        RawBody::Note { tags } => FactBody::Note { tags: tags.clone() },
+    }
+}
+
+/// Index of the chat line the quote starts in: whole quote inside a line, else
+/// a leading timestamp that names a line, else the quote's first line inside a line.
+fn locate(prep: &Prepared, quote: &str) -> Option<usize> {
+    if let Some(i) = prep.lines.iter().position(|l| quote_in(&l.text, quote)) {
+        return Some(i);
+    }
+    let first = quote.lines().map(str::trim).find(|l| !l.is_empty())?;
+    if let Some((at, n)) = chat_timestamp_prefix(first, true).or_else(|| chat_timestamp_prefix(first, false)) {
+        let rest = fold(&crate::text::nfc(first)[n..]);
+        if let Some(i) = prep.lines.iter().position(|l| {
+            l.at == Some(at) && l.speaker.as_ref().map_or(true, |s| rest.starts_with(&fold(s)))
+        }) {
+            return Some(i);
+        }
+    }
+    prep.lines.iter().position(|l| quote_in(&l.text, first))
+}
+
+struct Run<'a> {
+    reg: &'a Registry,
+    now: DateTime<FixedOffset>,
+    batch: &'a BatchId,
+    out: Validated,
+    created: HashSet<EntityId>,
+}
+
+impl Run<'_> {
+    fn commit(&mut self, p: Pending) {
+        for (id, kind, name, status) in p.creates {
+            if self.created.insert(id.clone()) {
+                self.out.entities.push(EntityRecord {
+                    batch: self.batch.clone(),
+                    op: EntityOp::Create { id, kind, name },
+                    status,
+                    at: self.now,
+                });
+            }
+        }
+    }
+
+    fn reject(&mut self, note: &NoteId, why: &str) {
+        self.out.rejected.push((note.clone(), why.to_string()));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_fact(
+    run: &Run,
+    raw: &RawFact,
+    prep: &Prepared,
+    state: &State,
+    by: &str,
+    same_batch: &[Fact],
+    p: &mut Pending,
+) -> (Fact, Vec<String>) {
+    let body = convert(run.reg, &raw.body, p);
+    let line = locate(prep, &raw.quote).map(|i| &prep.lines[i]);
+
+    // Speaker: the chat line decides; the model's name only fills the gap.
+    let speaker_name = line.and_then(|l| l.speaker.clone()).or_else(|| raw.speaker.clone());
+    let speaker = speaker_name.map(|n| resolve(run.reg, EntityKind::Person, &n, p));
+
+    // Dates: chat timestamp, then code-resolved relative date, then the model.
+    let captured = prep.note.captured_at.naive_local();
+    let when = if let Some(at) = line.and_then(|l| l.at) {
+        Some(When::Day(at.date()))
+    } else {
+        let text = raw.when_text.as_deref().unwrap_or(&raw.quote);
+        match resolve_relative(text, captured) {
+            Some(w) => {
+                if raw.when.as_ref().map_or(false, |m| *m != w) {
+                    p.doubt(Doubt::RelativeDate);
+                }
+                Some(w)
+            }
+            None if raw.when_text.is_some() => {
+                p.doubt(Doubt::RelativeDate);
+                raw.when.clone()
+            }
+            None => None,
+        }
+    };
+    if raw.unsure {
+        p.doubt(Doubt::ModelUnsure);
+    }
+
+    let mut fact = Fact {
+        id: new_fact_id(),
+        note: prep.note.id.clone(),
+        batch: run.batch.clone(),
+        body,
+        when,
+        when_text: raw.when_text.clone(),
+        quote: raw.quote.clone(),
+        speaker,
+        status: Status::Confirmed,
+        doubts: vec![],
+        by: by.to_string(),
+        at: run.now,
+    };
+    let reasons = conflicts::check(&fact, &prep.note, state, same_batch);
+    if !reasons.is_empty() {
+        p.doubt(Doubt::Conflict);
+    }
+    fact.doubts = p.doubts.clone();
+    if !fact.doubts.is_empty() {
+        fact.status = Status::Unconfirmed;
+    }
+    (fact, reasons)
+}
+
+pub fn validate(
+    out: ExtractOutput,
+    ctx: &BatchContext,
+    reg: &Registry,
+    state: &State,
+    by: &str,
+    batch: &BatchId,
+    now: DateTime<FixedOffset>,
+) -> Validated {
+    let mut run = Run { reg, now, batch, out: Validated::default(), created: HashSet::new() };
+    let mut accepted: Vec<Fact> = Vec::new();
+    let known_target = |id: &FactId| {
+        state.facts.contains_key(id) || ctx.recent.iter().any(|(_, fs)| fs.iter().any(|f| f.id == *id))
+    };
+
+    for ne in out.notes {
+        let Some(prep) = ctx.notes.iter().find(|p| p.note.id == ne.note) else {
+            run.reject(&ne.note, "note not in batch");
+            continue;
+        };
+        if ne.no_facts && ne.facts.is_empty() && ne.corrections.is_empty() {
+            run.out.no_facts.push(ne.note.clone());
+        }
+        for raw in &ne.facts {
+            if !quote_in(&prep.note.text, &raw.quote) {
+                run.reject(&ne.note, "quote not in note");
+                continue;
+            }
+            let mut p = Pending::default();
+            let (fact, reasons) = build_fact(&run, raw, prep, state, by, &accepted, &mut p);
+            run.commit(p);
+            run.out.conflicts.extend(reasons.into_iter().map(|r| (fact.id.clone(), r)));
+            accepted.push(fact.clone());
+            run.out.records.push(Record::Fact(fact));
+        }
+        for c in &ne.corrections {
+            if !quote_in(&prep.note.text, &c.quote) {
+                run.reject(&ne.note, "quote not in note");
+                continue;
+            }
+            if !known_target(&c.fact) {
+                run.reject(&ne.note, "correction target not found");
+                continue;
+            }
+            let mut p = Pending::default();
+            let op = match (c.op.as_str(), &c.with) {
+                ("retract", _) => CorrectionOp::Retract { fact: c.fact.clone() },
+                ("replace", Some(w)) => {
+                    CorrectionOp::Replace { fact: c.fact.clone(), with: convert(reg, &w.body, &mut p), when: w.when.clone() }
+                }
+                ("replace", None) => {
+                    run.reject(&ne.note, "replace without a replacement fact");
+                    continue;
+                }
+                _ => {
+                    run.reject(&ne.note, "unknown correction op");
+                    continue;
+                }
+            };
+            run.commit(p);
+            run.out.records.push(Record::Correction(Correction {
+                id: new_fact_id(),
+                batch: batch.clone(),
+                op,
+                source: CorrectionSource::Model { note: ne.note.clone(), quote: c.quote.clone() },
+                status: Status::Unconfirmed,
+                at: now,
+            }));
+        }
+    }
+    run.out
+}
