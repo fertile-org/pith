@@ -14,3 +14,6 @@ pub mod conflicts;
 pub mod llm;
 pub mod extract;
 pub mod validate;
+pub mod index;
+pub mod views;
+pub mod filer;

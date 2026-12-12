@@ -207,3 +207,35 @@ pub struct FiledLine {
     pub outcome: Outcome,
     pub at: DateTime<FixedOffset>,
 }
+
+impl FactBody {
+    /// Every entity the body names.
+    pub fn entities(&self) -> Vec<EntityId> {
+        match self {
+            FactBody::Item { item, to, project, .. } => {
+                let mut v = vec![item.clone()];
+                v.extend(to.iter().cloned());
+                v.extend(project.iter().cloned());
+                v
+            }
+            FactBody::Decision { project, .. } | FactBody::Shipped { project, .. } => {
+                project.iter().cloned().collect()
+            }
+            FactBody::Meeting { attendees, .. } => attendees.clone(),
+            FactBody::Metric { .. } | FactBody::Idea { .. } | FactBody::Note { .. } => Vec::new(),
+        }
+    }
+
+    /// The `type` tag as written on disk.
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            FactBody::Item { .. } => "item",
+            FactBody::Decision { .. } => "decision",
+            FactBody::Shipped { .. } => "shipped",
+            FactBody::Metric { .. } => "metric",
+            FactBody::Meeting { .. } => "meeting",
+            FactBody::Idea { .. } => "idea",
+            FactBody::Note { .. } => "note",
+        }
+    }
+}

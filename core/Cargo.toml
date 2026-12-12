@@ -24,3 +24,4 @@ thiserror = "1"
 toml = "0.8"
 ureq = { version = "2", features = ["json"] }
 unicode-normalization = "0.1"
+rusqlite = { version = "0.44.0", features = ["bundled"] }

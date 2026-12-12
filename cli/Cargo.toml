@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 chrono = "0.4.46"
+coppice-connectors = { path = "../connectors" }
 clap = { version = "4", features = ["derive"] }
 pith-core = { path = "../core" }
 serde_json = "1"
