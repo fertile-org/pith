@@ -241,3 +241,57 @@ fn retry_model_error_keeps_first_results() {
     let line = k.filed.iter().find(|l| l.note == silent.id).unwrap();
     assert!(matches!(&line.outcome, Outcome::Failed { attempts: 2, .. }));
 }
+
+#[test]
+fn concurrent_run_once_files_each_note_once() {
+    let (dir, kb) = setup();
+    let notes = three_notes(&kb);
+    let rec = dir.path().join("rec");
+    record_batch(&rec, &kb, &notes, three_note_reply(&notes));
+    let replay = Replay::from_dir(&rec);
+    let cfg = Config::default();
+    let now = t0() + secs(600);
+    let results: Vec<_> = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..2).map(|_| s.spawn(|| filer::run_once(&kb, &replay, &cfg, true, now).unwrap())).collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert_eq!(results.iter().filter(|r| r.is_some()).count(), 1);
+    let k = store::load(&kb).unwrap();
+    for n in &notes {
+        let lines: Vec<_> = k.filed.iter().filter(|l| l.note == n.id).collect();
+        assert_eq!(lines.len(), 1, "{:?}", k.filed);
+        assert_eq!(lines[0].outcome, Outcome::Filed);
+    }
+    let batches: std::collections::HashSet<_> = k.filed.iter().map(|l| &l.batch).collect();
+    assert_eq!(batches.len(), 1);
+}
+
+#[test]
+fn retry_without_entry_keeps_first_rejection_reason() {
+    let (dir, kb) = setup();
+    let bad = add(&kb, "Alex asked about the budget", t0());
+    let rec = dir.path().join("rec");
+    record_batch(
+        &rec,
+        &kb,
+        &[bad.clone()],
+        json!({"notes":[{"note": bad.id, "no_facts": false, "corrections": [], "facts": [
+            {"type":"note","tags":[],"quote":"the budget was approved"}]}]}),
+    );
+    let retry = filer::retry_request(&ctx(&kb, &[bad.clone()]), &[(bad.id.clone(), "quote not in note".into())]);
+    record(&rec, &retry, json!({"notes": []}));
+    let r = filer::file_batch(&kb, &Replay::from_dir(&rec), &Config::default(), &[bad], t0() + secs(600)).unwrap();
+    assert!(r.failed[0].1.contains("quote not in note"), "{:?}", r.failed);
+}
+
+#[test]
+fn worker_error_backoff_doubles_to_five_minutes() {
+    let mut cur = 0;
+    let mut seen = vec![];
+    for _ in 0..10 {
+        cur = filer::next_error_backoff(cur);
+        seen.push(cur);
+    }
+    assert_eq!(seen[..4], [2, 4, 8, 16]);
+    assert_eq!(*seen.last().unwrap(), 300);
+}

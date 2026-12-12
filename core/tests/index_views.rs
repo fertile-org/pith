@@ -126,3 +126,19 @@ fn index_filters_and_searches() {
     let hits = ix.search("weekly releases", 5).unwrap();
     assert!(hits.iter().any(|h| h.kind == "note" && h.id == notes[2].id.as_str()), "{hits:?}");
 }
+
+#[test]
+fn failed_rebuild_keeps_old_index_and_stale_tmp_is_replaced() {
+    let (_d, kb, _n) = filed_kb();
+    let tmp = kb.pith_dir().join("index.sqlite.tmp");
+    // An unremovable stale tmp makes the rebuild fail; the old index survives.
+    std::fs::create_dir(&tmp).unwrap();
+    assert!(filer::rebuild(&kb).is_err());
+    assert!(!Index::open(&kb).unwrap().search("login", 5).unwrap().is_empty());
+    std::fs::remove_dir(&tmp).unwrap();
+    // A stale tmp file is simply replaced.
+    std::fs::write(&tmp, "junk").unwrap();
+    filer::rebuild(&kb).unwrap();
+    assert!(!tmp.exists());
+    assert!(!Index::open(&kb).unwrap().search("login", 5).unwrap().is_empty());
+}

@@ -45,9 +45,10 @@ fn is_filed(l: &FiledLine) -> bool {
 /// Drop and recreate the index from `k`, `notes` and the computed `state`.
 pub fn rebuild(kb: &Kb, k: &Knowledge, notes: &[Note], state: &State) -> Result<()> {
     std::fs::create_dir_all(kb.pith_dir())?;
-    let p = path(kb);
-    for suffix in ["", "-wal", "-shm", "-journal"] {
-        let f = p.with_file_name(format!("index.sqlite{suffix}"));
+    let dest = path(kb);
+    // Build beside the live index and rename over it, so a failure keeps the old one.
+    let p = dest.with_file_name("index.sqlite.tmp");
+    for f in [p.clone(), p.with_file_name("index.sqlite.tmp-journal")] {
         if f.exists() {
             std::fs::remove_file(&f).with_context(|| format!("removing {}", f.display()))?;
         }
@@ -118,6 +119,8 @@ pub fn rebuild(kb: &Kb, k: &Knowledge, notes: &[Note], state: &State) -> Result<
         }
     }
     tx.commit()?;
+    drop(conn);
+    std::fs::rename(&p, &dest).with_context(|| format!("replacing {}", dest.display()))?;
     Ok(())
 }
 

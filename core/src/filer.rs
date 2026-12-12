@@ -121,7 +121,29 @@ fn first_line(text: &str) -> String {
     text.lines().next().unwrap_or("").chars().take(72).collect()
 }
 
+/// Exclusive, blocking lock serialising everything that writes facts or
+/// derived files. Held until the returned file is dropped.
+fn write_lock(kb: &Kb) -> Result<File> {
+    std::fs::create_dir_all(kb.pith_dir())?;
+    let path = kb.pith_dir().join("write.lock");
+    let f = OpenOptions::new().create(true).truncate(false).write(true).open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    FileExt::lock(&f).with_context(|| format!("locking {}", path.display()))?;
+    Ok(f)
+}
+
 pub fn file_batch(
+    kb: &Kb,
+    model: &dyn Model,
+    cfg: &Config,
+    batch: &[Note],
+    now: DateTime<FixedOffset>,
+) -> Result<BatchReport> {
+    let _lock = write_lock(kb)?;
+    file_batch_locked(kb, model, cfg, batch, now)
+}
+
+fn file_batch_locked(
     kb: &Kb,
     model: &dyn Model,
     cfg: &Config,
@@ -208,6 +230,13 @@ pub fn file_batch(
                 }
             }
             if reasons.is_empty() {
+                for (_, r) in v1.rejected.iter().filter(|(r, _)| *r == n.id) {
+                    if !reasons.contains(r) {
+                        reasons.push(r.clone());
+                    }
+                }
+            }
+            if reasons.is_empty() {
                 reasons.push(retry_failure.clone().unwrap_or_else(|| "no usable facts in the model's answer".into()));
             }
             let reason = reasons.join("; ");
@@ -238,12 +267,17 @@ fn finish(
     for n in batch {
         message.push_str(&format!("- {}\n", first_line(&n.text)));
     }
-    let commit = after_write(kb, message.trim_end())?;
+    let commit = after_write_locked(kb, message.trim_end())?;
     Ok(BatchReport { batch: id, filed, no_facts, failed, unconfirmed, commit })
 }
 
 /// Recompute state from the facts, then rewrite the views and the index.
 pub fn rebuild(kb: &Kb) -> Result<()> {
+    let _lock = write_lock(kb)?;
+    rebuild_locked(kb)
+}
+
+fn rebuild_locked(kb: &Kb) -> Result<()> {
     let notes = inbox::read_all(kb)?;
     let k = store::load(kb)?;
     let reg = Registry::from_knowledge(&k);
@@ -255,7 +289,12 @@ pub fn rebuild(kb: &Kb) -> Result<()> {
 /// After any write to the facts: rebuild derived files, then commit. A git
 /// problem never fails the write; the files are the truth.
 pub fn after_write(kb: &Kb, message: &str) -> Result<CommitOutcome> {
-    rebuild(kb)?;
+    let _lock = write_lock(kb)?;
+    after_write_locked(kb, message)
+}
+
+fn after_write_locked(kb: &Kb, message: &str) -> Result<CommitOutcome> {
+    rebuild_locked(kb)?;
     Ok(git::commit(&kb.root, message).unwrap_or_else(|e| CommitOutcome::Skipped(format!("{e:#}"))))
 }
 
@@ -267,6 +306,7 @@ pub fn run_once(
     force: bool,
     now: DateTime<FixedOffset>,
 ) -> Result<Option<BatchReport>> {
+    let _lock = write_lock(kb)?;
     let notes = inbox::read_all(kb)?;
     let k = store::load(kb)?;
     let waiting = unfiled(kb, &k, &notes, now);
@@ -277,7 +317,7 @@ pub fn run_once(
     } else {
         ready_batch(&waiting, now, cfg)
     };
-    batch.map(|b| file_batch(kb, model, cfg, &b, now)).transpose()
+    batch.map(|b| file_batch_locked(kb, model, cfg, &b, now)).transpose()
 }
 
 /// Hold `.pith/worker.lock` for as long as the returned file lives.
@@ -293,22 +333,34 @@ pub fn acquire_worker_lock(kb: &Kb) -> Result<File> {
     }
 }
 
+/// Seconds to wait after another consecutive error: 2, 4, 8 … capped at 5 minutes.
+pub fn next_error_backoff(current: u64) -> u64 {
+    (current.max(POLL_SECS / 2) * 2).min(300)
+}
+
 /// Poll the inbox every two seconds and file what is ready. Never returns
 /// unless another worker holds the lock.
 pub fn run_worker(kb: &Kb, model: &dyn Model, cfg: &Config) -> Result<()> {
     let _lock = acquire_worker_lock(kb)?;
+    let mut backoff = 0;
     loop {
         match run_once(kb, model, cfg, false, chrono::Local::now().fixed_offset()) {
-            Ok(Some(r)) => println!(
+            Ok(Some(r)) => {
+                backoff = 0;
+                println!(
                 "filed {} notes, {} without facts, {} failed ({:?})",
                 r.filed,
                 r.no_facts,
                 r.failed.len(),
                 r.commit
-            ),
-            Ok(None) => {}
-            Err(e) => eprintln!("pith worker: {e:#}"),
+                )
+            }
+            Ok(None) => backoff = 0,
+            Err(e) => {
+                eprintln!("pith worker: {e:#}");
+                backoff = next_error_backoff(backoff);
+            }
         }
-        std::thread::sleep(std::time::Duration::from_secs(POLL_SECS));
+        std::thread::sleep(std::time::Duration::from_secs(backoff.max(POLL_SECS)));
     }
 }
