@@ -396,3 +396,94 @@ fn request_contains_only_context() {
     assert!(!req.system.is_empty());
     assert!(req.schema.is_object());
 }
+
+fn item_state_registry() -> (State, Registry) {
+    let mut k = Knowledge { records: vec![], entities: base_entities(), filed: vec![] };
+    k.entities.push(ent(EntityOp::Create { id: eid("item/abc-9"), kind: EntityKind::Item, name: "ABC-9".into() }, Status::Confirmed));
+    let reg = Registry::from_knowledge(&k);
+    let st = compute(&k, &[], &reg);
+    (st, reg)
+}
+
+#[test]
+fn invented_new_key_is_unconfirmed_with_new_entity() {
+    let n = note("n1", "Lan will fix the login bug");
+    let v = run(&[n], one_fact("n1", json!({"type":"item","op":"create","item":"XYZ-77","quote":"fix the login bug"})));
+    let c: Vec<_> = v.entities.iter().filter(|e| matches!(&e.op, EntityOp::Create { id, .. } if id.as_str() == "item/xyz-77")).collect();
+    assert_eq!(c.len(), 1);
+    assert_eq!(c[0].status, Status::Unconfirmed);
+    let f = facts(&v)[0].clone();
+    assert!(f.doubts.contains(&Doubt::NewEntity));
+    assert_eq!(f.status, Status::Unconfirmed);
+}
+
+#[test]
+fn invented_key_matching_existing_item_is_ambiguous() {
+    let n = note("n1", "Lan will fix the login bug");
+    let (st, reg) = item_state_registry();
+    let c = ctx(&[n.clone()]);
+    let v = run_with(&[n], one_fact("n1", json!({"type":"item","op":"create","item":"ABC-9","quote":"fix the login bug"})), &reg, &st, &c);
+    assert!(v.entities.is_empty());
+    let f = facts(&v)[0].clone();
+    assert_eq!(f.doubts, vec![Doubt::AmbiguousEntity]);
+    match &f.body {
+        FactBody::Item { item, .. } => assert_eq!(item, &eid("item/abc-9")),
+        _ => panic!(),
+    }
+}
+
+#[test]
+fn key_in_note_with_existing_item_is_clean() {
+    let n = note("n1", "ABC-9 is blocked");
+    let (st, reg) = item_state_registry();
+    let c = ctx(&[n.clone()]);
+    let v = run_with(&[n], one_fact("n1", json!({"type":"item","op":"status","item":"ABC-9","to_status":"blocked","quote":"ABC-9 is blocked"})), &reg, &st, &c);
+    assert!(facts(&v)[0].doubts.is_empty());
+}
+
+#[test]
+fn several_keys_in_name_take_first_and_flag() {
+    let n = note("n1", "ABC-1 and ABC-2 are blocked");
+    let v = run(&[n], one_fact("n1", json!({"type":"item","op":"status","item":"ABC-1 ABC-2","to_status":"blocked","quote":"ABC-1 and ABC-2 are blocked"})));
+    let f = facts(&v)[0].clone();
+    assert!(f.doubts.contains(&Doubt::AmbiguousEntity));
+    match &f.body {
+        FactBody::Item { item, .. } => assert_eq!(item, &eid("item/abc-1")),
+        _ => panic!(),
+    }
+}
+
+#[test]
+fn unknown_decision_target_dropped_with_doubt() {
+    let n = note("n1", "We reverse the earlier call");
+    let v = run(&[n], one_fact("n1", json!({"type":"decision","op":"reverse","text":"reverse","target":"f_nope","quote":"reverse the earlier call"})));
+    let f = facts(&v)[0].clone();
+    match &f.body {
+        FactBody::Decision { target, .. } => assert_eq!(target, &None),
+        _ => panic!(),
+    }
+    assert_eq!(f.doubts, vec![Doubt::ModelUnsure]);
+}
+
+#[test]
+fn known_decision_target_kept() {
+    let n = note("n1", "We reverse the earlier call");
+    let (st, reg) = state_with_fact("f_known");
+    let c = ctx(&[n.clone()]);
+    let v = run_with(&[n], one_fact("n1", json!({"type":"decision","op":"reverse","text":"reverse","target":"f_known","quote":"reverse the earlier call"})), &reg, &st, &c);
+    let f = facts(&v)[0].clone();
+    match &f.body {
+        FactBody::Decision { target, .. } => assert_eq!(target, &Some(FactId::new("f_known"))),
+        _ => panic!(),
+    }
+    assert!(f.doubts.is_empty());
+}
+
+#[test]
+fn model_speaker_absent_from_note_is_flagged() {
+    let n = note("n1", "update the docs by Friday");
+    let v = run(&[n], one_fact("n1", json!({"type":"note","tags":[],"quote":"update the docs","speaker":"Lan"})));
+    let f = facts(&v)[0].clone();
+    assert_eq!(f.speaker, Some(eid("person/lan")));
+    assert_eq!(f.doubts, vec![Doubt::AmbiguousEntity]);
+}

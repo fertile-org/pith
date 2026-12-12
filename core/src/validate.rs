@@ -40,18 +40,35 @@ impl Pending {
     }
 }
 
-fn ticket_key(name: &str) -> Option<&str> {
+fn ticket_keys(name: &str) -> Vec<&str> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| Regex::new(r"\b[A-Z][A-Z0-9]{1,9}-\d+\b").unwrap());
-    re.find(name).map(|m| m.as_str())
+    re.find_iter(name).map(|m| m.as_str()).collect()
 }
 
-fn resolve(reg: &Registry, kind: EntityKind, name: &str, p: &mut Pending) -> EntityId {
+/// What the note itself proves: its ticket keys and the targets code knows.
+struct Checks<'a> {
+    keys: &'a [String],
+    known_fact: &'a dyn Fn(&FactId) -> bool,
+}
+
+fn resolve(reg: &Registry, kind: EntityKind, name: &str, keys: &[String], p: &mut Pending) -> EntityId {
     if kind == EntityKind::Item {
-        if let Some(key) = ticket_key(name) {
+        let found = ticket_keys(name);
+        if let Some(&key) = found.first() {
             let id = entity_id(EntityKind::Item, key);
-            if reg.get(&id).is_none() {
-                p.creates.push((id.clone(), kind, key.to_string(), Status::Confirmed));
+            if found.len() > 1 {
+                p.doubt(Doubt::AmbiguousEntity);
+            }
+            let in_note = keys.iter().any(|k| k == key);
+            match (reg.get(&id).is_some(), in_note) {
+                (true, true) => {}
+                (true, false) => p.doubt(Doubt::AmbiguousEntity),
+                (false, true) => p.creates.push((id.clone(), kind, key.to_string(), Status::Confirmed)),
+                (false, false) => {
+                    p.doubt(Doubt::NewEntity);
+                    p.creates.push((id.clone(), kind, key.to_string(), Status::Unconfirmed));
+                }
             }
             return id;
         }
@@ -70,24 +87,31 @@ fn resolve(reg: &Registry, kind: EntityKind, name: &str, p: &mut Pending) -> Ent
     }
 }
 
-fn convert(reg: &Registry, body: &RawBody, p: &mut Pending) -> FactBody {
-    let mut person = |n: &String| resolve(reg, EntityKind::Person, n, p);
+fn convert(reg: &Registry, body: &RawBody, ck: &Checks, p: &mut Pending) -> FactBody {
+    let keys = ck.keys;
+    let mut person = |n: &String| resolve(reg, EntityKind::Person, n, keys, p);
     match body {
         RawBody::Item { op, item, to, to_status, due, project, text } => {
             let to = to.as_ref().map(&mut person);
-            let project = project.as_ref().map(|n| resolve(reg, EntityKind::Project, n, p));
-            let item = resolve(reg, EntityKind::Item, item, p);
+            let project = project.as_ref().map(|n| resolve(reg, EntityKind::Project, n, keys, p));
+            let item = resolve(reg, EntityKind::Item, item, keys, p);
             FactBody::Item { op: *op, item, to, to_status: *to_status, due: due.clone(), project, text: text.clone() }
         }
-        RawBody::Decision { op, project, text, target } => FactBody::Decision {
-            op: *op,
-            project: project.as_ref().map(|n| resolve(reg, EntityKind::Project, n, p)),
-            text: text.clone(),
-            target: target.clone(),
-        },
+        RawBody::Decision { op, project, text, target } => {
+            let project = project.as_ref().map(|n| resolve(reg, EntityKind::Project, n, keys, p));
+            let target = match target {
+                Some(t) if (ck.known_fact)(t) => Some(t.clone()),
+                Some(_) => {
+                    p.doubt(Doubt::ModelUnsure);
+                    None
+                }
+                None => None,
+            };
+            FactBody::Decision { op: *op, project, text: text.clone(), target }
+        }
         RawBody::Shipped { what, project, impact } => FactBody::Shipped {
             what: what.clone(),
-            project: project.as_ref().map(|n| resolve(reg, EntityKind::Project, n, p)),
+            project: project.as_ref().map(|n| resolve(reg, EntityKind::Project, n, keys, p)),
             impact: impact.clone(),
         },
         RawBody::Metric { name, value, unit } => {
@@ -157,14 +181,24 @@ fn build_fact(
     state: &State,
     by: &str,
     same_batch: &[Fact],
+    known_fact: &dyn Fn(&FactId) -> bool,
     p: &mut Pending,
 ) -> (Fact, Vec<String>) {
-    let body = convert(run.reg, &raw.body, p);
+    let ck = Checks { keys: &prep.ticket_keys, known_fact };
+    let body = convert(run.reg, &raw.body, &ck, p);
     let line = locate(prep, &raw.quote).map(|i| &prep.lines[i]);
 
     // Speaker: the chat line decides; the model's name only fills the gap.
-    let speaker_name = line.and_then(|l| l.speaker.clone()).or_else(|| raw.speaker.clone());
-    let speaker = speaker_name.map(|n| resolve(run.reg, EntityKind::Person, &n, p));
+    let chat_speaker = line.and_then(|l| l.speaker.clone());
+    if chat_speaker.is_none() {
+        if let Some(n) = &raw.speaker {
+            if !fold(&prep.note.text).contains(&fold(n)) {
+                p.doubt(Doubt::AmbiguousEntity);
+            }
+        }
+    }
+    let speaker_name = chat_speaker.or_else(|| raw.speaker.clone());
+    let speaker = speaker_name.map(|n| resolve(run.reg, EntityKind::Person, &n, &prep.ticket_keys, p));
 
     // Dates: chat timestamp, then code-resolved relative date, then the model.
     let captured = prep.note.captured_at.naive_local();
@@ -244,7 +278,7 @@ pub fn validate(
                 continue;
             }
             let mut p = Pending::default();
-            let (fact, reasons) = build_fact(&run, raw, prep, state, by, &accepted, &mut p);
+            let (fact, reasons) = build_fact(&run, raw, prep, state, by, &accepted, &known_target, &mut p);
             run.commit(p);
             run.out.conflicts.extend(reasons.into_iter().map(|r| (fact.id.clone(), r)));
             accepted.push(fact.clone());
@@ -263,7 +297,7 @@ pub fn validate(
             let op = match (c.op.as_str(), &c.with) {
                 ("retract", _) => CorrectionOp::Retract { fact: c.fact.clone() },
                 ("replace", Some(w)) => {
-                    CorrectionOp::Replace { fact: c.fact.clone(), with: convert(reg, &w.body, &mut p), when: w.when.clone() }
+                    CorrectionOp::Replace { fact: c.fact.clone(), with: convert(reg, &w.body, &Checks { keys: &prep.ticket_keys, known_fact: &known_target }, &mut p), when: w.when.clone() }
                 }
                 ("replace", None) => {
                     run.reject(&ne.note, "replace without a replacement fact");
