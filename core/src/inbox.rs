@@ -26,6 +26,19 @@ fn header_re() -> &'static Regex {
     })
 }
 
+/// A line that is a header, or a header behind one or more backslashes.
+fn is_header_like(line: &str) -> bool {
+    header_re().is_match(line.trim_start_matches('\\'))
+}
+
+/// Body lines that look like headers get one extra leading backslash.
+fn escape(text: &str) -> String {
+    text.split('\n')
+        .map(|l| if is_header_like(l) { format!("\\{l}") } else { l.to_string() })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Append a note to this device's inbox file for `now`'s local date.
 pub fn append(kb: &Kb, text: &str, now: DateTime<FixedOffset>) -> Result<Note> {
     if text.trim().is_empty() {
@@ -33,7 +46,7 @@ pub fn append(kb: &Kb, text: &str, now: DateTime<FixedOffset>) -> Result<Note> {
     }
     let text = nfc(text);
     let id = new_note_id(now.naive_local());
-    let entry = format!("## {} · {}\n{}\n\n", now.format("%H:%M:%S%:z"), id, text);
+    let entry = format!("## {} · {}\n{}\n\n", now.format("%H:%M:%S%:z"), id, escape(&text));
 
     fs::create_dir_all(kb.inbox_dir())?;
     fs::create_dir_all(kb.pith_dir())?;
@@ -59,12 +72,29 @@ pub fn append(kb: &Kb, text: &str, now: DateTime<FixedOffset>) -> Result<Note> {
 }
 
 /// Read every note from every device, sorted by capture time then id.
-/// Does not take the write lock: appends are whole-entry writes.
+/// Holds a shared lock, so it never sees an append in flight; an entry
+/// without its terminating blank line (a crash) is skipped as incomplete.
 pub fn read_all(kb: &Kb) -> Result<Vec<Note>> {
     let mut notes = Vec::new();
+    fs::create_dir_all(kb.pith_dir())?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(kb.pith_dir().join("inbox.lock"))
+        .context("opening inbox lock")?;
+    FileExt::lock_shared(&lock).context("locking inbox for read")?;
+    let result = read_locked(kb, &mut notes);
+    let _ = FileExt::unlock(&lock);
+    result?;
+    notes.sort_by(|a, b| a.captured_at.cmp(&b.captured_at).then_with(|| a.id.cmp(&b.id)));
+    Ok(notes)
+}
+
+fn read_locked(kb: &Kb, notes: &mut Vec<Note>) -> Result<()> {
     let root = kb.inbox_root();
     if !root.is_dir() {
-        return Ok(notes);
+        return Ok(());
     }
     for dev in fs::read_dir(&root)? {
         let dev = dev?;
@@ -81,11 +111,10 @@ pub fn read_all(kb: &Kb) -> Result<Vec<Note>> {
                 continue;
             };
             let content = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-            parse_file(&content, &date, &device, &mut notes);
+            parse_file(&content, &date, &device, notes);
         }
     }
-    notes.sort_by(|a, b| a.captured_at.cmp(&b.captured_at).then_with(|| a.id.cmp(&b.id)));
-    Ok(notes)
+    Ok(())
 }
 
 fn parse_file(content: &str, date: &str, device: &str, out: &mut Vec<Note>) {
@@ -94,11 +123,10 @@ fn parse_file(content: &str, date: &str, device: &str, out: &mut Vec<Note>) {
     let mut cur: Option<(String, String, String, String)> = None;
     let flush = |cur: Option<(String, String, String, String)>, out: &mut Vec<Note>| {
         let Some((time, off, id, mut body)) = cur else { return };
-        if body.ends_with("\n\n") {
-            body.truncate(body.len() - 2);
-        } else if body.ends_with('\n') {
-            body.pop();
+        if !body.ends_with("\n\n") {
+            return; // incomplete entry
         }
+        body.truncate(body.len() - 2);
         let Ok(at) = DateTime::parse_from_rfc3339(&format!("{date}T{time}{off}")) else { return };
         out.push(Note { id: NoteId::new(id), device: device.to_string(), captured_at: at, text: body });
     };
@@ -108,7 +136,11 @@ fn parse_file(content: &str, date: &str, device: &str, out: &mut Vec<Note>) {
             flush(cur.take(), out);
             cur = Some((c[1].to_string(), c[2].to_string(), c[3].to_string(), String::new()));
         } else if let Some((_, _, _, body)) = cur.as_mut() {
-            body.push_str(line);
+            if bare.starts_with('\\') && is_header_like(bare) {
+                body.push_str(&line[1..]);
+            } else {
+                body.push_str(line);
+            }
         }
     }
     flush(cur, out);

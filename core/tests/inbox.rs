@@ -91,3 +91,28 @@ fn add_is_fast() {
     }
     assert!(start.elapsed().as_millis() / 50 < 50, "too slow: {:?}", start.elapsed());
 }
+
+#[test]
+fn exact_header_lines_in_body_roundtrip() {
+    let (_d, kb) = kb();
+    let h = "## 14:32:05+07:00 · n_20261212143205_abcdefghijklm";
+    let text = format!("before\n{h}\n\\{h}\n\\\\{h}\nafter\n");
+    append(&kb, &text, now()).unwrap();
+    append(&kb, "next", now()).unwrap();
+    let all = read_all(&kb).unwrap();
+    assert_eq!(all.len(), 2);
+    assert!(all.iter().any(|n| n.text == text));
+}
+
+#[test]
+fn incomplete_trailing_entry_is_skipped() {
+    let (_d, kb) = kb();
+    append(&kb, "whole", now()).unwrap();
+    let f = kb.inbox_dir().join("2026-12-12.md");
+    let mut s = std::fs::read_to_string(&f).unwrap();
+    s.push_str("## 14:40:00+07:00 · n_20261212144000_abcdefghijklm\nhalf writt");
+    std::fs::write(&f, s).unwrap();
+    let all = read_all(&kb).unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].text, "whole");
+}

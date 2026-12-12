@@ -432,6 +432,7 @@ dependencies = [
  "chrono",
  "clap",
  "pith-core",
+ "tempfile",
 ]
 
 [[package]]
