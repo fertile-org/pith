@@ -4,10 +4,13 @@
     "email Alex about the staging access"
   ],
   "mode": "current",
-  "terms": [],
+  "terms": [
+    "Alex"
+  ],
   "types": [
     "item",
+    "decision",
     "note",
-    "decision"
+    "meeting"
   ]
 }

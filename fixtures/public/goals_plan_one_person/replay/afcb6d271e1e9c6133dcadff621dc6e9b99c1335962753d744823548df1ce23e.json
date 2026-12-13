@@ -1,0 +1,14 @@
+{
+  "entities": [
+    "Bảo"
+  ],
+  "from": "2026-12-14",
+  "mode": "current",
+  "terms": [],
+  "to": "2026-12-20",
+  "types": [
+    "item",
+    "decision",
+    "meeting"
+  ]
+}

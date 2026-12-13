@@ -1,0 +1,35 @@
+{
+  "claims": [
+    {
+      "cites": [
+        "row:item/abc-1540"
+      ],
+      "text": "Nhật Quân phụ trách ABC-1540, trạng thái in_progress từ 2026-12-10."
+    },
+    {
+      "cites": [
+        "row:item/review-pr-của-bảo"
+      ],
+      "text": "Nhật Quân phụ trách việc review PR của Bảo, trạng thái open từ 2026-12-11 (mục này chưa được xác nhận)."
+    }
+  ],
+  "data": {
+    "items": [
+      {
+        "confirmed": true,
+        "id": "ABC-1540",
+        "since": "2026-12-10",
+        "status": "in_progress"
+      },
+      {
+        "confirmed": false,
+        "id": "review PR của Bảo",
+        "since": "2026-12-11",
+        "status": "open"
+      }
+    ],
+    "owner": "Nhật Quân"
+  },
+  "suggested_view": "state/items",
+  "summary": "Theo ghi chú, Nhật Quân đang phụ trách ABC-1540 (đang thực hiện) và việc review PR của Bảo (đang mở, chưa được xác nhận)."
+}

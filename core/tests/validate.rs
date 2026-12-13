@@ -256,7 +256,7 @@ fn state_with_fact(target: &str) -> (State, Registry) {
         by: "t".into(),
         at: now(),
     };
-    let k = Knowledge { records: vec![Record::Fact(fact)], entities: base_entities(), filed: vec![] };
+    let k = Knowledge { records: vec![Record::Fact(fact)], entities: base_entities(), filed: vec![], warnings: vec![] };
     let reg = Registry::from_knowledge(&k);
     let st = compute(&k, &[note("n0", "old")], &reg);
     (st, reg)
@@ -312,7 +312,7 @@ fn correction_target_in_recent_is_accepted() {
 #[test]
 fn conflicts_become_doubts_and_reasons() {
     let n = note("n1", "Bảo marked ABC-1 done");
-    let mut k = Knowledge { records: vec![], entities: base_entities(), filed: vec![] };
+    let mut k = Knowledge { records: vec![], entities: base_entities(), filed: vec![], warnings: vec![] };
     k.entities.push(ent(EntityOp::Create { id: eid("item/abc-1"), kind: EntityKind::Item, name: "ABC-1".into() }, Status::Confirmed));
     let create = Fact {
         id: FactId::new("f_old"),
@@ -358,7 +358,7 @@ fn unsure_flag_makes_unconfirmed() {
 #[test]
 fn request_contains_only_context() {
     let n = note("n1", "Lan is working on ABC-1506 with @Nhật Quân");
-    let mut k = Knowledge { records: vec![], entities: base_entities(), filed: vec![] };
+    let mut k = Knowledge { records: vec![], entities: base_entities(), filed: vec![], warnings: vec![] };
     k.entities.push(person("person/zed", "Zed Unrelated"));
     k.entities.push(ent(EntityOp::Create { id: eid("item/abc-1506"), kind: EntityKind::Item, name: "ABC-1506".into() }, Status::Confirmed));
     let mk = |id: &str, item: &str, to: &str| {
@@ -398,7 +398,7 @@ fn request_contains_only_context() {
 }
 
 fn item_state_registry() -> (State, Registry) {
-    let mut k = Knowledge { records: vec![], entities: base_entities(), filed: vec![] };
+    let mut k = Knowledge { records: vec![], entities: base_entities(), filed: vec![], warnings: vec![] };
     k.entities.push(ent(EntityOp::Create { id: eid("item/abc-9"), kind: EntityKind::Item, name: "ABC-9".into() }, Status::Confirmed));
     let reg = Registry::from_knowledge(&k);
     let st = compute(&k, &[], &reg);
@@ -645,4 +645,52 @@ fn pronoun_maps_to_the_owner() {
         assert!(f.doubts.is_empty(), "{pron}: {:?}", f.doubts);
         assert!(v.entities.iter().all(|e| !matches!(&e.op, EntityOp::Create { id, .. } if id.as_str() == "person/i" || id.as_str() == "person/me")));
     }
+}
+
+// ---- final review item 8 (Ruling 24): owner @mentions are trusted ----
+
+fn me_only() -> Registry {
+    Registry::from_records(&[person("person/me", "Hùng")])
+}
+fn creates<'a>(v: &'a Validated, id: &str) -> Vec<&'a EntityRecord> {
+    v.entities.iter().filter(|e| matches!(&e.op, EntityOp::Create { id: i, .. } if i.as_str() == id)).collect()
+}
+
+#[test]
+fn owner_mention_makes_a_new_person_confirmed() {
+    let n = note("n1", "@Lan please review ABC-1");
+    let c = ctx(&[n.clone()]);
+    let v = run_with(&[n], one_fact("n1", json!({"type":"item","op":"assign","item":"ABC-1","to":"Lan","quote":"@Lan please review ABC-1"})), &me_only(), &State::default(), &c);
+    let cr = creates(&v, "person/lan");
+    assert_eq!(cr.len(), 1);
+    assert_eq!(cr[0].status, Status::Confirmed);
+    let f = facts(&v)[0].clone();
+    assert!(f.doubts.is_empty(), "{:?}", f.doubts);
+    assert_eq!(f.status, Status::Confirmed);
+}
+
+#[test]
+fn mention_on_another_speakers_line_stays_unconfirmed() {
+    let n = note("n1", "[08/12/2026 14:16] Minh: @Lan ok");
+    let c = ctx(&[n.clone()]);
+    let v = run_with(&[n], one_fact("n1", json!({"type":"meeting","attendees":["Lan"],"quote":"@Lan ok"})), &me_only(), &State::default(), &c);
+    let cr = creates(&v, "person/lan");
+    assert_eq!(cr[0].status, Status::Unconfirmed);
+    assert!(facts(&v)[0].doubts.contains(&Doubt::NewEntity));
+}
+
+#[test]
+fn mention_does_not_override_ambiguity_with_an_existing_person() {
+    let n = note("n1", "@Quân please fix ABC-1");
+    let v = run(&[n], one_fact("n1", json!({"type":"item","op":"assign","item":"ABC-1","to":"Quân","quote":"@Quân please fix ABC-1"})));
+    assert!(facts(&v)[0].doubts.contains(&Doubt::AmbiguousEntity));
+}
+
+#[test]
+fn over_captured_mention_does_not_trust_the_model_name() {
+    let n = note("n1", "@Lan Please check ABC-1");
+    let c = ctx(&[n.clone()]);
+    let v = run_with(&[n], one_fact("n1", json!({"type":"item","op":"assign","item":"ABC-1","to":"Lan","quote":"@Lan Please check ABC-1"})), &me_only(), &State::default(), &c);
+    assert!(facts(&v)[0].doubts.contains(&Doubt::NewEntity));
+    assert_eq!(creates(&v, "person/lan")[0].status, Status::Unconfirmed);
 }

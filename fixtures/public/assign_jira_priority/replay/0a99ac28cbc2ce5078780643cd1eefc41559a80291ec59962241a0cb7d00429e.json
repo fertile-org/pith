@@ -31,6 +31,7 @@
           "quote": "ưu tiên làm xong giữa tuần sau",
           "type": "item",
           "unsure": true,
+          "when": "2026-12-08",
           "when_text": "giữa tuần sau"
         }
       ],

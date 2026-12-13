@@ -7,19 +7,23 @@
           "item": "review PR for the export feature",
           "op": "create",
           "quote": "review PR for the export feature",
-          "type": "item"
+          "type": "item",
+          "when": "2026-12-09"
         },
         {
           "item": "email Alex about the staging access",
           "op": "create",
           "quote": "email Alex about the staging access",
-          "type": "item"
+          "text": "email Alex about the staging access",
+          "type": "item",
+          "when": "2026-12-09"
         },
         {
           "item": "finish Q4 report",
           "op": "create",
           "quote": "finish Q4 report",
-          "type": "item"
+          "type": "item",
+          "when": "2026-12-09"
         }
       ],
       "no_facts": false,

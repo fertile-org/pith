@@ -4,23 +4,23 @@
       "corrections": [],
       "facts": [
         {
-          "name": "build time (cache enabled)",
+          "name": "Build time sau khi bật cache",
           "quote": "Build time sau khi bật cache: 7.5 phút",
           "type": "metric",
-          "unit": "minutes",
+          "unit": "phút",
           "value": 7.5,
           "when": "2026-12-10"
         },
         {
-          "name": "build time (before cache)",
-          "quote": "trước đó 14 phút",
+          "name": "Build time trước khi bật cache",
+          "quote": "(trước đó 14 phút)",
           "type": "metric",
-          "unit": "minutes",
+          "unit": "phút",
           "unsure": true,
           "value": 14
         },
         {
-          "name": "test coverage",
+          "name": "Test coverage",
           "quote": "Test coverage hiện tại 82%",
           "type": "metric",
           "unit": "%",

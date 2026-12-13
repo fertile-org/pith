@@ -10,16 +10,21 @@
       "cites": [
         "row:item/email-alex-about-the-staging-access"
       ],
-      "text": "This item has no owner (owner: none)."
+      "text": "This item has no owner assigned (owner: none)."
     },
     {
       "cites": [
         "row:item/email-alex-about-the-staging-access"
       ],
-      "text": "What exactly to tell Alex about the staging access is not in your notes."
+      "text": "Beyond the topic of staging access, what exactly to tell Alex is not in your notes."
     }
   ],
-  "data": {},
+  "data": {
+    "confirmed": false,
+    "item_id": "row:item/email-alex-about-the-staging-access",
+    "owner": "none",
+    "status": "open"
+  },
   "suggested_view": "state/items",
-  "summary": "Your notes have one open item for Alex: emailing them about the staging access. The note doesn't say what the email should contain beyond that topic, and the item is unconfirmed."
+  "summary": "Your notes have one open item: email Alex about the staging access. It has no owner and is unconfirmed. The notes don't say what the email should contain beyond that topic."
 }

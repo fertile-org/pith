@@ -6,8 +6,6 @@
   "terms": [],
   "types": [
     "item",
-    "decision",
-    "meeting",
-    "note"
+    "decision"
   ]
 }

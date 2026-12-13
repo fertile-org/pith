@@ -211,17 +211,54 @@ fn merges_devices() {
 }
 
 #[test]
-fn torn_trailing_line_skipped_but_bad_middle_line_errors() {
+fn torn_trailing_line_and_bad_middle_line_are_skipped_with_warnings() {
     let dir = tempfile::tempdir().unwrap();
     let kb = kb_for(dir.path(), "d_a");
     let f = write(&kb, &NoteId::new("n_20261212101500_aaaaaaaaaaaaa"), "2026-12-12T10:00:00+07:00");
     let month = dir.path().join("facts/d_a/2026-12.jsonl");
     let good = fs::read_to_string(&month).unwrap();
     fs::write(&month, format!("{good}{{\"kind\":\"fact\",\"id\":")).unwrap();
-    assert_eq!(load(&kb).unwrap().records, vec![Record::Fact(f)]);
-    fs::write(&month, format!("{good}not json\n{good}")).unwrap();
-    let err = format!("{:#}", load(&kb).unwrap_err());
-    assert!(err.contains("2026-12.jsonl:2"), "{err}");
+    assert_eq!(load(&kb).unwrap().records, vec![Record::Fact(f.clone())]);
+    fs::write(&month, format!("{good}not json\n")).unwrap();
+    let k = load(&kb).unwrap();
+    assert_eq!(k.records, vec![Record::Fact(f)]);
+    assert_eq!(k.warnings.len(), 1, "{:?}", k.warnings);
+    assert!(k.warnings[0].contains("2026-12.jsonl:2"), "{:?}", k.warnings);
+}
+
+#[test]
+fn line_cut_mid_utf8_between_complete_batches_loads_both() {
+    let dir = tempfile::tempdir().unwrap();
+    let kb = kb_for(dir.path(), "d_a");
+    let n1 = NoteId::new("n_20261212101500_aaaaaaaaaaaaa");
+    let n2 = NoteId::new("n_20261212101600_bbbbbbbbbbbbb");
+    let f1 = write(&kb, &n1, "2026-12-12T10:00:00+07:00");
+    let month = dir.path().join("facts/d_a/2026-12.jsonl");
+    let mut bytes = fs::read(&month).unwrap();
+    // `"Lộ` cut inside the 3-byte `ộ`.
+    bytes.extend_from_slice(b"{\"kind\":\"fact\",\"quote\":\"L\xE1\xBB");
+    fs::write(&month, bytes).unwrap();
+    let f2 = write(&kb, &n2, "2026-12-12T10:05:00+07:00");
+    let k = load(&kb).unwrap();
+    assert_eq!(k.records, vec![Record::Fact(f1), Record::Fact(f2)]);
+    assert_eq!(k.warnings.len(), 1, "{:?}", k.warnings);
+}
+
+#[test]
+fn nul_filled_tail_then_append_loads_with_one_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let kb = kb_for(dir.path(), "d_a");
+    let n1 = NoteId::new("n_20261212101500_aaaaaaaaaaaaa");
+    let n2 = NoteId::new("n_20261212101600_bbbbbbbbbbbbb");
+    let f1 = write(&kb, &n1, "2026-12-12T10:00:00+07:00");
+    let month = dir.path().join("facts/d_a/2026-12.jsonl");
+    let mut bytes = fs::read(&month).unwrap();
+    bytes.extend_from_slice(&[0u8; 64]);
+    fs::write(&month, bytes).unwrap();
+    let f2 = write(&kb, &n2, "2026-12-12T10:05:00+07:00");
+    let k = load(&kb).unwrap();
+    assert_eq!(k.records, vec![Record::Fact(f1), Record::Fact(f2)]);
+    assert_eq!(k.warnings.len(), 1, "{:?}", k.warnings);
 }
 
 #[test]

@@ -51,6 +51,8 @@ struct Checks<'a> {
     keys: &'a [String],
     /// The folded note text.
     note: &'a str,
+    /// Folded names the owner @mentioned in their own text.
+    owner_mentions: &'a [String],
     known_fact: &'a dyn Fn(&FactId) -> bool,
 }
 
@@ -100,8 +102,13 @@ fn resolve(reg: &Registry, kind: EntityKind, name: &str, ck: &Checks, p: &mut Pe
             id
         }
         Resolution::New(id) => {
-            p.doubt(Doubt::NewEntity);
-            p.creates.push((id.clone(), kind, name.trim().to_string(), Status::Unconfirmed));
+            // Ruling 24: a name the owner @mentioned themselves is a person they meant.
+            if kind == EntityKind::Person && ck.owner_mentions.contains(&fold(name)) {
+                p.creates.push((id.clone(), kind, name.trim().to_string(), Status::Confirmed));
+            } else {
+                p.doubt(Doubt::NewEntity);
+                p.creates.push((id.clone(), kind, name.trim().to_string(), Status::Unconfirmed));
+            }
             id
         }
         Resolution::Ambiguous { best, .. } => {
@@ -236,7 +243,8 @@ fn build_fact(
     p: &mut Pending,
 ) -> (Fact, Vec<String>) {
     let note_folded = fold(&prep.note.text);
-    let ck = Checks { keys: &prep.ticket_keys, note: &note_folded, known_fact };
+    let owner_mentions: Vec<String> = prep.owner_mentions.iter().map(|m| fold(m)).collect();
+    let ck = Checks { keys: &prep.ticket_keys, note: &note_folded, owner_mentions: &owner_mentions, known_fact };
     let body = convert(&run.reg, &raw.body, &ck, p);
     let line = locate(prep, &raw.quote).map(|i| &prep.lines[i]);
 
@@ -370,7 +378,7 @@ pub fn validate(
             let op = match (c.op.as_str(), &c.with) {
                 ("retract", _) => CorrectionOp::Retract { fact: c.fact.clone() },
                 ("replace", Some(w)) => {
-                    CorrectionOp::Replace { fact: c.fact.clone(), with: convert(&run.reg, &w.body, &Checks { keys: &prep.ticket_keys, note: &fold(&prep.note.text), known_fact: &known_target }, &mut p), when: w.when.clone() }
+                    CorrectionOp::Replace { fact: c.fact.clone(), with: convert(&run.reg, &w.body, &Checks { keys: &prep.ticket_keys, note: &fold(&prep.note.text), owner_mentions: &prep.owner_mentions.iter().map(|m| fold(m)).collect::<Vec<_>>(), known_fact: &known_target }, &mut p), when: w.when.clone() }
                 }
                 ("replace", None) => {
                     run.reject(&ne.note, "replace without a replacement fact");

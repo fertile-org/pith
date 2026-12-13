@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "cites": [
+        "row:metric:test coverage"
+      ],
+      "text": "Test coverage is 82% (latest 2026-12-10)."
+    }
+  ],
+  "data": {
+    "as_of": "2026-12-10",
+    "test_coverage": "82%"
+  },
+  "suggested_view": "state/items",
+  "summary": "Your current test coverage is 82%, last recorded on 2026-12-10."
+}

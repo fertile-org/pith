@@ -5,7 +5,7 @@ use crate::entities::EntityRecord;
 use crate::ids::{BatchId, NoteId};
 use crate::kb::Kb;
 use crate::records::{FiledLine, Outcome, Record};
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use chrono::{DateTime, FixedOffset};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,8 @@ pub struct Knowledge {
     pub records: Vec<Record>,
     pub entities: Vec<EntityRecord>,
     pub filed: Vec<FiledLine>,
+    /// Lines skipped while loading (path:line: reason).
+    pub warnings: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -107,23 +109,19 @@ pub fn append_batch_without_end_marker(
     write_batch(kb, batch, records, entities, filed, at, false)
 }
 
-/// Parse a JSONL file. A final line without a newline that fails to parse is
-/// a torn write and skipped; any other bad line is an error.
-fn read_jsonl<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
-    let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    let complete = text.ends_with('\n');
-    let lines: Vec<&str> = text.split('\n').collect();
+/// Parse a JSONL file byte by byte. A line that does not parse (a torn write,
+/// a broken multi-byte character, NUL padding) is skipped with a warning, so
+/// one bad line never hides the complete batches around it.
+fn read_jsonl<T: DeserializeOwned>(path: &Path, warnings: &mut Vec<String>) -> Result<Vec<T>> {
+    let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let mut out = Vec::new();
-    for (i, line) in lines.iter().enumerate() {
-        if line.trim().is_empty() {
+    for (i, line) in bytes.split(|b| *b == b'\n').enumerate() {
+        if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        match serde_json::from_str::<T>(line) {
+        match serde_json::from_slice::<T>(line) {
             Ok(v) => out.push(v),
-            // A torn write (EOF mid-value) is skipped: at the tail, or anywhere
-            // once a later append repaired the tail with a newline.
-            Err(e) if e.is_eof() || (i == lines.len() - 1 && !complete) => {}
-            Err(e) => bail!("{}:{}: {}", path.display(), i + 1, e),
+            Err(e) => warnings.push(format!("{}:{}: skipped a line that does not parse: {e}", path.display(), i + 1)),
         }
     }
     Ok(out)
@@ -159,6 +157,7 @@ pub fn load(kb: &Kb) -> Result<Knowledge> {
     let mut entities = Vec::new();
     let mut lines = Vec::new();
     let mut ends: HashMap<BatchId, DateTime<FixedOffset>> = HashMap::new();
+    let mut warnings = Vec::new();
 
     let root = kb.facts_root();
     if root.is_dir() {
@@ -166,9 +165,9 @@ pub fn load(kb: &Kb) -> Result<Knowledge> {
             for path in sorted_dir(&dev)? {
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
                 if name == ENTITIES {
-                    entities.extend(read_jsonl::<EntityRecord>(&path)?);
+                    entities.extend(read_jsonl::<EntityRecord>(&path, &mut warnings)?);
                 } else if name == FILED {
-                    for e in read_jsonl::<FiledEntry>(&path)? {
+                    for e in read_jsonl::<FiledEntry>(&path, &mut warnings)? {
                         match e {
                             FiledEntry::FiledLine(l) => lines.push(l),
                             FiledEntry::BatchEnd { batch, at } => {
@@ -177,7 +176,7 @@ pub fn load(kb: &Kb) -> Result<Knowledge> {
                         }
                     }
                 } else if is_month_file(&path) {
-                    records.extend(read_jsonl::<Record>(&path)?);
+                    records.extend(read_jsonl::<Record>(&path, &mut warnings)?);
                 }
             }
         }
@@ -205,5 +204,5 @@ pub fn load(kb: &Kb) -> Result<Knowledge> {
         Record::Fact(f) => ends.contains_key(&f.batch) && keeps(&f.note, &f.batch),
         Record::Correction(c) => ends.contains_key(&c.batch),
     });
-    Ok(Knowledge { records, entities, filed: lines })
+    Ok(Knowledge { records, entities, filed: lines, warnings })
 }

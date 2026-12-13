@@ -1,0 +1,23 @@
+{
+  "claims": [
+    {
+      "cites": [
+        "row:metric:build time sau khi bật cache"
+      ],
+      "text": "Build time sau khi bật cache là 7.5 phút (cập nhật mới nhất 2026-12-10)."
+    },
+    {
+      "cites": [
+        "row:metric:build time trước khi bật cache"
+      ],
+      "text": "Build time trước khi bật cache là 14 phút (cập nhật mới nhất 2026-12-10)."
+    }
+  ],
+  "data": {
+    "build_time_after_cache": "7.5 phút",
+    "build_time_before_cache": "14 phút",
+    "latest_date": "2026-12-10"
+  },
+  "suggested_view": "state/items",
+  "summary": "Theo ghi chú, build time hiện tại (sau khi bật cache) là 7.5 phút, cập nhật mới nhất ngày 2026-12-10. Trước khi bật cache, build time là 14 phút, nhưng số liệu này chưa được xác nhận."
+}

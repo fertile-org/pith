@@ -4,28 +4,22 @@
       "cites": [
         "row:item/email-alex-about-the-staging-access"
       ],
-      "text": "Email Alex about the staging access. It is open and has no owner."
+      "text": "Email Alex about the staging access: open, no owner assigned."
     },
     {
       "cites": [
         "row:item/finish-q4-report"
       ],
-      "text": "Finish the Q4 report. It is open and has no owner."
+      "text": "Finish Q4 report: open, no owner assigned."
     },
     {
       "cites": [
         "row:item/review-pr-for-the-export-feature"
       ],
-      "text": "Review the PR for the export feature. It is open and has no owner."
+      "text": "Review PR for the export feature: open, no owner assigned."
     }
   ],
-  "data": {
-    "open_items": [
-      "email Alex about the staging access",
-      "finish Q4 report",
-      "review PR for the export feature"
-    ]
-  },
+  "data": {},
   "suggested_view": "state/items",
-  "summary": "Your todo list has these open items: emailing Alex about the staging access, finishing the Q4 report, and reviewing the PR for the export feature. None of them has an owner, and none is confirmed yet."
+  "summary": "Your todo list includes open items for emailing Alex about the staging access, finishing the Q4 report, and reviewing the PR for the export feature. None of these items is confirmed yet."
 }

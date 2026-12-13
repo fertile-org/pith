@@ -108,6 +108,10 @@ fn status(kb: &Kb) -> Result<()> {
     println!("unfiled notes: {}", pending.len());
     let failed = filer::failed_reasons(&k, &pending);
     println!("failed notes: {}", failed.len());
+    println!("skipped fact-file lines: {}", k.warnings.len());
+    for w in k.warnings.iter().take(3) {
+        println!("  {w}");
+    }
     for (note, why) in failed {
         println!("  {note}: {why}");
     }

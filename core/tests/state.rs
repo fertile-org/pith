@@ -65,7 +65,7 @@ fn ent(i: &str, kind: EntityKind, name: &str, confirmed: bool) -> EntityRecord {
     }
 }
 fn knowledge(records: Vec<Record>, entities: Vec<EntityRecord>) -> Knowledge {
-    Knowledge { records, entities, filed: vec![] }
+    Knowledge { records, entities, filed: vec![], warnings: vec![] }
 }
 fn base_entities() -> Vec<EntityRecord> {
     vec![

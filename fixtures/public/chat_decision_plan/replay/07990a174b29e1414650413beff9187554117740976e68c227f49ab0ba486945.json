@@ -1,0 +1,49 @@
+{
+  "claims": [
+    {
+      "cites": [
+        "row:item/làm-api-export"
+      ],
+      "text": "làm API export: owner Nhật Quân, mở từ 2026-12-08"
+    },
+    {
+      "cites": [
+        "row:item/review-cuối-tuần"
+      ],
+      "text": "review cuối tuần: owner Bảo, mở từ 2026-12-08"
+    },
+    {
+      "cites": [
+        "row:item/viết-migration-schema"
+      ],
+      "text": "viết migration schema: owner Lan, mở từ 2026-12-08"
+    }
+  ],
+  "data": {
+    "items": [
+      {
+        "confirmed": false,
+        "id": "row:item/làm-api-export",
+        "open_since": "2026-12-08",
+        "owner": "Nhật Quân",
+        "title": "làm API export"
+      },
+      {
+        "confirmed": false,
+        "id": "row:item/review-cuối-tuần",
+        "open_since": "2026-12-08",
+        "owner": "Bảo",
+        "title": "review cuối tuần"
+      },
+      {
+        "confirmed": false,
+        "id": "row:item/viết-migration-schema",
+        "open_since": "2026-12-08",
+        "owner": "Lan",
+        "title": "viết migration schema"
+      }
+    ]
+  },
+  "suggested_view": "state/items",
+  "summary": "Ghi chú của bạn có các việc đang mở được liệt kê bên dưới. Tất cả đều chưa được xác nhận, và không có mục nào ghi rõ là thuộc \"plan tuần này\". Ghi chú cũng không nêu tổng số việc."
+}

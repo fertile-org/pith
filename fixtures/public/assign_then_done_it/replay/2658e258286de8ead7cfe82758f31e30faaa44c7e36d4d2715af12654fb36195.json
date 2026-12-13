@@ -1,0 +1,25 @@
+{
+  "claims": [
+    {
+      "cites": [
+        "row:item/abc-1520"
+      ],
+      "text": "ABC-1520 đã xong từ ngày 2026-12-10 (chưa được xác nhận)."
+    },
+    {
+      "cites": [
+        "row:item/abc-1520"
+      ],
+      "text": "Người phụ trách ABC-1520 là Lan."
+    }
+  ],
+  "data": {
+    "confirmed": false,
+    "item": "ABC-1520",
+    "owner": "Lan",
+    "since": "2026-12-10",
+    "status": "done"
+  },
+  "suggested_view": "state/items",
+  "summary": "Theo ghi chú của bạn, ABC-1520 đã xong từ ngày 2026-12-10, người phụ trách là Lan. Tuy nhiên, thông tin này chưa được xác nhận."
+}

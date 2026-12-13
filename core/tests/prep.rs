@@ -77,3 +77,26 @@ fn timestamp_without_name_is_not_a_speaker_line() {
     assert_eq!(p.lines.len(), 1);
     assert_eq!(p.lines[0].speaker, None);
 }
+
+#[test]
+fn mention_needs_a_left_boundary() {
+    let p = prepare(&note("mail foo@Bar.com about it"), true);
+    assert!(p.mentions.is_empty(), "{:?}", p.mentions);
+    let p = prepare(&note("(@Lan) and x@Lan"), true);
+    assert_eq!(p.mentions, vec!["Lan"]);
+}
+
+#[test]
+fn over_captured_mention_is_kept_as_written() {
+    let p = prepare(&note("@Lan Please check"), true);
+    assert_eq!(p.mentions, vec!["Lan Please"]);
+}
+
+#[test]
+fn owner_mentions_exclude_other_speakers_lines() {
+    let p = prepare(&note("@Bảo look at this\n[08/12/2026 14:16] Minh: @Lan ok"), true);
+    assert_eq!(p.mentions, vec!["Bảo", "Lan"]);
+    assert_eq!(p.owner_mentions, vec!["Bảo"]);
+    let p = prepare(&note("hi @Lan"), true);
+    assert_eq!(p.owner_mentions, vec!["Lan"]);
+}

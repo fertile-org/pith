@@ -1,0 +1,19 @@
+{
+  "entities": [
+    "Bảo"
+  ],
+  "mode": "search",
+  "terms": [
+    "mục tiêu",
+    "quý 1",
+    "Q1",
+    "OKR",
+    "goal"
+  ],
+  "types": [
+    "item",
+    "decision",
+    "metric",
+    "note"
+  ]
+}

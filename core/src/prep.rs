@@ -19,6 +19,8 @@ pub struct Prepared {
     pub note: Note,
     pub ticket_keys: Vec<String>,
     pub mentions: Vec<String>,
+    /// Mentions in the owner's own text: lines with no chat speaker.
+    pub owner_mentions: Vec<String>,
     pub lines: Vec<ChatLine>,
 }
 
@@ -41,7 +43,7 @@ fn ticket_keys(text: &str) -> Vec<String> {
 fn mentions(text: &str) -> Vec<String> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
-        Regex::new(r"@(\p{Lu}[\p{L}\p{M}0-9_]*(?:[ \t]+\p{Lu}[\p{L}\p{M}0-9_]*){0,2})").unwrap()
+        Regex::new(r"(?:^|[^\p{L}\p{M}\p{N}_.@])@(\p{Lu}[\p{L}\p{M}0-9_]*(?:[ \t]+\p{Lu}[\p{L}\p{M}0-9_]*){0,2})").unwrap()
     });
     let mut out = Vec::new();
     for c in re.captures_iter(text) {
@@ -96,10 +98,18 @@ fn plain(raw: &[&str]) -> ChatLine {
 
 pub fn prepare(note: &Note, day_first: bool) -> Prepared {
     let text = nfc(&note.text);
+    let lines = chat_lines(&text, day_first);
+    let mut owner_mentions = Vec::new();
+    for l in lines.iter().filter(|l| l.speaker.is_none()) {
+        for m in mentions(&l.text) {
+            dedup_push(&mut owner_mentions, m);
+        }
+    }
     Prepared {
+        owner_mentions,
         ticket_keys: ticket_keys(&text),
         mentions: mentions(&text),
-        lines: chat_lines(&text, day_first),
+        lines,
         note: note.clone(),
     }
 }
