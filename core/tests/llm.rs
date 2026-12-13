@@ -144,3 +144,20 @@ fn claude_code_prompt_goes_over_stdin_not_argv() {
     assert!(!argv.contains("SYSTEM-MARK") && !argv.contains("xxxx"), "prompt leaked into argv");
     assert!(argv.contains("--disallowedTools"));
 }
+
+#[cfg(unix)]
+#[test]
+fn claude_code_child_scratch_files_do_not_outlive_the_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let seen = dir.path().join("tmpdir.txt");
+    let body = format!(
+        "printf '%s' \"$TMPDIR\" > {}\nmkdir -p \"$TMPDIR/scratch-from-child\"\ncat > /dev/null\n{}",
+        seen.display(),
+        r#"echo '{"type":"result","result":"{\"ok\":true}","is_error":false}'"#
+    );
+    let m = ClaudeCode::with_binary(script(dir.path(), &body), None, Duration::from_secs(20));
+    m.complete_json(&req("s", "u")).unwrap();
+    let tmp = PathBuf::from(std::fs::read_to_string(&seen).unwrap());
+    assert!(!tmp.as_os_str().is_empty() && tmp != std::env::temp_dir(), "{tmp:?}");
+    assert!(!tmp.exists(), "child scratch dir left behind: {tmp:?}");
+}

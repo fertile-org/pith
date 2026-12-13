@@ -134,7 +134,11 @@ impl Model for ClaudeCode {
             argv.extend(["--model".to_string(), m.clone()]);
         }
         let mut cmd = Command::new(&self.binary);
-        cmd.args(&argv).current_dir(cwd.path());
+        // The CLI litters its temp dir with plugin scaffolding on every call; point
+        // it inside the per-call directory so it is removed with it.
+        let scratch = cwd.path().join("tmp");
+        std::fs::create_dir_all(&scratch).map_err(|e| ModelError::Unavailable(format!("temp dir: {e}")))?;
+        cmd.args(&argv).current_dir(cwd.path()).env("TMPDIR", &scratch).env("TEMP", &scratch).env("TMP", &scratch);
         let out = run(cmd, Some(prompt), self.timeout)?;
 
         let mut result: Option<(String, bool)> = None;
