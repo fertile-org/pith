@@ -257,7 +257,9 @@ fn build_fact(
         let text = raw.when_text.as_deref().unwrap_or(&raw.quote);
         match resolve_relative(text, captured) {
             Some(w) => {
-                if raw.when.as_ref().map_or(false, |m| *m != w) {
+                // A date found only by scanning the quote, with nothing from the model to agree with.
+                let scanned_only = raw.when.is_none() && raw.when_text.is_none();
+                if scanned_only || raw.when.as_ref().map_or(false, |m| *m != w) {
                     p.doubt(Doubt::RelativeDate);
                 }
                 Some(w)

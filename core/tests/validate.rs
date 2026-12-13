@@ -582,3 +582,23 @@ fn due_not_in_note_is_relative_date_doubt() {
     let v = run(&[n], one_fact("n2", json!({"type":"item","op":"assign","item":"ABC-1","to":"Lan","due":"2026-12-20","quote":"Lan nhận ABC-1 trước 20/12"})));
     assert!(facts(&v)[0].doubts.is_empty(), "{:?}", facts(&v)[0].doubts);
 }
+
+// ---- final review item 4: relative-date false positives ----
+
+#[test]
+fn vietnamese_ordinal_is_not_a_date() {
+    let n = note("n1", "Đây là lần thứ 2 build fail");
+    let v = run(&[n], one_fact("n1", json!({"type":"note","tags":[],"quote":"Đây là lần thứ 2 build fail"})));
+    let f = facts(&v)[0].clone();
+    assert_eq!(f.when, None);
+    assert!(!f.doubts.contains(&Doubt::RelativeDate));
+}
+
+#[test]
+fn weekday_scanned_from_quote_alone_is_asked() {
+    let n = note("n1", "Friday release went fine");
+    let v = run(&[n], one_fact("n1", json!({"type":"shipped","what":"release","quote":"Friday release went fine"})));
+    let f = facts(&v)[0].clone();
+    assert!(f.doubts.contains(&Doubt::RelativeDate));
+    assert_eq!(f.status, Status::Unconfirmed);
+}

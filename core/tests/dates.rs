@@ -68,3 +68,9 @@ fn relative_matching_rules() {
     // NFC-normalised input (decomposed diacritics)
     assert_eq!(resolve_relative("ho\u{302}m qua", cap()), day(2026, 12, 11));
 }
+
+#[test]
+fn vietnamese_ordinals_are_not_weekdays() {
+    assert_eq!(resolve_relative("Đây là lần thứ 2 build fail", cap()), None);
+    assert_eq!(resolve_relative("lần thứ 3 rồi, họp thứ 5", cap()), day(2026, 12, 17));
+}

@@ -141,6 +141,13 @@ fn apply(rule: Rule, c: &Captures, d: NaiveDate) -> Option<When> {
     })
 }
 
+/// "lần thứ 2", "người thứ 3": `thứ N` as an ordinal, not a weekday.
+fn vi_ordinal_use(before: &str) -> bool {
+    before.split_whitespace().next_back().is_some_and(|w| {
+        matches!(w.to_lowercase().as_str(), "lần" | "việc" | "người" | "cái" | "bước" | "điều" | "bài")
+    })
+}
+
 /// Resolve the earliest relative-date phrase in `text` against `captured`.
 /// Ties on start position go to the longer match. Diacritics are significant.
 pub fn resolve_relative(text: &str, captured: NaiveDateTime) -> Option<When> {
@@ -148,7 +155,10 @@ pub fn resolve_relative(text: &str, captured: NaiveDateTime) -> Option<When> {
     let d = captured.date();
     let mut best: Option<(usize, usize, Captures, Rule)> = None;
     for (re, rule) in table() {
-        if let Some(c) = re.captures(&text) {
+        let ordinal = matches!(rule, Rule::ViWeekday);
+        if let Some(c) = re.captures_iter(&text).find(|c| {
+            !(ordinal && c.get(0).is_some_and(|m| vi_ordinal_use(&text[..m.start()])))
+        }) {
             let m = c.get(0)?;
             let (s, len) = (m.start(), m.len());
             if best.as_ref().map_or(true, |(bs, bl, _, _)| s < *bs || (s == *bs && len > *bl)) {
