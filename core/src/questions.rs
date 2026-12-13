@@ -400,7 +400,8 @@ pub fn answer(kb: &Kb, q: &Question, choice: &AnswerOption, now: DateTime<FixedO
     let w = world(kb)?;
     let mut b = Batch::new(now);
     let ambiguous = q.kind == Doubt::AmbiguousEntity;
-    let entity_q = matches!(q.kind, Doubt::AmbiguousEntity | Doubt::NewEntity);
+    // The generic "Please check" question has no entity: its prompt showed the whole interpretation.
+    let entity_q = matches!(q.kind, Doubt::AmbiguousEntity | Doubt::NewEntity) && q.entity.is_some();
     // This answer's alias, merge or confirmation applied to a copy of the registry.
     let mut preview = w.reg.clone();
     let mut skip: Vec<&EntityId> = q.entity.iter().collect();

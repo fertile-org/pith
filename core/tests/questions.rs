@@ -554,3 +554,30 @@ fn model_unsure_prompt_shows_owner_and_item() {
     assert_eq!(qs.len(), 1);
     assert!(qs[0].prompt.contains("Lan") && qs[0].prompt.contains("ABC-7"), "{}", qs[0].prompt);
 }
+
+#[test]
+fn yes_on_the_fallback_question_confirms() {
+    let (_d, kb) = setup();
+    write(
+        &kb,
+        "b0",
+        vec![],
+        vec![
+            create("b0", "person/lan", EntityKind::Person, "Lan", true, 0),
+            create("b0", "item/abc-1", EntityKind::Item, "ABC-1", true, 1),
+        ],
+    );
+    write(
+        &kb,
+        "b1",
+        vec![fact("f0", "b1", item_body("item/abc-1", Some("person/lan")), "giao ABC-1 cho anh ấy", &[Doubt::AmbiguousEntity], 0)],
+        vec![],
+    );
+    let qs = ask(&kb);
+    assert_eq!(qs.len(), 1);
+    assert!(qs[0].entity.is_none() && qs[0].prompt.starts_with("Please check"), "{:?}", qs[0]);
+    questions::answer(&kb, &qs[0], &AnswerOption::Yes, now()).unwrap();
+    let (_, _, st) = world(&kb);
+    assert_eq!(st.facts[&FactId::new("f0")].status, Status::Confirmed);
+    assert!(ask(&kb).is_empty());
+}

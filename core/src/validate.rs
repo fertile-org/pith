@@ -284,8 +284,8 @@ fn build_fact(
             None => {
                 if let Some(m) = &raw.when {
                     // The capture date is the default every note gets; only other dates need the note to say them.
-                    let written = matches!(m, When::Day(d) if *d == captured.date()
-                        || explicit_dates(&prep.note.text, captured.year()).contains(d));
+                    let named = explicit_dates(&prep.note.text, captured.year());
+                    let written = matches!(m, When::Day(d) if (*d == captured.date() && named.is_empty()) || named.contains(d));
                     if !written {
                         p.doubt(Doubt::RelativeDate);
                     }

@@ -694,3 +694,12 @@ fn over_captured_mention_does_not_trust_the_model_name() {
     assert!(facts(&v)[0].doubts.contains(&Doubt::NewEntity));
     assert_eq!(creates(&v, "person/lan")[0].status, Status::Unconfirmed);
 }
+
+#[test]
+fn capture_date_is_not_trusted_when_the_note_names_another_date() {
+    let n = note_at("n1", "shipped auth on 2/12", "2026-12-10T10:00:00+07:00");
+    let v = run(&[n], one_fact("n1", json!({"type":"shipped","what":"auth","quote":"shipped auth on 2/12","when":"2026-12-10"})));
+    let f = facts(&v)[0].clone();
+    assert!(f.doubts.contains(&Doubt::RelativeDate), "{:?}", f.doubts);
+    assert_eq!(f.status, Status::Unconfirmed);
+}
