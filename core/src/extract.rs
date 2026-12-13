@@ -135,7 +135,7 @@ pub struct ExtractOutput {
 }
 
 /// True when `needle` occurs in `hay` (both folded) as whole words.
-fn appears(hay: &str, needle: &str) -> bool {
+pub(crate) fn appears(hay: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return false;
     }

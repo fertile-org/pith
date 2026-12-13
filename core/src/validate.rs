@@ -2,15 +2,15 @@
 //! (quote, entities, speaker, dates, conflicts) before anything is stored.
 
 use crate::conflicts;
-use crate::dates::{chat_timestamp_prefix, resolve_relative};
+use crate::dates::{chat_timestamp_prefix, explicit_dates, resolve_relative};
 use crate::entities::{entity_id, EntityKind, EntityOp, EntityRecord, Registry, Resolution};
-use crate::extract::{BatchContext, ExtractOutput, RawBody, RawFact};
+use crate::extract::{appears, BatchContext, ExtractOutput, RawBody, RawFact};
 use crate::ids::{new_fact_id, BatchId, EntityId, FactId, NoteId};
 use crate::prep::Prepared;
 use crate::records::*;
 use crate::state::State;
 use crate::text::{fold, quote_in};
-use chrono::{DateTime, FixedOffset};
+use chrono::{DateTime, Datelike, FixedOffset};
 use regex::Regex;
 use std::collections::HashSet;
 use std::sync::OnceLock;
@@ -49,10 +49,26 @@ fn ticket_keys(name: &str) -> Vec<&str> {
 /// What the note itself proves: its ticket keys and the targets code knows.
 struct Checks<'a> {
     keys: &'a [String],
+    /// The folded note text.
+    note: &'a str,
     known_fact: &'a dyn Fn(&FactId) -> bool,
 }
 
-fn resolve(reg: &Registry, kind: EntityKind, name: &str, keys: &[String], p: &mut Pending) -> EntityId {
+/// True when the note names this entity: the written name, or any name or
+/// alias the registry holds for it, appears (whole words) in the folded note.
+pub fn supported(reg: &Registry, note_text: &str, written: &str, resolved: &EntityId) -> bool {
+    if resolved.as_str() == "person/me" {
+        return true;
+    }
+    if appears(note_text, &fold(written)) {
+        return true;
+    }
+    reg.get(resolved)
+        .is_some_and(|e| std::iter::once(&e.name).chain(e.aliases.iter()).any(|n| appears(note_text, &fold(n))))
+}
+
+fn resolve(reg: &Registry, kind: EntityKind, name: &str, ck: &Checks, p: &mut Pending) -> EntityId {
+    let keys = ck.keys;
     if kind == EntityKind::Item {
         let found = ticket_keys(name);
         if let Some(&key) = found.first() {
@@ -74,7 +90,12 @@ fn resolve(reg: &Registry, kind: EntityKind, name: &str, keys: &[String], p: &mu
         }
     }
     match reg.resolve(kind, name) {
-        Resolution::Known(id) => id,
+        Resolution::Known(id) => {
+            if !supported(reg, ck.note, name, &id) {
+                p.doubt(Doubt::AmbiguousEntity);
+            }
+            id
+        }
         Resolution::New(id) => {
             p.doubt(Doubt::NewEntity);
             p.creates.push((id.clone(), kind, name.trim().to_string(), Status::Unconfirmed));
@@ -88,17 +109,16 @@ fn resolve(reg: &Registry, kind: EntityKind, name: &str, keys: &[String], p: &mu
 }
 
 fn convert(reg: &Registry, body: &RawBody, ck: &Checks, p: &mut Pending) -> FactBody {
-    let keys = ck.keys;
-    let mut person = |n: &String| resolve(reg, EntityKind::Person, n, keys, p);
+    let mut person = |n: &String| resolve(reg, EntityKind::Person, n, ck, p);
     match body {
         RawBody::Item { op, item, to, to_status, due, project, text } => {
             let to = to.as_ref().map(&mut person);
-            let project = project.as_ref().map(|n| resolve(reg, EntityKind::Project, n, keys, p));
-            let item = resolve(reg, EntityKind::Item, item, keys, p);
+            let project = project.as_ref().map(|n| resolve(reg, EntityKind::Project, n, ck, p));
+            let item = resolve(reg, EntityKind::Item, item, ck, p);
             FactBody::Item { op: *op, item, to, to_status: *to_status, due: due.clone(), project, text: text.clone() }
         }
         RawBody::Decision { op, project, text, target } => {
-            let project = project.as_ref().map(|n| resolve(reg, EntityKind::Project, n, keys, p));
+            let project = project.as_ref().map(|n| resolve(reg, EntityKind::Project, n, ck, p));
             let target = match target {
                 Some(t) if (ck.known_fact)(t) => Some(t.clone()),
                 Some(_) => {
@@ -111,7 +131,7 @@ fn convert(reg: &Registry, body: &RawBody, ck: &Checks, p: &mut Pending) -> Fact
         }
         RawBody::Shipped { what, project, impact } => FactBody::Shipped {
             what: what.clone(),
-            project: project.as_ref().map(|n| resolve(reg, EntityKind::Project, n, keys, p)),
+            project: project.as_ref().map(|n| resolve(reg, EntityKind::Project, n, ck, p)),
             impact: impact.clone(),
         },
         RawBody::Metric { name, value, unit } => {
@@ -125,6 +145,32 @@ fn convert(reg: &Registry, body: &RawBody, ck: &Checks, p: &mut Pending) -> Fact
             FactBody::Idea { op: *op, text: text.clone(), to_status: *to_status }
         }
         RawBody::Note { tags } => FactBody::Note { tags: tags.clone() },
+    }
+}
+
+/// True when some numeric token in `text` equals `value` (`.`/`,` as decimal
+/// or as thousands separators).
+fn number_in(text: &str, value: f64) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"\d+(?:[.,]\d+)*").unwrap());
+    re.find_iter(text).any(|m| {
+        let t = m.as_str();
+        let decimal = t.replace(',', ".").parse::<f64>().ok();
+        let grouped = t.replace(['.', ','], "").parse::<f64>().ok();
+        [decimal, grouped].into_iter().flatten().any(|v| (v - value).abs() < 1e-9)
+    })
+}
+
+/// A due date is supported by a relative phrase code resolves to the same
+/// date, or by an explicit date written in the note.
+fn due_supported(due: &When, raw: &RawFact, note_text: &str, captured: chrono::NaiveDateTime) -> bool {
+    let phrase = raw.when_text.as_deref().unwrap_or(&raw.quote);
+    if resolve_relative(phrase, captured).as_ref() == Some(due) {
+        return true;
+    }
+    match due {
+        When::Day(d) => explicit_dates(note_text, captured.year()).contains(d),
+        _ => false,
     }
 }
 
@@ -186,7 +232,8 @@ fn build_fact(
     known_fact: &dyn Fn(&FactId) -> bool,
     p: &mut Pending,
 ) -> (Fact, Vec<String>) {
-    let ck = Checks { keys: &prep.ticket_keys, known_fact };
+    let note_folded = fold(&prep.note.text);
+    let ck = Checks { keys: &prep.ticket_keys, note: &note_folded, known_fact };
     let body = convert(&run.reg, &raw.body, &ck, p);
     let line = locate(prep, &raw.quote).map(|i| &prep.lines[i]);
 
@@ -200,7 +247,7 @@ fn build_fact(
         }
     }
     let speaker_name = chat_speaker.or_else(|| raw.speaker.clone());
-    let speaker = speaker_name.map(|n| resolve(&run.reg, EntityKind::Person, &n, &prep.ticket_keys, p));
+    let speaker = speaker_name.map(|n| resolve(&run.reg, EntityKind::Person, &n, &ck, p));
 
     // Dates: chat timestamp, then code-resolved relative date, then the model.
     let captured = prep.note.captured_at.naive_local();
@@ -224,6 +271,13 @@ fn build_fact(
     };
     if raw.unsure {
         p.doubt(Doubt::ModelUnsure);
+    }
+    match &raw.body {
+        RawBody::Metric { value, .. } if !number_in(&raw.quote, *value) => p.doubt(Doubt::ModelUnsure),
+        RawBody::Item { due: Some(due), .. } if !due_supported(due, raw, &prep.note.text, captured) => {
+            p.doubt(Doubt::RelativeDate)
+        }
+        _ => {}
     }
 
     let mut fact = Fact {
@@ -299,7 +353,7 @@ pub fn validate(
             let op = match (c.op.as_str(), &c.with) {
                 ("retract", _) => CorrectionOp::Retract { fact: c.fact.clone() },
                 ("replace", Some(w)) => {
-                    CorrectionOp::Replace { fact: c.fact.clone(), with: convert(&run.reg, &w.body, &Checks { keys: &prep.ticket_keys, known_fact: &known_target }, &mut p), when: w.when.clone() }
+                    CorrectionOp::Replace { fact: c.fact.clone(), with: convert(&run.reg, &w.body, &Checks { keys: &prep.ticket_keys, note: &fold(&prep.note.text), known_fact: &known_target }, &mut p), when: w.when.clone() }
                 }
                 ("replace", None) => {
                     run.reject(&ne.note, "replace without a replacement fact");

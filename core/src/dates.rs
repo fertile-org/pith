@@ -159,3 +159,52 @@ pub fn resolve_relative(text: &str, captured: NaiveDateTime) -> Option<When> {
     let (_, _, c, rule) = best?;
     apply(rule, &c, d)
 }
+
+const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+
+/// Explicit calendar dates written in `text`: ISO, `d/m[/y]`, `<d> <Mon>`,
+/// `<Mon> <d>` and `<d> tháng <m>`. A missing year is `year`.
+pub fn explicit_dates(text: &str, year: i32) -> Vec<NaiveDate> {
+    static RES: OnceLock<[Regex; 5]> = OnceLock::new();
+    let res = RES.get_or_init(|| {
+        let mon = MONTHS.join("|");
+        [
+            Regex::new(r"\b(\d{4})-(\d{2})-(\d{2})\b").unwrap(),
+            Regex::new(r"(?:^|[^\d/])(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?(?:$|[^\d/])").unwrap(),
+            Regex::new(&format!(r"(?i)\b(\d{{1,2}})(?:st|nd|rd|th)?\s+({mon})[a-z]*\b")).unwrap(),
+            Regex::new(&format!(r"(?i)\b({mon})[a-z]*\s+(\d{{1,2}})\b")).unwrap(),
+            Regex::new(r"(?i)\b(\d{1,2})\s+tháng\s+(\d{1,2})\b").unwrap(),
+        ]
+    });
+    let text = nfc(text);
+    let num = |s: &str| s.parse::<u32>().ok();
+    let mon_of = |s: &str| MONTHS.iter().position(|m| s.to_lowercase().starts_with(m)).map(|i| i as u32 + 1);
+    let mut out = Vec::new();
+    let mut push = |y: i32, m: Option<u32>, d: Option<u32>| {
+        if let (Some(m), Some(d)) = (m, d) {
+            if let Some(date) = NaiveDate::from_ymd_opt(y, m, d) {
+                out.push(date);
+            }
+        }
+    };
+    for c in res[0].captures_iter(&text) {
+        push(c[1].parse().unwrap_or(0), num(&c[2]), num(&c[3]));
+    }
+    for c in res[1].captures_iter(&text) {
+        let y = c.get(3).map_or(year, |y| {
+            let v: i32 = y.as_str().parse().unwrap_or(0);
+            if y.as_str().len() == 2 { 2000 + v } else { v }
+        });
+        push(y, num(&c[2]), num(&c[1]));
+    }
+    for c in res[2].captures_iter(&text) {
+        push(year, mon_of(&c[2]), num(&c[1]));
+    }
+    for c in res[3].captures_iter(&text) {
+        push(year, mon_of(&c[1]), num(&c[2]));
+    }
+    for c in res[4].captures_iter(&text) {
+        push(year, num(&c[2]), num(&c[1]));
+    }
+    out
+}

@@ -530,3 +530,55 @@ fn nickname_resolves_to_person_from_an_earlier_batch() {
     assert_eq!(to, Some(eid("person/nhật-quân")));
     assert!(doubts.contains(&Doubt::AmbiguousEntity), "{doubts:?}");
 }
+
+// ---- final review item 1: field-level support ----
+
+#[test]
+fn person_not_named_in_note_is_ambiguous() {
+    let n = note("n1", "giao ABC-1 cho anh ấy");
+    let v = run(&[n], one_fact("n1", json!({"type":"item","op":"assign","item":"ABC-1","to":"Lan","quote":"giao ABC-1 cho anh ấy"})));
+    let f = facts(&v)[0].clone();
+    assert!(f.doubts.contains(&Doubt::AmbiguousEntity), "{:?}", f.doubts);
+    assert_eq!(f.status, Status::Unconfirmed);
+}
+
+#[test]
+fn person_named_in_note_stays_confirmed() {
+    let n = note("n1", "Lan nhận ABC-1");
+    let v = run(&[n], one_fact("n1", json!({"type":"item","op":"assign","item":"ABC-1","to":"Lan","quote":"Lan nhận ABC-1"})));
+    let f = facts(&v)[0].clone();
+    assert!(f.doubts.is_empty(), "{:?}", f.doubts);
+    assert_eq!(f.status, Status::Confirmed);
+}
+
+#[test]
+fn free_text_item_not_in_note_is_ambiguous() {
+    let n = note("n1", "Q4 report done");
+    let mut ents = base_entities();
+    ents.push(ent(EntityOp::Create { id: eid("item/finish-q4-report"), kind: EntityKind::Item, name: "finish Q4 report".into() }, Status::Confirmed));
+    let reg = Registry::from_records(&ents);
+    let c = ctx(&[n.clone()]);
+    let v = run_with(&[n], one_fact("n1", json!({"type":"item","op":"status","item":"finish Q4 report","to_status":"done","quote":"Q4 report done"})), &reg, &State::default(), &c);
+    let f = facts(&v)[0].clone();
+    assert!(f.doubts.contains(&Doubt::AmbiguousEntity), "{:?}", f.doubts);
+}
+
+#[test]
+fn metric_value_absent_from_quote_is_unsure() {
+    let n = note("n1", "latency giảm nhiều");
+    let v = run(&[n], one_fact("n1", json!({"type":"metric","name":"latency","value":120,"quote":"latency giảm nhiều"})));
+    assert!(facts(&v)[0].doubts.contains(&Doubt::ModelUnsure));
+    let n = note("n2", "latency now 1,5 s");
+    let v = run(&[n], one_fact("n2", json!({"type":"metric","name":"latency","value":1.5,"unit":"s","quote":"latency now 1,5 s"})));
+    assert!(facts(&v)[0].doubts.is_empty());
+}
+
+#[test]
+fn due_not_in_note_is_relative_date_doubt() {
+    let n = note("n1", "Lan nhận ABC-1");
+    let v = run(&[n], one_fact("n1", json!({"type":"item","op":"assign","item":"ABC-1","to":"Lan","due":"2026-12-20","quote":"Lan nhận ABC-1"})));
+    assert!(facts(&v)[0].doubts.contains(&Doubt::RelativeDate));
+    let n = note("n2", "Lan nhận ABC-1 trước 20/12");
+    let v = run(&[n], one_fact("n2", json!({"type":"item","op":"assign","item":"ABC-1","to":"Lan","due":"2026-12-20","quote":"Lan nhận ABC-1 trước 20/12"})));
+    assert!(facts(&v)[0].doubts.is_empty(), "{:?}", facts(&v)[0].doubts);
+}
