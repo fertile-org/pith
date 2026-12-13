@@ -206,3 +206,16 @@ fn rule5_out_of_order_negative() {
     let f = fact("f3", item(ItemOp::Due, None, None), Some(8), None, ts(14, 9));
     assert!(check(&f, &note(14), &st, &[]).is_empty());
 }
+
+// ---- final review item 7: same-batch assigns of an unowned item ----
+
+#[test]
+fn rule2_same_batch_conflict_without_an_existing_owner() {
+    let st = State::default();
+    let first = fact("f1", item(ItemOp::Assign, Some("person/lan"), None), Some(10), None, ts(10, 9));
+    let second = fact("f2", item(ItemOp::Assign, Some("person/bao"), None), Some(10), None, ts(10, 9));
+    let r = check(&second, &note(10), &st, &[first.clone()]);
+    assert_eq!(r.len(), 1, "{r:?}");
+    let same = fact("f3", item(ItemOp::Assign, Some("person/lan"), None), Some(10), None, ts(10, 9));
+    assert!(check(&same, &note(10), &st, &[first]).is_empty());
+}

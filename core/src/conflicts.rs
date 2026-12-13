@@ -83,10 +83,11 @@ pub fn check(fact: &Fact, note: &Note, state: &State, same_batch: &[Fact]) -> Ve
                     }
                 }
             }
-            // Rule 2: reassigned right after being assigned.
+            // Rule 2: reassigned right after being assigned, or two owners in one batch.
             if *op == ItemOp::Assign {
-                if let (Some(b), Some(st)) = (to, st) {
-                    if let Some(a) = st.owner.as_ref().filter(|a| *a != b) {
+                if let Some(b) = to {
+                    let previous = st.and_then(|st| {
+                        let a = st.owner.as_ref().filter(|a| *a != b)?;
                         let recent = st
                             .facts
                             .iter()
@@ -95,17 +96,19 @@ pub fn check(fact: &Fact, note: &Note, state: &State, same_batch: &[Fact]) -> Ve
                             .map(effective_existing)
                             .max()
                             .is_some_and(|owned| owned >= date - Duration::days(1));
-                        let in_batch = same_batch.iter().any(|o| {
-                            matches!(&o.body, FactBody::Item { op: ItemOp::Assign, item: i, to: Some(t), .. } if i == item && t != b)
-                        });
-                        if recent || in_batch {
-                            reasons.push(format!(
-                                "{} was assigned to {} just before, now to {}",
-                                item_name(item),
-                                name(a),
-                                name(b)
-                            ));
-                        }
+                        recent.then_some(a)
+                    });
+                    let in_batch = same_batch.iter().find_map(|o| match &o.body {
+                        FactBody::Item { op: ItemOp::Assign, item: i, to: Some(t), .. } if i == item && t != b => Some(t),
+                        _ => None,
+                    });
+                    if let Some(a) = previous.or(in_batch) {
+                        reasons.push(format!(
+                            "{} was assigned to {} just before, now to {}",
+                            item_name(item),
+                            name(a),
+                            name(b)
+                        ));
                     }
                 }
             }
