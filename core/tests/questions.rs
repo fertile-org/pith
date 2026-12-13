@@ -493,3 +493,38 @@ fn undo_of_yes_removes_alias_and_requeues_question() {
     assert!(matches!(reg.resolve(EntityKind::Person, "Quân"), Resolution::Ambiguous { .. }));
     assert_eq!(ask(&kb).len(), 1);
 }
+
+// ---- final review item 2: entity-scoped settlement ----
+
+#[test]
+fn one_entity_answer_does_not_settle_the_others() {
+    let (_d, kb) = setup();
+    write(
+        &kb,
+        "b0",
+        vec![],
+        vec![
+            create("b0", "person/nhật-quân", EntityKind::Person, "Nhật Quân", true, 0),
+            create("b0", "person/bảo-anh", EntityKind::Person, "Bảo Anh", true, 1),
+        ],
+    );
+    let body = FactBody::Meeting {
+        meeting_kind: None,
+        attendees: vec![eid("person/nhật-quân"), eid("person/bảo-anh")],
+    };
+    write(&kb, "b1", vec![fact("f0", "b1", body, "Quân and Bảo met", &[Doubt::AmbiguousEntity], 0)], vec![]);
+    let qs = ask(&kb);
+    assert_eq!(qs.len(), 2, "{qs:?}");
+    let first = qs.iter().find(|q| q.entity == Some(eid("person/nhật-quân"))).unwrap().clone();
+    questions::answer(&kb, &first, &AnswerOption::Yes, now()).unwrap();
+    let (_, _, st) = world(&kb);
+    assert_eq!(st.facts[&FactId::new("f0")].status, Status::Unconfirmed);
+    let qs = ask(&kb);
+    assert_eq!(qs.len(), 1, "{qs:?}");
+    assert_eq!(qs[0].entity, Some(eid("person/bảo-anh")));
+    questions::answer(&kb, &qs[0], &AnswerOption::Yes, now()).unwrap();
+    let (_, _, st) = world(&kb);
+    let f = &st.facts[&FactId::new("f0")];
+    assert_eq!(f.status, Status::Confirmed);
+    assert!(f.doubts.is_empty());
+}

@@ -198,14 +198,14 @@ impl Registry {
         cur
     }
 
-    fn alias(&mut self, id: &EntityId, alias: &str) {
+    pub(crate) fn alias(&mut self, id: &EntityId, alias: &str) {
         let id = self.canon(id);
         if let Some(e) = self.entities.get_mut(&id) {
             add_alias(e, alias);
         }
     }
 
-    fn merge(&mut self, from: &EntityId, into: &EntityId) {
+    pub(crate) fn merge(&mut self, from: &EntityId, into: &EntityId) {
         let (from, into) = (self.canon(from), self.canon(into));
         if from == into || !self.entities.contains_key(&into) {
             return;
@@ -216,6 +216,13 @@ impl Registry {
         add_alias(target, &gone.name);
         for a in &gone.aliases {
             add_alias(target, a);
+        }
+    }
+
+    pub(crate) fn confirm(&mut self, id: &EntityId) {
+        let id = self.canon(id);
+        if let Some(e) = self.entities.get_mut(&id) {
+            e.confirmed = true;
         }
     }
 

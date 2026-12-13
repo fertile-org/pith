@@ -275,6 +275,7 @@ pub fn derive(k: &Knowledge, reg: &Registry, state: &State) -> Vec<Question> {
 
 /// Everything a write needs: the facts as they stand now.
 struct World {
+    notes: Vec<inbox::Note>,
     k: Knowledge,
     reg: Registry,
     st: State,
@@ -285,7 +286,7 @@ fn world(kb: &Kb) -> Result<World> {
     let k = store::load(kb)?;
     let reg = Registry::from_knowledge(&k);
     let st = state::compute(&k, &notes, &reg);
-    Ok(World { k, reg, st })
+    Ok(World { notes, k, reg, st })
 }
 
 /// One batch of owner corrections, written then rebuilt and committed.
@@ -344,6 +345,27 @@ fn swap_entity(body: &FactBody, from: &EntityId, to: &EntityId) -> FactBody {
     b
 }
 
+/// True when every entity of `f` other than `skip` is settled in `reg`: it is
+/// confirmed, the note supports it, and (people, projects) a name written in
+/// the quote resolves to it exactly.
+fn others_settled(w: &World, reg: &Registry, f: &Fact, skip: &[&EntityId]) -> bool {
+    let note_text = w.notes.iter().find(|n| n.id == f.note).map_or(f.quote.as_str(), |n| n.text.as_str());
+    let (note, quote) = (fold(note_text), fold(&f.quote));
+    fact_entities(f).iter().filter(|id| !skip.contains(id)).all(|id| {
+        let Some(e) = reg.get(id) else { return true };
+        if !e.confirmed {
+            return false;
+        }
+        let names: Vec<&String> = std::iter::once(&e.name).chain(e.aliases.iter()).collect();
+        let supported = names.iter().any(|n| crate::extract::appears(&note, &fold(n)));
+        let in_quote = e.kind == EntityKind::Item
+            || names.iter().any(|n| {
+                crate::extract::appears(&quote, &fold(n)) && reg.resolve(e.kind, n) == Resolution::Known(e.id.clone())
+            });
+        supported && in_quote
+    })
+}
+
 /// Write the owner's answer to `q` as one batch of corrections.
 pub fn answer(kb: &Kb, q: &Question, choice: &AnswerOption, now: DateTime<FixedOffset>) -> Result<BatchId> {
     let offered = q.options.contains(choice)
@@ -354,12 +376,40 @@ pub fn answer(kb: &Kb, q: &Question, choice: &AnswerOption, now: DateTime<FixedO
     let w = world(kb)?;
     let mut b = Batch::new(now);
     let ambiguous = q.kind == Doubt::AmbiguousEntity;
-    let resolves = || Some(vec![q.kind]);
+    let entity_q = matches!(q.kind, Doubt::AmbiguousEntity | Doubt::NewEntity);
+    // This answer's alias, merge or confirmation applied to a copy of the registry.
+    let mut preview = w.reg.clone();
+    let mut skip: Vec<&EntityId> = q.entity.iter().collect();
+    if entity_q {
+        match (choice, &q.entity, &q.name) {
+            (AnswerOption::Yes, Some(e), Some(n)) if ambiguous => preview.alias(e, n),
+            (AnswerOption::Yes, Some(e), _) => preview.confirm(e),
+            (AnswerOption::PickEntity(p), Some(_), Some(n)) if ambiguous => {
+                preview.alias(p, n);
+                skip.push(p);
+            }
+            (AnswerOption::PickEntity(p), Some(e), _) => {
+                preview.merge(e, p);
+                skip.push(p);
+            }
+            _ => {}
+        }
+    }
+    // The doubt this answer settles on `f`: only when no other entity of `f` is open.
+    let resolves_for = |f: &FactId| {
+        let settled = !entity_q || w.st.facts.get(f).is_none_or(|f| others_settled(&w, &preview, f, &skip));
+        Some(if settled { vec![q.kind] } else { vec![] })
+    };
     let entity = |q: &Question| q.entity.clone().context("question has no entity");
     match choice {
         AnswerOption::Drop => q.facts.iter().for_each(|f| b.correct(CorrectionOp::Retract { fact: f.clone() })),
         AnswerOption::Yes | AnswerOption::KeepDate => {
-            q.facts.iter().for_each(|f| b.correct_resolving(CorrectionOp::Confirm { fact: f.clone() }, resolves()));
+            for f in &q.facts {
+                let r = resolves_for(f);
+                if r.as_ref().is_some_and(|r| !r.is_empty()) || !entity_q {
+                    b.correct_resolving(CorrectionOp::Confirm { fact: f.clone() }, r);
+                }
+            }
             match (&q.entity, &q.name) {
                 (Some(e), Some(name)) if ambiguous => b.entity(EntityOp::Alias { id: e.clone(), alias: name.clone() }),
                 (Some(e), _) if q.kind == Doubt::NewEntity => b.correct(CorrectionOp::ConfirmEntity { entity: e.clone() }),
@@ -377,7 +427,7 @@ pub fn answer(kb: &Kb, q: &Question, choice: &AnswerOption, now: DateTime<FixedO
             b.correct(CorrectionOp::ConfirmEntity { entity: new.clone() });
             for id in &q.facts {
                 if let Some(f) = w.st.facts.get(id) {
-                    b.correct_resolving(CorrectionOp::Replace { fact: id.clone(), with: swap_entity(&f.body, &old, &new), when: None }, resolves());
+                    b.correct_resolving(CorrectionOp::Replace { fact: id.clone(), with: swap_entity(&f.body, &old, &new), when: None }, resolves_for(id));
                 }
             }
         }
@@ -386,7 +436,7 @@ pub fn answer(kb: &Kb, q: &Question, choice: &AnswerOption, now: DateTime<FixedO
             if ambiguous {
                 for id in &q.facts {
                     if let Some(f) = w.st.facts.get(id) {
-                        b.correct_resolving(CorrectionOp::Replace { fact: id.clone(), with: swap_entity(&f.body, &old, pick), when: None }, resolves());
+                        b.correct_resolving(CorrectionOp::Replace { fact: id.clone(), with: swap_entity(&f.body, &old, pick), when: None }, resolves_for(id));
                     }
                 }
                 if let Some(name) = &q.name {
@@ -394,13 +444,17 @@ pub fn answer(kb: &Kb, q: &Question, choice: &AnswerOption, now: DateTime<FixedO
                 }
             } else {
                 b.correct(CorrectionOp::MergeEntity { from: old, into: pick.clone() });
-                q.facts.iter().for_each(|f| b.correct_resolving(CorrectionOp::Confirm { fact: f.clone() }, resolves()));
+                for f in &q.facts {
+                    if resolves_for(f).is_some_and(|r| !r.is_empty()) {
+                        b.correct_resolving(CorrectionOp::Confirm { fact: f.clone() }, resolves_for(f));
+                    }
+                }
             }
         }
         AnswerOption::SetDate(when) => {
             for id in &q.facts {
                 if let Some(f) = w.st.facts.get(id) {
-                    b.correct_resolving(CorrectionOp::Replace { fact: id.clone(), with: f.body.clone(), when: Some(when.clone()) }, resolves());
+                    b.correct_resolving(CorrectionOp::Replace { fact: id.clone(), with: f.body.clone(), when: Some(when.clone()) }, resolves_for(id));
                 }
             }
         }
