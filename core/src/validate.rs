@@ -268,7 +268,19 @@ fn build_fact(
                 p.doubt(Doubt::RelativeDate);
                 raw.when.clone()
             }
-            None => None,
+            // No relative phrase: keep the model's absolute date; it is trusted
+            // only when the note writes that same date.
+            None => {
+                if let Some(m) = &raw.when {
+                    // The capture date is the default every note gets; only other dates need the note to say them.
+                    let written = matches!(m, When::Day(d) if *d == captured.date()
+                        || explicit_dates(&prep.note.text, captured.year()).contains(d));
+                    if !written {
+                        p.doubt(Doubt::RelativeDate);
+                    }
+                }
+                raw.when.clone()
+            }
         }
     };
     if raw.unsure {

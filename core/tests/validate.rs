@@ -602,3 +602,28 @@ fn weekday_scanned_from_quote_alone_is_asked() {
     assert!(f.doubts.contains(&Doubt::RelativeDate));
     assert_eq!(f.status, Status::Unconfirmed);
 }
+
+// ---- final review item 5: keep the model's absolute dates ----
+
+fn note_at(id: &str, text: &str, at: &str) -> Note {
+    Note { id: NoteId::new(id), device: "d".into(), captured_at: DateTime::parse_from_rfc3339(at).unwrap(), text: text.into() }
+}
+
+#[test]
+fn model_absolute_date_kept_when_note_writes_it() {
+    let n = note_at("n1", "shipped auth on 2/12", "2026-12-10T10:00:00+07:00");
+    let v = run(&[n], one_fact("n1", json!({"type":"shipped","what":"auth","quote":"shipped auth on 2/12","when":"2026-12-02"})));
+    let f = facts(&v)[0].clone();
+    assert_eq!(f.when, Some(day(12, 2)));
+    assert!(f.doubts.is_empty(), "{:?}", f.doubts);
+    assert_eq!(f.status, Status::Confirmed);
+}
+
+#[test]
+fn model_absolute_date_not_in_note_is_asked() {
+    let n = note_at("n1", "shipped auth on 2/12", "2026-12-10T10:00:00+07:00");
+    let v = run(&[n], one_fact("n1", json!({"type":"shipped","what":"auth","quote":"shipped auth on 2/12","when":"2026-12-05"})));
+    let f = facts(&v)[0].clone();
+    assert_eq!(f.when, Some(day(12, 5)));
+    assert!(f.doubts.contains(&Doubt::RelativeDate));
+}
