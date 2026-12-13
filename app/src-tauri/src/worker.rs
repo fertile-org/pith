@@ -51,6 +51,7 @@ mod tests {
 
     #[test]
     fn second_worker_refused() {
+        // Same entry the window thread calls (`launch_worker` → `start_worker`).
         let dir = tempfile::tempdir().unwrap();
         let aliases = Vec::<String>::new();
         let kb = Kb::init(dir.path(), "Minh", &aliases).unwrap();

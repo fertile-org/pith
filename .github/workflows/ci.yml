@@ -36,9 +36,9 @@ jobs:
       - name: Install frontend
         working-directory: app
         run: npm ci
-      - name: Install Tauri CLI
-        run: cargo install tauri-cli --version 2.13.1 --locked
       - name: Build desktop app
+        # Same pinned @tauri-apps/cli as package.json (2.13.x). Cwd is
+        # src-tauri so beforeBuildCommand/frontendDist resolve as configured.
         working-directory: app/src-tauri
-        run: cargo tauri build
+        run: npm exec --prefix .. -- tauri build
       - run: cargo test --workspace
