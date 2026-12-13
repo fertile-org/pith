@@ -22,10 +22,20 @@ struct Output {
     success: bool,
 }
 
-/// Run a command with null stdin; kill it when the deadline passes.
-fn run(mut cmd: Command, timeout: Duration) -> Result<Output, ModelError> {
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+/// Run a command, feeding `input` on stdin (null stdin when `None`); kill it
+/// when the deadline passes.
+fn run(mut cmd: Command, input: Option<String>, timeout: Duration) -> Result<Output, ModelError> {
+    cmd.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let mut child = spawn_retrying(&mut cmd)?;
+    if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
+        // A writer thread, so a child that stops reading cannot block the deadline.
+        thread::spawn(move || {
+            use std::io::Write;
+            let _ = stdin.write_all(text.as_bytes());
+        });
+    }
     let mut out = child.stdout.take().expect("piped stdout");
     let mut err = child.stderr.take().expect("piped stderr");
     let out_t = thread::spawn(move || {
@@ -96,7 +106,7 @@ impl ClaudeCode {
     pub fn with_binary(binary: PathBuf, model: Option<String>, timeout: Duration) -> ClaudeCode {
         let mut cmd = Command::new(&binary);
         cmd.arg("--version");
-        let version = run(cmd, Duration::from_secs(10))
+        let version = run(cmd, None, Duration::from_secs(10))
             .ok()
             .filter(|o| o.success)
             .and_then(|o| version_token(&o.stdout).map(str::to_string));
@@ -118,14 +128,14 @@ impl Model for ClaudeCode {
             version: self.version.as_deref(),
         });
         let prompt = format!("{}\n\n{}\n\n{}", req.system, req.user, schema_instruction(req));
-        let mut argv = contract.with_prompt(argv, &prompt);
+        let mut argv = argv;
         argv.extend(["--disallowedTools".to_string(), "Bash,Write,Edit".to_string()]);
         if let Some(m) = &self.model {
             argv.extend(["--model".to_string(), m.clone()]);
         }
         let mut cmd = Command::new(&self.binary);
         cmd.args(&argv).current_dir(cwd.path());
-        let out = run(cmd, self.timeout)?;
+        let out = run(cmd, Some(prompt), self.timeout)?;
 
         let mut result: Option<(String, bool)> = None;
         for line in out.stdout.lines() {

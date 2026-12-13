@@ -121,3 +121,26 @@ fn anthropic_body_and_text() {
     assert_eq!(extract_text(&resp).unwrap(), "{\"a\":1}");
     assert!(matches!(extract_text(&json!({"content":[]})), Err(ModelError::BadOutput(_))));
 }
+
+#[cfg(unix)]
+#[test]
+fn claude_code_prompt_goes_over_stdin_not_argv() {
+    let dir = tempfile::tempdir().unwrap();
+    let (args, stdin) = (dir.path().join("args.txt"), dir.path().join("stdin.txt"));
+    let body = format!(
+        "printf '%s\\n' \"$@\" > {}\ncat > {}\n{}",
+        args.display(),
+        stdin.display(),
+        r#"echo '{"type":"result","result":"{\"ok\":true}","is_error":false}'"#
+    );
+    let m = ClaudeCode::with_binary(script(dir.path(), &body), None, Duration::from_secs(20));
+    // 300 KB prompt: far past the 128 KiB single-argument cap.
+    let big = "x".repeat(300_000);
+    assert_eq!(m.complete_json(&req("SYSTEM-MARK", &big)).unwrap(), json!({"ok":true}));
+    let got = std::fs::read_to_string(&stdin).unwrap();
+    assert!(got.contains("SYSTEM-MARK") && got.len() > 300_000, "{}", got.len());
+    let argv = std::fs::read_to_string(&args).unwrap();
+    assert!(argv.lines().any(|l| l == "-p"), "{argv}");
+    assert!(!argv.contains("SYSTEM-MARK") && !argv.contains("xxxx"), "prompt leaked into argv");
+    assert!(argv.contains("--disallowedTools"));
+}
