@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["connectors", "core", "cli"]
+members = ["connectors", "core", "cli", "app/src-tauri"]
 
 [workspace.package]
 license = "Apache-2.0"
