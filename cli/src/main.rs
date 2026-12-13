@@ -67,11 +67,39 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Score the golden cases: filing facts and answering their questions
+    Eval {
+        /// Folder of cases (each with notes.md, expected_facts.jsonl, questions.jsonl)
+        #[arg(long, default_value = "fixtures/public")]
+        cases: PathBuf,
+        /// Use the configured model and write its replies to each case's replay/ folder;
+        /// without this, replies come from those recordings and nothing goes online
+        #[arg(long)]
+        record: bool,
+        /// The owner's name in the made-up notes
+        #[arg(long, default_value = "Minh")]
+        owner: String,
+    },
     /// Recompute state, views and the index from the facts
     Rebuild,
     /// Send a prompt to the configured model and print the JSON reply
     #[command(hide = true)]
     DebugModel { prompt: String },
+}
+
+/// A model lent to a `Recorder`, which wants to own its inner model.
+struct Borrowed<'a>(&'a dyn pith_core::llm::Model);
+
+impl pith_core::llm::Model for Borrowed<'_> {
+    fn complete_json(
+        &self,
+        req: &pith_core::llm::JsonRequest,
+    ) -> Result<serde_json::Value, pith_core::llm::ModelError> {
+        self.0.complete_json(req)
+    }
+    fn label(&self) -> String {
+        self.0.label()
+    }
 }
 
 fn open_kb(flag: Option<PathBuf>) -> Result<Kb> {
@@ -227,6 +255,24 @@ fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&ans)?);
             } else {
                 print!("{}", pith_core::ask::render(&ans, &bundle));
+            }
+        }
+        Command::Eval { cases, record, owner } => {
+            use pith_core::llm::replay::{Recorder, Replay};
+            let report = if record {
+                let cfg = Config::load_from(&Config::path())?;
+                let model = pith_core::llm::model_from_config(&cfg)?;
+                pith_core::eval::run_with(
+                    &|case| Box::new(Recorder::new(Borrowed(model.as_ref()), &case.join("replay"))),
+                    &cases,
+                    &owner,
+                )?
+            } else {
+                pith_core::eval::run_with(&|case| Box::new(Replay::from_dir(&case.join("replay"))), &cases, &owner)?
+            };
+            println!("{report}");
+            if !report.passed() {
+                std::process::exit(1);
             }
         }
         Command::Rebuild => {

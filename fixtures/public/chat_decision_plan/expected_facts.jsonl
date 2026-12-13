@@ -1,0 +1,4 @@
+{"type":"decision","op":"make","quote_contains":"dùng Postgres"}
+{"type":"item","entities":["Lan"],"quote_contains":"Lan viết migration schema"}
+{"type":"item","entities":["Nhật Quân"],"quote_contains":"Nhật Quân làm API export"}
+{"type":"item","entities":["Bảo"],"quote_contains":"Bảo review cuối tuần"}

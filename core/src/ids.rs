@@ -1,7 +1,10 @@
 //! Globally unique ids: a prefix plus 64 random bits in lowercase base32.
 
 use chrono::NaiveDateTime;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::fmt;
 
 const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
@@ -34,9 +37,29 @@ id_type!(FactId);
 id_type!(BatchId);
 id_type!(EntityId);
 
+thread_local! {
+    static SEEDED: RefCell<Option<StdRng>> = const { RefCell::new(None) };
+}
+
+/// Run `f` with every id on this thread drawn from a generator seeded with
+/// `seed`, so a run repeats exactly. Used by the eval; normal runs are random.
+pub fn with_seed<R>(seed: u64, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<StdRng>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SEEDED.with(|s| *s.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(SEEDED.with(|s| s.borrow_mut().replace(StdRng::seed_from_u64(seed))));
+    f()
+}
+
 /// 64 random bits as 13 base32 characters (65 bits of room, top bit unused).
 fn random_suffix() -> String {
-    let mut n: u64 = rand::random();
+    let mut n: u64 = SEEDED.with(|s| match s.borrow_mut().as_mut() {
+        Some(rng) => rng.gen(),
+        None => rand::random(),
+    });
     let mut out = [0u8; 13];
     for slot in out.iter_mut().rev() {
         *slot = ALPHABET[(n & 31) as usize];

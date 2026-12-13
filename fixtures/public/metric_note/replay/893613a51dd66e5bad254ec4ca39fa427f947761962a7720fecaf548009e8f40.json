@@ -1,0 +1,35 @@
+{
+  "notes": [
+    {
+      "corrections": [],
+      "facts": [
+        {
+          "name": "build time (cache enabled)",
+          "quote": "Build time sau khi bật cache: 7.5 phút",
+          "type": "metric",
+          "unit": "minutes",
+          "value": 7.5,
+          "when": "2026-12-10"
+        },
+        {
+          "name": "build time (before cache)",
+          "quote": "(trước đó 14 phút)",
+          "type": "metric",
+          "unit": "minutes",
+          "unsure": true,
+          "value": 14
+        },
+        {
+          "name": "test coverage",
+          "quote": "Test coverage hiện tại 82%",
+          "type": "metric",
+          "unit": "%",
+          "value": 82,
+          "when": "2026-12-10"
+        }
+      ],
+      "no_facts": false,
+      "note": "n_20261210090500_g66thm2y45yzh"
+    }
+  ]
+}

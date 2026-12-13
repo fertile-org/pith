@@ -1,0 +1,37 @@
+{
+  "notes": [
+    {
+      "corrections": [],
+      "facts": [
+        {
+          "item": "ABC-1520",
+          "op": "assign",
+          "quote": "giao @Lan ABC-1520 fix lỗi upload ảnh",
+          "text": "fix lỗi upload ảnh",
+          "to": "Lan",
+          "type": "item",
+          "when": "2026-12-09"
+        }
+      ],
+      "no_facts": false,
+      "note": "n_20261209100000_mjmvvj34pmjn5"
+    },
+    {
+      "corrections": [],
+      "facts": [
+        {
+          "item": "ABC-1520",
+          "op": "status",
+          "quote": "Lan vừa báo làm xong rồi nha, đã merge vào main",
+          "text": "Lan báo làm xong, đã merge vào main",
+          "to_status": "done",
+          "type": "item",
+          "unsure": true,
+          "when": "2026-12-10"
+        }
+      ],
+      "no_facts": false,
+      "note": "n_20261210163000_f5wfxknzea43x"
+    }
+  ]
+}

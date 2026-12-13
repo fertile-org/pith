@@ -1,0 +1,31 @@
+{
+  "claims": [
+    {
+      "cites": [
+        "row:item/email-alex-about-the-staging-access"
+      ],
+      "text": "Email Alex about the staging access. It is open and has no owner."
+    },
+    {
+      "cites": [
+        "row:item/finish-q4-report"
+      ],
+      "text": "Finish the Q4 report. It is open and has no owner."
+    },
+    {
+      "cites": [
+        "row:item/review-pr-for-the-export-feature"
+      ],
+      "text": "Review the PR for the export feature. It is open and has no owner."
+    }
+  ],
+  "data": {
+    "open_items": [
+      "email Alex about the staging access",
+      "finish Q4 report",
+      "review PR for the export feature"
+    ]
+  },
+  "suggested_view": "state/items",
+  "summary": "Your todo list has three open items: email Alex about the staging access, finish the Q4 report, and review the PR for the export feature. None of them has an owner, and all three are unconfirmed."
+}

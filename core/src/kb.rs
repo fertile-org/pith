@@ -21,6 +21,15 @@ pub struct Kb {
 
 impl Kb {
     pub fn init(root: &Path, owner: &str, aliases: &[String]) -> Result<Kb> {
+        Self::init_inner(root, owner, aliases, None)
+    }
+
+    /// Like `init`, with a chosen device id (the eval needs repeatable requests).
+    pub fn init_with_device(root: &Path, owner: &str, aliases: &[String], device: &str) -> Result<Kb> {
+        Self::init_inner(root, owner, aliases, Some(device))
+    }
+
+    fn init_inner(root: &Path, owner: &str, aliases: &[String], device: Option<&str>) -> Result<Kb> {
         let owner = nfc(owner.trim());
         if owner.is_empty() {
             bail!("owner name must not be empty");
@@ -29,6 +38,10 @@ impl Kb {
             bail!("{} is already a knowledge base", root.display());
         }
         fs::create_dir_all(root)?;
+        if let Some(d) = device {
+            fs::create_dir_all(root.join(".pith"))?;
+            fs::write(root.join(".pith").join("device"), format!("{d}\n"))?;
+        }
         let device = load_or_create_device(root)?;
         let kb = Kb { root: root.to_path_buf(), device };
         fs::create_dir_all(kb.inbox_dir())?;

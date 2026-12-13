@@ -1,0 +1,2 @@
+{"question":"Mình đã chốt dùng database nào cho service báo cáo?","must_cite_quotes":["dùng Postgres"],"must_not_claim":["dùng mongo"]}
+{"question":"Lan, Nhật Quân và Bảo mỗi người đang giữ việc gì?","must_cite_quotes":["Lan viết migration schema","Nhật Quân làm API export"],"must_not_claim":[]}

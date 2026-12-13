@@ -1,0 +1,2 @@
+{"question":"Mục tiêu quý 1 của Bảo là gì?","must_cite_quotes":["migration sang Postgres"],"must_not_claim":[]}
+{"question":"What is Bảo supposed to set up next week?","must_cite_quotes":["setup CI cache"],"must_not_claim":[]}

@@ -1,0 +1,25 @@
+{
+  "claims": [
+    {
+      "cites": [
+        "row:item/abc-1511"
+      ],
+      "text": "ABC-1511 có hạn chót từ 2026-12-15 đến 2026-12-17."
+    },
+    {
+      "cites": [
+        "row:item/abc-1511"
+      ],
+      "text": "ABC-1511 do Lan phụ trách và đã mở từ 2026-12-08."
+    }
+  ],
+  "data": {
+    "due_from": "2026-12-15",
+    "due_to": "2026-12-17",
+    "item": "ABC-1511",
+    "open_since": "2026-12-08",
+    "owner": "Lan"
+  },
+  "suggested_view": "state/items",
+  "summary": "Theo ghi chú của bạn, ABC-1511 có hạn chót trong khoảng từ 2026-12-15 đến 2026-12-17. Mục này chưa được xác nhận."
+}

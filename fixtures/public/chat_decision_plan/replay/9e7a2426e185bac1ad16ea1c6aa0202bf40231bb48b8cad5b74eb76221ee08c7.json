@@ -1,0 +1,25 @@
+{
+  "claims": [
+    {
+      "cites": [
+        "f_jrd42bnnqftxh",
+        "n_20261208142000_eywdnqatncpl6"
+      ],
+      "text": "Service báo cáo dùng Postgres, bỏ Mongo."
+    },
+    {
+      "cites": [
+        "n_20261208142000_eywdnqatncpl6",
+        "f_jrd42bnnqftxh"
+      ],
+      "text": "Minh chốt quyết định trong cuộc trao đổi lúc [08/12/2026 14:03:40]: \"ok chốt, dùng Postgres, bỏ Mongo nhé\"."
+    }
+  ],
+  "data": {
+    "database": "Postgres",
+    "decided_on": "2026-12-08",
+    "dropped": "Mongo"
+  },
+  "suggested_view": "state/items",
+  "summary": "Bạn đã chốt dùng Postgres cho service báo cáo và bỏ Mongo. Quyết định này được đưa ra ngày 2026-12-08."
+}

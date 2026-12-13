@@ -1,0 +1,35 @@
+{
+  "notes": [
+    {
+      "corrections": [],
+      "facts": [
+        {
+          "item": "ABC-1530",
+          "op": "assign",
+          "quote": "ABC-1530 (lỗi gửi mail) giao cho Lan làm nhé",
+          "text": "lỗi gửi mail",
+          "to": "Lan",
+          "type": "item",
+          "when": "2026-12-09"
+        }
+      ],
+      "no_facts": false,
+      "note": "n_20261209110000_otaqrwbawpw2e"
+    },
+    {
+      "corrections": [],
+      "facts": [
+        {
+          "item": "ABC-1530",
+          "op": "assign",
+          "quote": "nhầm, ABC-1530 không phải của Lan, của Bảo",
+          "to": "Bảo",
+          "type": "item",
+          "when": "2026-12-09"
+        }
+      ],
+      "no_facts": false,
+      "note": "n_20261209151500_af2l36hlch23x"
+    }
+  ]
+}

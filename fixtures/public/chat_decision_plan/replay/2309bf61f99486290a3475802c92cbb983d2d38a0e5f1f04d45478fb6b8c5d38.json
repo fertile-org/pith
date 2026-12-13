@@ -1,0 +1,46 @@
+{
+  "claims": [
+    {
+      "cites": [
+        "row:item/migration-schema"
+      ],
+      "text": "Lan giữ việc migration schema, đang mở từ 2026-12-08 (chưa xác nhận)."
+    },
+    {
+      "cites": [
+        "row:item/api-export"
+      ],
+      "text": "Nhật Quân giữ việc API export, đang mở từ 2026-12-08 (chưa xác nhận)."
+    },
+    {
+      "cites": [
+        "row:item/review"
+      ],
+      "text": "Bảo giữ việc review, đang mở từ 2026-12-08 (chưa xác nhận)."
+    }
+  ],
+  "data": {
+    "assignments": [
+      {
+        "confirmed": false,
+        "item": "migration schema",
+        "open_since": "2026-12-08",
+        "owner": "Lan"
+      },
+      {
+        "confirmed": false,
+        "item": "API export",
+        "open_since": "2026-12-08",
+        "owner": "Nhật Quân"
+      },
+      {
+        "confirmed": false,
+        "item": "review",
+        "open_since": "2026-12-08",
+        "owner": "Bảo"
+      }
+    ]
+  },
+  "suggested_view": "state/items",
+  "summary": "Theo ghi chú của bạn, Lan giữ việc migration schema, Nhật Quân giữ việc API export, còn Bảo giữ việc review. Cả ba việc đều đang mở từ 2026-12-08, nhưng chưa việc nào được xác nhận."
+}

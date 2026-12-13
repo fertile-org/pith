@@ -1,0 +1,41 @@
+{
+  "notes": [
+    {
+      "corrections": [],
+      "facts": [
+        {
+          "item": "ABC-1506",
+          "op": "create",
+          "quote": "@Nhật Quân fix giúp anh login timeout nhé https://jira.example.com/browse/ABC-1506",
+          "text": "fix login timeout",
+          "to": "Nhật Quân",
+          "type": "item",
+          "when": "2026-12-08"
+        },
+        {
+          "item": "ABC-1511",
+          "op": "create",
+          "quote": "@Lan làm ABC-1511 (export CSV bị lỗi font)",
+          "text": "export CSV bị lỗi font",
+          "to": "Lan",
+          "type": "item",
+          "when": "2026-12-08"
+        },
+        {
+          "due": {
+            "from": "2026-12-15",
+            "to": "2026-12-17"
+          },
+          "item": "ABC-1511",
+          "op": "due",
+          "quote": "ưu tiên làm xong giữa tuần sau",
+          "type": "item",
+          "when": "2026-12-08",
+          "when_text": "giữa tuần sau"
+        }
+      ],
+      "no_facts": false,
+      "note": "n_20261208093000_kplu2xtr5niix"
+    }
+  ]
+}

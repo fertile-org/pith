@@ -1,0 +1,18 @@
+{
+  "entities": [],
+  "mode": "search",
+  "terms": [
+    "database",
+    "cơ sở dữ liệu",
+    "service báo cáo",
+    "báo cáo",
+    "reporting",
+    "Postgres",
+    "PostgreSQL",
+    "MySQL",
+    "ClickHouse"
+  ],
+  "types": [
+    "decision"
+  ]
+}

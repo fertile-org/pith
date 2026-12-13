@@ -1,0 +1,35 @@
+{
+  "notes": [
+    {
+      "corrections": [],
+      "facts": [
+        {
+          "item": "review PR for the export feature",
+          "op": "create",
+          "quote": "review PR for the export feature",
+          "to_status": "open",
+          "type": "item",
+          "when": "2026-12-09"
+        },
+        {
+          "item": "email Alex about the staging access",
+          "op": "create",
+          "quote": "email Alex about the staging access",
+          "to_status": "open",
+          "type": "item",
+          "when": "2026-12-09"
+        },
+        {
+          "item": "finish Q4 report",
+          "op": "create",
+          "quote": "finish Q4 report",
+          "to_status": "open",
+          "type": "item",
+          "when": "2026-12-09"
+        }
+      ],
+      "no_facts": false,
+      "note": "n_20261209191000_njbaaoqaqiatw"
+    }
+  ]
+}
