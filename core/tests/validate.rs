@@ -487,3 +487,46 @@ fn model_speaker_absent_from_note_is_flagged() {
     assert_eq!(f.speaker, Some(eid("person/lan")));
     assert_eq!(f.doubts, vec![Doubt::AmbiguousEntity]);
 }
+
+fn nickname_batch() -> (Vec<Note>, serde_json::Value) {
+    let notes = vec![
+        note("n1", "@Nhật Quân làm API export ABC-1540 nhé"),
+        note("n2", "nhắc Quân review PR của Bảo trước thứ 6"),
+    ];
+    let out = json!({"notes":[
+        {"note":"n1","no_facts":false,"corrections":[],"facts":[
+            {"type":"item","op":"assign","item":"ABC-1540","to":"Nhật Quân","quote":"@Nhật Quân làm API export ABC-1540 nhé"}]},
+        {"note":"n2","no_facts":false,"corrections":[],"facts":[
+            {"type":"item","op":"create","item":"review PR của Bảo","to":"Quân","quote":"nhắc Quân review PR của Bảo"}]}
+    ]});
+    (notes, out)
+}
+
+fn second_fact_to(v: &Validated) -> (Option<EntityId>, Vec<Doubt>) {
+    let f = facts(v)[1].clone();
+    match &f.body {
+        FactBody::Item { to, .. } => (to.clone(), f.doubts.clone()),
+        _ => panic!(),
+    }
+}
+
+#[test]
+fn nickname_resolves_to_person_created_earlier_in_the_same_batch() {
+    let (notes, out) = nickname_batch();
+    // Nhật Quân is not in the registry yet: the first fact creates him.
+    let reg = Registry::from_records(&base_entities().into_iter().filter(|e| !format!("{e:?}").contains("nhật-quân")).collect::<Vec<_>>());
+    let v = run_with(&notes, out, &reg, &State::default(), &ctx(&notes));
+    let (to, doubts) = second_fact_to(&v);
+    assert_eq!(to, Some(eid("person/nhật-quân")));
+    assert!(doubts.contains(&Doubt::AmbiguousEntity), "{doubts:?}");
+    assert!(!v.entities.iter().any(|e| format!("{e:?}").contains("person/quân")), "{:?}", v.entities);
+}
+
+#[test]
+fn nickname_resolves_to_person_from_an_earlier_batch() {
+    let (notes, out) = nickname_batch();
+    let v = run_with(&notes, out, &registry(), &State::default(), &ctx(&notes));
+    let (to, doubts) = second_fact_to(&v);
+    assert_eq!(to, Some(eid("person/nhật-quân")));
+    assert!(doubts.contains(&Doubt::AmbiguousEntity), "{doubts:?}");
+}

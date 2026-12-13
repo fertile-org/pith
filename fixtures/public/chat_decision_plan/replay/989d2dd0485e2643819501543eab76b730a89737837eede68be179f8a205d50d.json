@@ -1,0 +1,30 @@
+{
+  "claims": [
+    {
+      "cites": [
+        "n_20261208142000_eywdnqatncpl6"
+      ],
+      "text": "Ngày 08/12/2026, Lan hỏi service báo cáo dùng Postgres hay Mongo."
+    },
+    {
+      "cites": [
+        "n_20261208142000_eywdnqatncpl6"
+      ],
+      "text": "Lúc 14:03:40 ngày 08/12/2026, Minh trả lời: \"ok chốt, dùng Postgres, bỏ Mongo nhé\"."
+    },
+    {
+      "cites": [
+        "n_20261208142000_eywdnqatncpl6"
+      ],
+      "text": "Trong kế hoạch tuần, Minh giao Lan viết migration schema, Nhật Quân làm API export và Bảo review cuối tuần."
+    }
+  ],
+  "data": {
+    "date": "2026-12-08",
+    "decided_by": "Minh",
+    "decision": "Postgres",
+    "rejected": "Mongo"
+  },
+  "suggested_view": "state/items",
+  "summary": "Theo ghi chú ngày 08/12/2026, Minh đã chốt dùng Postgres cho service báo cáo và bỏ Mongo. Ghi chú này chưa được xác nhận."
+}

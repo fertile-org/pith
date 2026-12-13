@@ -10,13 +10,12 @@
           },
           "item": "hoàn thành migration sang Postgres",
           "op": "create",
-          "quote": "hoàn thành migration sang Postgres",
-          "text": "Mục tiêu quý 1 của Bảo",
+          "quote": "1) hoàn thành migration sang Postgres",
+          "text": "Mục tiêu quý 1",
           "to": "Bảo",
           "type": "item",
           "unsure": true,
-          "when": "2026-12-09",
-          "when_text": "quý 1"
+          "when": "2026-12-09"
         },
         {
           "due": {
@@ -25,13 +24,12 @@
           },
           "item": "giảm build time xuống dưới 10 phút",
           "op": "create",
-          "quote": "giảm build time xuống dưới 10 phút",
-          "text": "Mục tiêu quý 1 của Bảo",
+          "quote": "2) giảm build time xuống dưới 10 phút",
+          "text": "Mục tiêu quý 1",
           "to": "Bảo",
           "type": "item",
           "unsure": true,
-          "when": "2026-12-09",
-          "when_text": "quý 1"
+          "when": "2026-12-09"
         },
         {
           "due": {
@@ -47,13 +45,18 @@
           "when_text": "tuần sau"
         },
         {
+          "due": {
+            "from": "2026-12-14",
+            "to": "2026-12-20"
+          },
           "item": "review CI cache",
           "op": "create",
           "quote": "anh sẽ review",
-          "text": "Người viết ghi chú sẽ review phần setup CI cache của Bảo",
+          "text": "Người viết ghi chú sẽ review việc setup CI cache của Bảo",
           "type": "item",
           "unsure": true,
-          "when": "2026-12-09"
+          "when": "2026-12-09",
+          "when_text": "tuần sau"
         }
       ],
       "no_facts": false,

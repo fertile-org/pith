@@ -314,14 +314,5 @@ pub fn run_with<'a>(make: &dyn Fn(&Path) -> Box<dyn Model + 'a>, cases: &Path, o
 
 /// Run every case with one model.
 pub fn run(model: &dyn Model, cases: &Path, owner: &str) -> Result<EvalReport> {
-    struct Shared<'a>(&'a dyn Model);
-    impl Model for Shared<'_> {
-        fn complete_json(&self, req: &crate::llm::JsonRequest) -> Result<serde_json::Value, crate::llm::ModelError> {
-            self.0.complete_json(req)
-        }
-        fn label(&self) -> String {
-            self.0.label()
-        }
-    }
-    run_with(&|_| Box::new(Shared(model)), cases, owner)
+    run_with(&|_| Box::new(model), cases, owner)
 }

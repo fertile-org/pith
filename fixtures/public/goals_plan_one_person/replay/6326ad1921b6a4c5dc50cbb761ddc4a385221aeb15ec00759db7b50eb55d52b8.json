@@ -1,0 +1,25 @@
+{
+  "claims": [
+    {
+      "cites": [
+        "n_20261209084500_ldxkfhj3gqnjr"
+      ],
+      "text": "Mục tiêu quý 1 thứ nhất của Bảo: hoàn thành migration sang Postgres."
+    },
+    {
+      "cites": [
+        "n_20261209084500_ldxkfhj3gqnjr"
+      ],
+      "text": "Mục tiêu quý 1 thứ hai của Bảo: giảm build time xuống dưới 10 phút."
+    },
+    {
+      "cites": [
+        "n_20261209084500_ldxkfhj3gqnjr"
+      ],
+      "text": "Kế hoạch: tuần sau Bảo setup CI cache, anh sẽ review."
+    }
+  ],
+  "data": {},
+  "suggested_view": "state/items",
+  "summary": "Theo ghi chú (chưa được xác nhận), mục tiêu quý 1 của Bảo là hoàn thành migration sang Postgres và giảm build time xuống dưới 10 phút."
+}

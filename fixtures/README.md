@@ -43,7 +43,11 @@ handles your own notes, make `fixtures/private/<case>/` with the three files abo
 real notes into `notes.md` with their capture times, write the facts you expect and the
 questions you would ask), then run
 
-    cargo run -p pith -- eval --cases fixtures/private --owner "<your name>"
+    cargo run -p pith -- eval --cases fixtures/private --live --owner "<your name>"
 
-This talks to the configured model live and writes nothing outside a temporary folder.
-It is a check for you, not a CI gate.
+`--live` asks the configured model for every reply and records nothing; the notes are
+filed in temporary folders. It is a check for you, not a CI gate.
+
+Do not use `--record` on private cases unless you mean to: `--record` writes the model's
+replies, which include the note text, into `<case>/replay/`. That folder sits under
+`fixtures/private/`, so it stays git-ignored, but it is a copy of your notes on disk.

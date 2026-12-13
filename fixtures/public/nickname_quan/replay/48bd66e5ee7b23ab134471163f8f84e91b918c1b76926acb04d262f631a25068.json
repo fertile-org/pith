@@ -28,6 +28,7 @@
           "to": "Quân",
           "type": "item",
           "unsure": true,
+          "when": "2026-12-10",
           "when_text": "trước thứ 6"
         }
       ],

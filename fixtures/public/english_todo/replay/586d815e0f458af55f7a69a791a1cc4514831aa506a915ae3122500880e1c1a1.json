@@ -1,0 +1,25 @@
+{
+  "claims": [
+    {
+      "cites": [
+        "row:item/email-alex-about-the-staging-access"
+      ],
+      "text": "You have an open item to email Alex about the staging access."
+    },
+    {
+      "cites": [
+        "row:item/email-alex-about-the-staging-access"
+      ],
+      "text": "This item has no owner (owner: none)."
+    },
+    {
+      "cites": [
+        "row:item/email-alex-about-the-staging-access"
+      ],
+      "text": "What exactly to tell Alex about the staging access is not in your notes."
+    }
+  ],
+  "data": {},
+  "suggested_view": "state/items",
+  "summary": "Your notes have one open item for Alex: emailing them about the staging access. The note doesn't say what the email should contain beyond that topic, and the item is unconfirmed."
+}

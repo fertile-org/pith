@@ -27,5 +27,5 @@
     ]
   },
   "suggested_view": "state/items",
-  "summary": "Your todo list has three open items: email Alex about the staging access, finish the Q4 report, and review the PR for the export feature. None of them has an owner, and all three are unconfirmed."
+  "summary": "Your todo list has these open items: emailing Alex about the staging access, finishing the Q4 report, and reviewing the PR for the export feature. None of them has an owner, and none is confirmed yet."
 }

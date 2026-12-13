@@ -5,9 +5,17 @@
       "facts": [
         {
           "item": "ABC-1520",
-          "op": "assign",
+          "op": "create",
           "quote": "giao @Lan ABC-1520 fix lỗi upload ảnh",
           "text": "fix lỗi upload ảnh",
+          "to": "Lan",
+          "type": "item",
+          "when": "2026-12-09"
+        },
+        {
+          "item": "ABC-1520",
+          "op": "assign",
+          "quote": "giao @Lan ABC-1520",
           "to": "Lan",
           "type": "item",
           "when": "2026-12-09"
@@ -27,7 +35,8 @@
           "to_status": "done",
           "type": "item",
           "unsure": true,
-          "when": "2026-12-10"
+          "when": "2026-12-10",
+          "when_text": "vừa"
         }
       ],
       "no_facts": false,

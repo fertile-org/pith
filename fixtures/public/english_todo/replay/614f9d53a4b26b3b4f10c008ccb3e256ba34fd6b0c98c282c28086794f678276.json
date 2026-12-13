@@ -1,13 +1,13 @@
 {
   "entities": [
-    "email Alex about the staging access",
-    "Alex"
+    "Alex",
+    "email Alex about the staging access"
   ],
   "mode": "current",
   "terms": [],
   "types": [
     "item",
-    "decision",
-    "note"
+    "note",
+    "decision"
   ]
 }

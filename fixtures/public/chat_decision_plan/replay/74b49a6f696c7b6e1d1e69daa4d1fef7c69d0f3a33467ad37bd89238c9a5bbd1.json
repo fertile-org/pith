@@ -1,0 +1,33 @@
+{
+  "claims": [
+    {
+      "cites": [
+        "row:item/api-export"
+      ],
+      "text": "API export: người phụ trách Nhật Quân, đang mở từ 2026-12-08."
+    },
+    {
+      "cites": [
+        "row:item/review"
+      ],
+      "text": "review: người phụ trách Bảo, đang mở từ 2026-12-08."
+    },
+    {
+      "cites": [
+        "row:item/viết-migration-schema"
+      ],
+      "text": "viết migration schema: người phụ trách Lan, đang mở từ 2026-12-08."
+    },
+    {
+      "cites": [
+        "row:item/api-export",
+        "row:item/review",
+        "row:item/viết-migration-schema"
+      ],
+      "text": "Ghi chú chỉ cho biết các việc này đang mở từ 2026-12-08. Việc chúng có thuộc plan tuần này hay không thì không có trong ghi chú của bạn."
+    }
+  ],
+  "data": {},
+  "suggested_view": "state/items",
+  "summary": "Ghi chú của bạn không nói rõ đâu là \"plan tuần này\" và cũng không ghi tổng số việc. Dưới đây là các việc đang mở từ 2026-12-08; tất cả đều chưa được xác nhận."
+}

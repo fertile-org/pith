@@ -8,8 +8,9 @@
     }
   ],
   "data": {
-    "as_of": "2026-12-10",
-    "test_coverage": "82%"
+    "date": "2026-12-10",
+    "metric": "test coverage",
+    "value": "82%"
   },
   "suggested_view": "state/items",
   "summary": "Your current test coverage is 82%, last recorded on 2026-12-10."

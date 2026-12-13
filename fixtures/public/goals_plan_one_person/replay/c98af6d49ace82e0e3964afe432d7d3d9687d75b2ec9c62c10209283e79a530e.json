@@ -1,0 +1,38 @@
+{
+  "claims": [
+    {
+      "cites": [
+        "row:item/setup-ci-cache",
+        "row:item/giảm-build-time-xuống-dưới-10-phút",
+        "row:item/hoàn-thành-migration-sang-postgres"
+      ],
+      "text": "A due date or schedule for next week is not in your notes."
+    },
+    {
+      "cites": [
+        "row:item/setup-ci-cache"
+      ],
+      "text": "\"setup CI cache\" is owned by Bảo and has been open since 2026-12-14."
+    },
+    {
+      "cites": [
+        "row:item/giảm-build-time-xuống-dưới-10-phút"
+      ],
+      "text": "Bảo also owns \"giảm build time xuống dưới 10 phút\", open since 2026-12-09."
+    },
+    {
+      "cites": [
+        "row:item/hoàn-thành-migration-sang-postgres"
+      ],
+      "text": "Bảo also owns \"hoàn thành migration sang Postgres\", open since 2026-12-09."
+    }
+  ],
+  "data": {
+    "owner": "Bảo",
+    "setup_items": [
+      "setup CI cache"
+    ]
+  },
+  "suggested_view": "state/items",
+  "summary": "Your notes don't say what Bảo is supposed to set up next week, because none of the items has a due date or schedule. The only open setup task owned by Bảo is \"setup CI cache\", open since 2026-12-14 (unconfirmed)."
+}

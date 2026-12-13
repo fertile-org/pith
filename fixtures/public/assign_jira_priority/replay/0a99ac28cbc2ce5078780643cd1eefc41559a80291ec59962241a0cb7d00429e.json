@@ -5,7 +5,7 @@
       "facts": [
         {
           "item": "ABC-1506",
-          "op": "create",
+          "op": "assign",
           "quote": "@Nhật Quân fix giúp anh login timeout nhé https://jira.example.com/browse/ABC-1506",
           "text": "fix login timeout",
           "to": "Nhật Quân",
@@ -14,7 +14,7 @@
         },
         {
           "item": "ABC-1511",
-          "op": "create",
+          "op": "assign",
           "quote": "@Lan làm ABC-1511 (export CSV bị lỗi font)",
           "text": "export CSV bị lỗi font",
           "to": "Lan",
@@ -30,7 +30,7 @@
           "op": "due",
           "quote": "ưu tiên làm xong giữa tuần sau",
           "type": "item",
-          "when": "2026-12-08",
+          "unsure": true,
           "when_text": "giữa tuần sau"
         }
       ],

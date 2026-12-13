@@ -31,6 +31,15 @@ pub trait Model: Send + Sync {
     fn label(&self) -> String;
 }
 
+impl<M: Model + ?Sized> Model for &M {
+    fn complete_json(&self, req: &JsonRequest) -> Result<Value, ModelError> {
+        (**self).complete_json(req)
+    }
+    fn label(&self) -> String {
+        (**self).label()
+    }
+}
+
 /// The whole text as JSON, else the first fenced json block, else the outermost `{…}` span.
 pub fn extract_json(text: &str) -> Result<Value, ModelError> {
     if let Ok(v) = serde_json::from_str::<Value>(text.trim()) {

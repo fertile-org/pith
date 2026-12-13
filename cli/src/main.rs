@@ -72,10 +72,14 @@ enum Command {
         /// Folder of cases (each with notes.md, expected_facts.jsonl, questions.jsonl)
         #[arg(long, default_value = "fixtures/public")]
         cases: PathBuf,
-        /// Use the configured model and write its replies to each case's replay/ folder;
-        /// without this, replies come from those recordings and nothing goes online
-        #[arg(long)]
+        /// Use the configured model and write its replies, note text included, to each
+        /// case's replay/ folder; without --record or --live, replies come from those
+        /// recordings and nothing goes online
+        #[arg(long, conflicts_with = "live")]
         record: bool,
+        /// Use the configured model without recording anything (for private cases)
+        #[arg(long)]
+        live: bool,
         /// The owner's name in the made-up notes
         #[arg(long, default_value = "Minh")]
         owner: String,
@@ -85,21 +89,6 @@ enum Command {
     /// Send a prompt to the configured model and print the JSON reply
     #[command(hide = true)]
     DebugModel { prompt: String },
-}
-
-/// A model lent to a `Recorder`, which wants to own its inner model.
-struct Borrowed<'a>(&'a dyn pith_core::llm::Model);
-
-impl pith_core::llm::Model for Borrowed<'_> {
-    fn complete_json(
-        &self,
-        req: &pith_core::llm::JsonRequest,
-    ) -> Result<serde_json::Value, pith_core::llm::ModelError> {
-        self.0.complete_json(req)
-    }
-    fn label(&self) -> String {
-        self.0.label()
-    }
 }
 
 fn open_kb(flag: Option<PathBuf>) -> Result<Kb> {
@@ -257,16 +246,17 @@ fn main() -> Result<()> {
                 print!("{}", pith_core::ask::render(&ans, &bundle));
             }
         }
-        Command::Eval { cases, record, owner } => {
+        Command::Eval { cases, record, live, owner } => {
             use pith_core::llm::replay::{Recorder, Replay};
-            let report = if record {
+            let report = if record || live {
                 let cfg = Config::load_from(&Config::path())?;
                 let model = pith_core::llm::model_from_config(&cfg)?;
-                pith_core::eval::run_with(
-                    &|case| Box::new(Recorder::new(Borrowed(model.as_ref()), &case.join("replay"))),
-                    &cases,
-                    &owner,
-                )?
+                let model = model.as_ref();
+                if record {
+                    pith_core::eval::run_with(&|case| Box::new(Recorder::new(model, &case.join("replay"))), &cases, &owner)?
+                } else {
+                    pith_core::eval::run(model, &cases, &owner)?
+                }
             } else {
                 pith_core::eval::run_with(&|case| Box::new(Replay::from_dir(&case.join("replay"))), &cases, &owner)?
             };

@@ -1,0 +1,24 @@
+{
+  "claims": [
+    {
+      "cites": [
+        "row:item/abc-1530"
+      ],
+      "text": "Người phụ trách (owner) ABC-1530 là Bảo."
+    },
+    {
+      "cites": [
+        "row:item/abc-1530"
+      ],
+      "text": "ABC-1530 ở trạng thái in_progress từ ngày 2026-12-09."
+    }
+  ],
+  "data": {
+    "item": "ABC-1530",
+    "owner": "Bảo",
+    "since": "2026-12-09",
+    "status": "in_progress"
+  },
+  "suggested_view": "state/items",
+  "summary": "Theo ghi chú của bạn, Bảo đang phụ trách ABC-1530 và mục này ở trạng thái in_progress từ ngày 2026-12-09 (thông tin này chưa được xác nhận)."
+}

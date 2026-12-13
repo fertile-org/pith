@@ -1,0 +1,23 @@
+{
+  "claims": [
+    {
+      "cites": [
+        "row:metric:build time (cache enabled)"
+      ],
+      "text": "Build time khi bật cache là 7.5 minutes (mới nhất 2026-12-10)."
+    },
+    {
+      "cites": [
+        "row:metric:build time (before cache)"
+      ],
+      "text": "Build time trước khi có cache là 14 minutes (mới nhất 2026-12-10). Con số này chưa được xác nhận."
+    }
+  ],
+  "data": {
+    "as_of": "2026-12-10",
+    "build_time_before_cache": "14 minutes",
+    "build_time_cache_enabled": "7.5 minutes"
+  },
+  "suggested_view": "state/items",
+  "summary": "Theo ghi chép của bạn, build time hiện tại khi bật cache là 7.5 minutes (cập nhật mới nhất 2026-12-10). Trước khi có cache thì build time là 14 minutes, nhưng con số này chưa được xác nhận."
+}

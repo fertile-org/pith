@@ -105,6 +105,11 @@ impl Registry {
         reg
     }
 
+    /// Take part in resolution from now on: a Create made while validating a batch.
+    pub fn add_created(&mut self, id: &EntityId, kind: EntityKind, name: &str, confirmed: bool, at: DateTime<FixedOffset>) {
+        self.create(id, kind, name, confirmed, at);
+    }
+
     /// Entity records, then merges and confirmations from the corrections in `k`.
     pub fn from_knowledge(k: &Knowledge) -> Registry {
         let corrections: Vec<Correction> = k

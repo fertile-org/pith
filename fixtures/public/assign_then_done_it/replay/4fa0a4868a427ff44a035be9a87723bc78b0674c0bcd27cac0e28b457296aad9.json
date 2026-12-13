@@ -4,7 +4,7 @@
       "cites": [
         "row:item/abc-1520"
       ],
-      "text": "ABC-1520 đã xong từ ngày 2026-12-10."
+      "text": "ABC-1520 đã hoàn thành (done) từ ngày 2026-12-10."
     },
     {
       "cites": [
@@ -15,11 +15,11 @@
   ],
   "data": {
     "confirmed": false,
-    "done_since": "2026-12-10",
-    "item": "ABC-1520",
+    "id": "ABC-1520",
     "owner": "Lan",
+    "since": "2026-12-10",
     "status": "done"
   },
   "suggested_view": "state/items",
-  "summary": "Theo ghi chú của bạn, ABC-1520 đã xong từ ngày 2026-12-10 (người phụ trách: Lan). Thông tin này chưa được xác nhận."
+  "summary": "Theo ghi chú, ABC-1520 đã xong từ ngày 2026-12-10, người phụ trách là Lan. Thông tin này chưa được xác nhận."
 }

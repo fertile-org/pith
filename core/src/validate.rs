@@ -146,8 +146,9 @@ fn locate(prep: &Prepared, quote: &str) -> Option<usize> {
     prep.lines.iter().position(|l| quote_in(&l.text, first))
 }
 
+/// `reg` starts as the stored registry and grows with every entity this call creates.
 struct Run<'a> {
-    reg: &'a Registry,
+    reg: Registry,
     now: DateTime<FixedOffset>,
     batch: &'a BatchId,
     out: Validated,
@@ -158,6 +159,7 @@ impl Run<'_> {
     fn commit(&mut self, p: Pending) {
         for (id, kind, name, status) in p.creates {
             if self.created.insert(id.clone()) {
+                self.reg.add_created(&id, kind, &name, status == Status::Confirmed, self.now);
                 self.out.entities.push(EntityRecord {
                     batch: self.batch.clone(),
                     op: EntityOp::Create { id, kind, name },
@@ -185,7 +187,7 @@ fn build_fact(
     p: &mut Pending,
 ) -> (Fact, Vec<String>) {
     let ck = Checks { keys: &prep.ticket_keys, known_fact };
-    let body = convert(run.reg, &raw.body, &ck, p);
+    let body = convert(&run.reg, &raw.body, &ck, p);
     let line = locate(prep, &raw.quote).map(|i| &prep.lines[i]);
 
     // Speaker: the chat line decides; the model's name only fills the gap.
@@ -198,7 +200,7 @@ fn build_fact(
         }
     }
     let speaker_name = chat_speaker.or_else(|| raw.speaker.clone());
-    let speaker = speaker_name.map(|n| resolve(run.reg, EntityKind::Person, &n, &prep.ticket_keys, p));
+    let speaker = speaker_name.map(|n| resolve(&run.reg, EntityKind::Person, &n, &prep.ticket_keys, p));
 
     // Dates: chat timestamp, then code-resolved relative date, then the model.
     let captured = prep.note.captured_at.naive_local();
@@ -258,7 +260,7 @@ pub fn validate(
     batch: &BatchId,
     now: DateTime<FixedOffset>,
 ) -> Validated {
-    let mut run = Run { reg, now, batch, out: Validated::default(), created: HashSet::new() };
+    let mut run = Run { reg: reg.clone(), now, batch, out: Validated::default(), created: HashSet::new() };
     let mut accepted: Vec<Fact> = Vec::new();
     let known_target = |id: &FactId| {
         state.facts.contains_key(id) || ctx.recent.iter().any(|(_, fs)| fs.iter().any(|f| f.id == *id))
@@ -297,7 +299,7 @@ pub fn validate(
             let op = match (c.op.as_str(), &c.with) {
                 ("retract", _) => CorrectionOp::Retract { fact: c.fact.clone() },
                 ("replace", Some(w)) => {
-                    CorrectionOp::Replace { fact: c.fact.clone(), with: convert(reg, &w.body, &Checks { keys: &prep.ticket_keys, known_fact: &known_target }, &mut p), when: w.when.clone() }
+                    CorrectionOp::Replace { fact: c.fact.clone(), with: convert(&run.reg, &w.body, &Checks { keys: &prep.ticket_keys, known_fact: &known_target }, &mut p), when: w.when.clone() }
                 }
                 ("replace", None) => {
                     run.reject(&ne.note, "replace without a replacement fact");

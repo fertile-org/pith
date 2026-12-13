@@ -7,25 +7,19 @@
           "item": "review PR for the export feature",
           "op": "create",
           "quote": "review PR for the export feature",
-          "to_status": "open",
-          "type": "item",
-          "when": "2026-12-09"
+          "type": "item"
         },
         {
           "item": "email Alex about the staging access",
           "op": "create",
           "quote": "email Alex about the staging access",
-          "to_status": "open",
-          "type": "item",
-          "when": "2026-12-09"
+          "type": "item"
         },
         {
           "item": "finish Q4 report",
           "op": "create",
           "quote": "finish Q4 report",
-          "to_status": "open",
-          "type": "item",
-          "when": "2026-12-09"
+          "type": "item"
         }
       ],
       "no_facts": false,
