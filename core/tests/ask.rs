@@ -485,3 +485,36 @@ fn history_skips_a_fact_retracted_after_the_index_was_built() {
     let after = ask::try_retrieve(&l.idx, &st, &reg, &p, &[], 30_000).unwrap();
     assert!(after.items.iter().all(|i| i.id != target.as_str()), "{:?}", after.items);
 }
+
+// ---- final review item 15: failed and backed-off notes are still asked about ----
+
+struct Scripted;
+impl Model for Scripted {
+    fn complete_json(&self, req: &JsonRequest) -> Result<Value, ModelError> {
+        if req.schema.to_string().contains("\"claims\"") {
+            Ok(json!({"summary": "none", "claims": [], "suggested_view": "", "data": null}))
+        } else {
+            Ok(json!({"entities": ["Alex"], "types": [], "mode": "search", "terms": ["Alex"]}))
+        }
+    }
+    fn label(&self) -> String {
+        "scripted".into()
+    }
+}
+
+#[test]
+fn note_in_its_backoff_window_still_reaches_the_bundle() {
+    let (_d, kb) = setup();
+    let n = add(&kb, "Alex asked about the staging access", t0());
+    let line = FiledLine {
+        note: n.id.clone(),
+        batch: BatchId::new("b_fail"),
+        outcome: Outcome::Failed { reason: "boom".into(), attempts: 1 },
+        at: t0(),
+    };
+    store::append_batch(&kb, &BatchId::new("b_fail"), &[], &[], &[line], t0()).unwrap();
+    filer::rebuild(&kb).unwrap();
+    // 10 s later the note is inside its 60 s back-off.
+    let (_ans, bundle) = ask::ask(&kb, &Scripted, &Config::default(), "what about Alex?", t0() + secs(10)).unwrap();
+    assert!(bundle.items.iter().any(|i| i.kind == "unfiled" && i.id == n.id.as_str()), "{:?}", bundle.items);
+}
