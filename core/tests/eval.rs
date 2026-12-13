@@ -37,4 +37,35 @@ fn eval_offline_meets_bar() {
     assert!(report.total_claims > 0, "no answers were produced");
     assert_eq!(report.unsupported_claims, 0, "{:#?}", report.failures);
     assert!(report.fact_precision >= 0.95, "{:#?}", report.failures);
+    assert!(report.passed(), "{report}");
+}
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let dest = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&e.path(), &dest);
+        } else {
+            std::fs::copy(e.path(), dest).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_forbidden_claim_in_a_replayed_answer_fails_the_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let case = tmp.path().join("english_todo");
+    copy_dir(&public().join("english_todo"), &case);
+    let q = std::fs::read_to_string(case.join("questions.jsonl")).unwrap();
+    std::fs::write(case.join("questions.jsonl"), q.replacen("\"must_not_claim\":[]", "\"must_not_claim\":[\"no owner assigned\"]", 1)).unwrap();
+    let report = eval::run_with(
+        &|c: &std::path::Path| -> Box<dyn pith_core::llm::Model> { Box::new(Replay::from_dir(&c.join("replay"))) },
+        tmp.path(),
+        "Minh",
+    )
+    .unwrap();
+    assert!(report.wrong_claims >= 1, "{report}");
+    assert!(!report.passed(), "{report}");
 }

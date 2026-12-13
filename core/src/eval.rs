@@ -58,12 +58,25 @@ pub struct EvalReport {
     pub unconfirmed_rate: f64,
     pub unsupported_claims: usize,
     pub total_claims: usize,
+    /// Answers that state something a question's `must_not_claim` forbids.
+    pub wrong_claims: usize,
+    /// Expected quotes the answer did not cite.
+    pub missing_cites: usize,
+    /// Notes that failed to file and questions that errored.
+    pub errors: usize,
+    /// Confirmed facts that match no expected fact.
+    pub confirmed_wrong: usize,
     pub failures: Vec<String>,
 }
 
 impl EvalReport {
     pub fn passed(&self) -> bool {
-        self.unsupported_claims == 0 && self.fact_precision >= 0.95
+        self.unsupported_claims == 0
+            && self.wrong_claims == 0
+            && self.missing_cites == 0
+            && self.errors == 0
+            && self.confirmed_wrong == 0
+            && self.fact_precision >= 0.95
     }
 }
 
@@ -74,6 +87,10 @@ impl fmt::Display for EvalReport {
         writeln!(f, "fact recall         {:.1}%", self.fact_recall * 100.0)?;
         writeln!(f, "unconfirmed rate    {:.1}%", self.unconfirmed_rate * 100.0)?;
         writeln!(f, "unsupported claims  {} of {}  (bar = 0)", self.unsupported_claims, self.total_claims)?;
+        writeln!(f, "wrong claims        {}  (bar = 0)", self.wrong_claims)?;
+        writeln!(f, "missing citations   {}  (bar = 0)", self.missing_cites)?;
+        writeln!(f, "errors              {}  (bar = 0)", self.errors)?;
+        writeln!(f, "confirmed but wrong {}  (bar = 0)", self.confirmed_wrong)?;
         writeln!(f, "failures            {}", self.failures.len())?;
         for x in &self.failures {
             writeln!(f, "  - {x}")?;
@@ -147,6 +164,10 @@ struct Tally {
     matched: usize,
     unsupported: usize,
     claims: usize,
+    wrong_claims: usize,
+    missing_cites: usize,
+    errors: usize,
+    confirmed_wrong: usize,
     failures: Vec<String>,
 }
 
@@ -197,6 +218,7 @@ fn judge_answer(case: &str, q: &ExpectedQuestion, ans: &Answer, bundle: &Bundle,
     let texts: Vec<String> = std::iter::once(&ans.summary).chain(ans.claims.iter().map(|c| &c.text)).map(|s| fold(s)).collect();
     for bad in &q.must_not_claim {
         if texts.iter().any(|t| t.contains(&fold(bad))) {
+            t.wrong_claims += 1;
             t.failures.push(format!("{case}: answer to {:?} claims {bad:?}", q.question));
         }
     }
@@ -212,6 +234,7 @@ fn judge_answer(case: &str, q: &ExpectedQuestion, ans: &Answer, bundle: &Bundle,
             })
         });
         if !cited {
+            t.missing_cites += 1;
             t.failures.push(format!("{case}: answer to {:?} does not cite {want:?}", q.question));
         }
     }
@@ -233,6 +256,7 @@ fn run_case(model: &dyn Model, case: &Path, owner: &str, t: &mut Tally) -> Resul
         notes.iter().map(|(at, text)| inbox::append(&kb, text, *at)).collect::<Result<_>>()?;
     let report = filer::file_batch(&kb, model, &cfg, &batch, now)?;
     for (note, why) in &report.failed {
+        t.errors += 1;
         t.failures.push(format!("error: {name}: note {note} failed to file: {why}"));
     }
 
@@ -254,6 +278,9 @@ fn run_case(model: &dyn Model, case: &Path, owner: &str, t: &mut Tally) -> Resul
         if expected.iter().any(|e| fact_matches(f, e, &reg)) {
             t.correct += 1;
         } else {
+            if f.status == Status::Confirmed {
+                t.confirmed_wrong += 1;
+            }
             t.failures.push(format!(
                 "{name}: unexpected fact {} {:?} (entities {:?}, doubts {:?})",
                 f.body.type_name(),
@@ -275,7 +302,10 @@ fn run_case(model: &dyn Model, case: &Path, owner: &str, t: &mut Tally) -> Resul
     for q in &questions {
         match ask::ask(&kb, model, &cfg, &q.question, now) {
             Ok((ans, bundle)) => judge_answer(&name, q, &ans, &bundle, &facts, t),
-            Err(e) => t.failures.push(format!("error: {name}: asking {:?}: {e:#}", q.question)),
+            Err(e) => {
+                t.errors += 1;
+                t.failures.push(format!("error: {name}: asking {:?}: {e:#}", q.question));
+            }
         }
     }
     Ok(())
@@ -308,6 +338,10 @@ pub fn run_with<'a>(make: &dyn Fn(&Path) -> Box<dyn Model + 'a>, cases: &Path, o
         unconfirmed_rate: if t.extracted == 0 { 0.0 } else { ratio(t.unconfirmed, t.extracted) },
         unsupported_claims: t.unsupported,
         total_claims: t.claims,
+        wrong_claims: t.wrong_claims,
+        missing_cites: t.missing_cites,
+        errors: t.errors,
+        confirmed_wrong: t.confirmed_wrong,
         failures: t.failures,
     })
 }
