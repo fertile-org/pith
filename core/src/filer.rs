@@ -310,6 +310,10 @@ pub fn run_once(
     let notes = inbox::read_all(kb)?;
     let k = store::load(kb)?;
     let waiting = unfiled(kb, &k, &notes, now);
+    // A note that already failed is filed on its own, so one poison note cannot
+    // keep failing the notes that arrived with it.
+    let has_failed = |n: &Note| k.filed.iter().any(|l| l.note == n.id && is_failed(l));
+    let (retries, waiting): (Vec<Note>, Vec<Note>) = waiting.into_iter().partition(|n| has_failed(n));
     let batch = if force {
         let mut b = waiting;
         b.truncate(cfg.batch_max.max(1));
@@ -317,6 +321,12 @@ pub fn run_once(
     } else {
         ready_batch(&waiting, now, cfg)
     };
+    let batch = batch.or_else(|| {
+        retries
+            .into_iter()
+            .min_by(|a, b| a.captured_at.cmp(&b.captured_at).then_with(|| a.id.cmp(&b.id)))
+            .map(|n| vec![n])
+    });
     batch.map(|b| file_batch_locked(kb, model, cfg, &b, now)).transpose()
 }
 

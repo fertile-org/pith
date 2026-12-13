@@ -119,18 +119,26 @@ fn model_error_writes_nothing_but_failed() {
     // After it, the notes are retried and this time the model answers.
     let later = t0() + secs(61);
     assert_eq!(filer::unfiled(&kb, &k, &all, later).len(), 2);
+    // Notes that already failed are retried one at a time.
     record_batch(
         &rec,
         &kb,
-        &notes,
+        &notes[..1],
         json!({"notes":[
             {"note": notes[0].id, "no_facts": false, "corrections": [], "facts": [
-                {"type":"item","op":"create","item":"PROJ-12","text":"Fix the login bug","quote":"fix PROJ-12 the login bug"}]},
-            {"note": notes[1].id, "no_facts": true, "facts": [], "corrections": []}
+                {"type":"item","op":"create","item":"PROJ-12","text":"Fix the login bug","quote":"fix PROJ-12 the login bug"}]}
         ]}),
     );
-    let report = filer::run_once(&kb, &replay, &cfg, false, later).unwrap().unwrap();
-    assert_eq!((report.filed, report.no_facts, report.failed.len()), (1, 1, 0));
+    let first = filer::run_once(&kb, &replay, &cfg, false, later).unwrap().unwrap();
+    assert_eq!((first.filed, first.no_facts, first.failed.len()), (1, 0, 0));
+    record_batch(
+        &rec,
+        &kb,
+        &notes[1..],
+        json!({"notes":[{"note": notes[1].id, "no_facts": true, "facts": [], "corrections": []}]}),
+    );
+    let second = filer::run_once(&kb, &replay, &cfg, false, later).unwrap().unwrap();
+    assert_eq!((second.filed, second.no_facts, second.failed.len()), (0, 1, 0));
     let k = store::load(&kb).unwrap();
     assert!(k.records.iter().any(|r| matches!(r, Record::Fact(_))));
     assert!(filer::unfiled(&kb, &k, &all, later + secs(7200)).is_empty());
@@ -294,4 +302,58 @@ fn worker_error_backoff_doubles_to_five_minutes() {
     }
     assert_eq!(seen[..4], [2, 4, 8, 16]);
     assert_eq!(*seen.last().unwrap(), 300);
+}
+
+// ---- final review item 12: a poison note is filed alone ----
+
+struct Poison {
+    notes: Vec<Note>,
+    poison: NoteId,
+}
+impl pith_core::llm::Model for Poison {
+    fn complete_json(&self, req: &pith_core::llm::JsonRequest) -> Result<serde_json::Value, pith_core::llm::ModelError> {
+        if req.user.contains(self.poison.as_str()) {
+            return Err(pith_core::llm::ModelError::Unavailable("poison".into()));
+        }
+        let entries: Vec<_> = self
+            .notes
+            .iter()
+            .filter(|n| req.user.contains(n.id.as_str()))
+            .map(|n| json!({"note": n.id, "no_facts": true, "facts": [], "corrections": []}))
+            .collect();
+        Ok(json!({ "notes": entries }))
+    }
+    fn label(&self) -> String {
+        "poison".into()
+    }
+}
+
+#[test]
+fn poison_note_is_retried_alone_and_does_not_hold_back_the_others() {
+    let (_dir, kb) = setup();
+    let notes = vec![
+        add(&kb, "note A ordinary", t0() - secs(300)),
+        add(&kb, "note B ordinary", t0() - secs(299)),
+        add(&kb, "note P poison", t0() - secs(298)),
+    ];
+    let model = Poison { notes: notes.clone(), poison: notes[2].id.clone() };
+    let cfg = Config::default();
+    let r = filer::run_once(&kb, &model, &cfg, false, t0()).unwrap().unwrap();
+    assert_eq!(r.failed.len(), 3);
+    // After back-off every note has failed once, so each is filed on its own.
+    let mut now = t0() + secs(61);
+    let mut singles = Vec::new();
+    for _ in 0..3 {
+        if let Some(r) = filer::run_once(&kb, &model, &cfg, false, now).unwrap() {
+            singles.push((r.filed + r.no_facts, r.failed.len()));
+        }
+        now = now + secs(1);
+    }
+    singles.sort();
+    assert_eq!(singles, vec![(0, 1), (1, 0), (1, 0)], "{singles:?}");
+    let k = store::load(&kb).unwrap();
+    let all = inbox::read_all(&kb).unwrap();
+    let left = filer::pending(&kb, &k, &all);
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].id, notes[2].id);
 }
