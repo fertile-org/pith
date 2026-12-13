@@ -69,6 +69,9 @@ pub fn supported(reg: &Registry, note_text: &str, written: &str, resolved: &Enti
 
 fn resolve(reg: &Registry, kind: EntityKind, name: &str, ck: &Checks, p: &mut Pending) -> EntityId {
     let keys = ck.keys;
+    if kind == EntityKind::Person && matches!(fold(name).as_str(), "i" | "me" | "myself" | "tôi" | "mình" | "tớ") {
+        return EntityId::new("person/me");
+    }
     if kind == EntityKind::Item {
         let found = ticket_keys(name);
         if let Some(&key) = found.first() {

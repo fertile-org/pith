@@ -627,3 +627,22 @@ fn model_absolute_date_not_in_note_is_asked() {
     assert_eq!(f.when, Some(day(12, 5)));
     assert!(f.doubts.contains(&Doubt::RelativeDate));
 }
+
+// ---- final review item 6: owner pronouns ----
+
+#[test]
+fn pronoun_maps_to_the_owner() {
+    for pron in ["I", "me", "tôi", "mình"] {
+        let text = format!("{pron} will take ABC-1");
+        let n = note("n1", &text);
+        let v = run(&[n], one_fact("n1", json!({"type":"item","op":"assign","item":"ABC-1","to":pron,"quote":text})));
+        let f = facts(&v)[0].clone();
+        match &f.body {
+            FactBody::Item { to, .. } => assert_eq!(to, &Some(eid("person/me")), "{pron}"),
+            _ => panic!(),
+        }
+        assert!(!f.doubts.contains(&Doubt::NewEntity), "{pron}: {:?}", f.doubts);
+        assert!(f.doubts.is_empty(), "{pron}: {:?}", f.doubts);
+        assert!(v.entities.iter().all(|e| !matches!(&e.op, EntityOp::Create { id, .. } if id.as_str() == "person/i" || id.as_str() == "person/me")));
+    }
+}
