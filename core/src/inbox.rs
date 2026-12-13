@@ -121,11 +121,35 @@ fn read_locked(kb: &Kb, notes: &mut Vec<Note>) -> Result<()> {
             let Some(date) = path.file_stem().and_then(|s| s.to_str()).map(str::to_owned) else {
                 continue;
             };
-            let content = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-            parse_file(&content, &date, &device, notes);
+            // Lossy: a torn multi-byte character must not make the whole day unreadable.
+            let bytes = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+            parse_file(&String::from_utf8_lossy(&bytes), &date, &device, notes);
         }
     }
     Ok(())
+}
+
+/// A line a crashed append can leave behind: NUL padding, a broken character,
+/// or a strict prefix of a note header.
+fn is_torn_debris(line: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"^(?:[\x00\x{FFFD}]+|#{1,2}(?: [0-9:+\-]*(?: ·(?: n_[0-9a-z_]*)?)?)?(?: ?\x{FFFD})?)$").unwrap()
+    });
+    re.is_match(line)
+}
+
+/// Drop torn debris from the end of an entry that lacks its terminating
+/// blank line, so the note before a torn append is not lost with it.
+fn strip_torn_tail(body: &mut String) {
+    while !body.ends_with("\n\n") {
+        let trimmed = body.strip_suffix('\n').unwrap_or(body);
+        let start = trimmed.rfind('\n').map_or(0, |i| i + 1);
+        if trimmed[start..].is_empty() || !is_torn_debris(&trimmed[start..]) {
+            break;
+        }
+        body.truncate(start);
+    }
 }
 
 fn parse_file(content: &str, date: &str, device: &str, out: &mut Vec<Note>) {
@@ -134,6 +158,7 @@ fn parse_file(content: &str, date: &str, device: &str, out: &mut Vec<Note>) {
     let mut cur: Option<(String, String, String, String)> = None;
     let flush = |cur: Option<(String, String, String, String)>, out: &mut Vec<Note>| {
         let Some((time, off, id, mut body)) = cur else { return };
+        strip_torn_tail(&mut body);
         if !body.ends_with("\n\n") {
             return; // incomplete entry
         }

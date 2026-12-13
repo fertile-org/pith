@@ -130,3 +130,33 @@ fn append_after_torn_tail_is_not_swallowed() {
     assert_eq!(all.len(), 2);
     assert!(all.iter().any(|x| x.id == n.id && x.text == "after"));
 }
+
+fn torn_between(torn: &[u8]) {
+    let (_d, kb) = kb();
+    let a = append(&kb, "note A", now()).unwrap();
+    let f = kb.inbox_dir().join("2026-12-12.md");
+    let mut bytes = std::fs::read(&f).unwrap();
+    bytes.extend_from_slice(torn);
+    std::fs::write(&f, bytes).unwrap();
+    let c = append(&kb, "note C", now() + chrono::Duration::seconds(60)).unwrap();
+    let all = read_all(&kb).unwrap();
+    let texts: Vec<_> = all.iter().map(|n| (n.id.clone(), n.text.as_str())).collect();
+    assert_eq!(texts, vec![(a.id, "note A"), (c.id, "note C")], "torn: {torn:?}");
+}
+
+#[test]
+fn torn_header_prefix_does_not_drop_the_previous_note() {
+    torn_between(b"## 14:3");
+    torn_between(b"##");
+    torn_between(b"## 14:30:00+07:00 \xC2");
+}
+
+#[test]
+fn nul_tail_does_not_drop_the_previous_note() {
+    torn_between(&[0u8; 3]);
+}
+
+#[test]
+fn torn_multibyte_char_does_not_drop_the_previous_note() {
+    torn_between(b"\xE1\xBB");
+}
