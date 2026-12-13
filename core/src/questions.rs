@@ -128,6 +128,15 @@ fn written_name(reg: &Registry, e: &Entity, quote: &str) -> Option<String> {
     })
 }
 
+/// The fact as the owner would read it: what it says, and when.
+pub fn describe(f: &Fact, reg: &Registry) -> String {
+    let what = crate::ask::body_text(&f.body, reg);
+    match &f.when {
+        Some(w) => format!("{what}, {}", fmt_when(w)),
+        None => what,
+    }
+}
+
 fn yes_drop() -> Vec<AnswerOption> {
     vec![AnswerOption::Yes, AnswerOption::Drop]
 }
@@ -199,7 +208,7 @@ fn entity_questions(f: &Fact, doubt: Doubt, reg: &Registry, groups: &mut Groups)
         }
     }
     if !asked {
-        let prompt = format!("Please check: \"{}\"", f.quote);
+        let prompt = format!("Please check: \"{}\" ({})", f.quote, describe(f, reg));
         groups.add(doubt_name(doubt), f.id.as_str(), f, false, simple(doubt, prompt, yes_drop()));
     }
 }
@@ -213,16 +222,16 @@ pub fn derive(k: &Knowledge, reg: &Registry, state: &State) -> Vec<Question> {
                 Doubt::AmbiguousEntity | Doubt::NewEntity => entity_questions(f, doubt, reg, &mut groups),
                 Doubt::RelativeDate => {
                     let when = f.when.as_ref().map_or("no date".to_string(), fmt_when);
-                    let prompt = format!("\"{}\" taken as {when}. Right?", f.quote);
+                    let prompt = format!("\"{}\" ({}) taken as {when}. Right?", f.quote, describe(f, reg));
                     let opts = vec![AnswerOption::KeepDate, AnswerOption::Drop];
                     groups.add("relative_date", f.id.as_str(), f, false, simple(doubt, prompt, opts));
                 }
                 Doubt::Conflict => {
-                    let prompt = format!("\"{}\" conflicts with earlier facts", f.quote);
+                    let prompt = format!("\"{}\" ({}) conflicts with earlier facts", f.quote, describe(f, reg));
                     groups.add("conflict", f.id.as_str(), f, false, simple(doubt, prompt, yes_drop()));
                 }
                 Doubt::ModelUnsure => {
-                    let prompt = format!("The model was not sure about \"{}\". Keep it?", f.quote);
+                    let prompt = format!("The model was not sure about \"{}\" ({}). Keep it?", f.quote, describe(f, reg));
                     groups.add("model_unsure", f.id.as_str(), f, false, simple(doubt, prompt, yes_drop()));
                 }
             }
@@ -250,10 +259,25 @@ pub fn derive(k: &Knowledge, reg: &Registry, state: &State) -> Vec<Question> {
         if c.status != Status::Unconfirmed {
             continue;
         }
+        let target = |id: &FactId| {
+            k.records.iter().find_map(|r| match r {
+                Record::Fact(f) if f.id == *id => Some(describe(f, reg)),
+                _ => None,
+            })
+        };
         let what = match &c.op {
-            CorrectionOp::Retract { .. } => "drop a fact",
-            CorrectionOp::Replace { .. } => "change a fact",
-            CorrectionOp::MergeEntity { .. } => "merge two names",
+            CorrectionOp::Retract { fact } => match target(fact) {
+                Some(t) => format!("drop a fact ({t})"),
+                None => "drop a fact".to_string(),
+            },
+            CorrectionOp::Replace { fact, with, .. } => {
+                let new = crate::ask::body_text(with, reg);
+                match target(fact) {
+                    Some(t) => format!("change a fact ({t}) to ({new})"),
+                    None => format!("change a fact to ({new})"),
+                }
+            }
+            CorrectionOp::MergeEntity { .. } => "merge two names".to_string(),
             _ => continue,
         };
         out.push((

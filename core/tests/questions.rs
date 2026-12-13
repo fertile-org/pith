@@ -246,7 +246,8 @@ fn conflict_question_quotes_and_answers() {
     );
     let qs = ask(&kb);
     let q = qs.iter().find(|q| q.kind == Doubt::Conflict).unwrap();
-    assert_eq!(q.prompt, "\"ABC-1506 is Lan's\" conflicts with earlier facts");
+    assert!(q.prompt.starts_with("\"ABC-1506 is Lan's\" ("), "{}", q.prompt);
+    assert!(q.prompt.ends_with(") conflicts with earlier facts"), "{}", q.prompt);
     assert_eq!(qs[0].kind, Doubt::Conflict, "newest first");
     questions::answer(&kb, q, &AnswerOption::Yes, now()).unwrap();
     assert!(ask(&kb).iter().all(|q| q.kind != Doubt::Conflict));
@@ -527,4 +528,29 @@ fn one_entity_answer_does_not_settle_the_others() {
     let f = &st.facts[&FactId::new("f0")];
     assert_eq!(f.status, Status::Confirmed);
     assert!(f.doubts.is_empty());
+}
+
+// ---- final review item 3: interpretation in fact questions ----
+
+#[test]
+fn model_unsure_prompt_shows_owner_and_item() {
+    let (_d, kb) = setup();
+    write(
+        &kb,
+        "b0",
+        vec![],
+        vec![
+            create("b0", "person/lan", EntityKind::Person, "Lan", true, 0),
+            create("b0", "item/abc-7", EntityKind::Item, "ABC-7", true, 1),
+        ],
+    );
+    write(
+        &kb,
+        "b1",
+        vec![fact("f0", "b1", item_body("item/abc-7", Some("person/lan")), "she takes it", &[Doubt::ModelUnsure], 0)],
+        vec![],
+    );
+    let qs = ask(&kb);
+    assert_eq!(qs.len(), 1);
+    assert!(qs[0].prompt.contains("Lan") && qs[0].prompt.contains("ABC-7"), "{}", qs[0].prompt);
 }

@@ -226,7 +226,7 @@ fn when_text(w: &When) -> String {
     }
 }
 
-fn body_text(body: &FactBody, reg: &Registry) -> String {
+pub(crate) fn body_text(body: &FactBody, reg: &Registry) -> String {
     let n = |id: &EntityId| name_of(reg, id);
     match body {
         FactBody::Item { op, item, to, to_status, due, project, text } => {
