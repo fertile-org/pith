@@ -36,7 +36,10 @@ enum Command {
         aliases: Vec<String>,
     },
     /// Capture a note into the inbox (`-` reads stdin)
-    Add { text: Option<String> },
+    Add {
+        /// The note; several words are joined with single spaces
+        text: Vec<String>,
+    },
     /// Run the background filer until stopped
     Worker,
     /// File waiting notes
@@ -183,14 +186,14 @@ fn main() -> Result<()> {
             println!("initialised knowledge base at {} (device {})", kb.root.display(), kb.device);
         }
         Command::Add { text } => {
-            let text = match text.as_deref() {
-                Some("-") => {
+            let text = match text.as_slice() {
+                [only] if only == "-" => {
                     let mut buf = String::new();
                     std::io::stdin().read_to_string(&mut buf)?;
                     buf
                 }
-                Some(t) => t.to_string(),
-                None => bail!("nothing to add: pass text, or `-` to read stdin"),
+                [] => bail!("nothing to add: pass text, or `-` to read stdin"),
+                words => words.join(" "),
             };
             let kb = open_kb(cli.kb)?;
             let note = inbox::append(&kb, &text, chrono::Local::now().fixed_offset())?;

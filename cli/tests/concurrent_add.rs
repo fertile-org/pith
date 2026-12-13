@@ -36,3 +36,25 @@ fn simultaneous_add_processes_lose_nothing() {
         assert_eq!(all.iter().filter(|n| &n.text == p).count(), 1);
     }
 }
+
+fn add_args(root: &std::path::Path, words: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_pith"))
+        .args(["--kb", root.to_str().unwrap(), "add"])
+        .args(words)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn add_joins_several_words_and_still_rejects_empty() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("kb");
+    let kb = Kb::init(&root, "Hung", &[]).unwrap();
+    assert!(add_args(&root, &["Assigned", "ABC-1", "to", "Alex"]).status.success());
+    let all = read_all(&kb).unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].text, "Assigned ABC-1 to Alex");
+    assert!(!add_args(&root, &[]).status.success());
+    assert_eq!(read_all(&kb).unwrap().len(), 1);
+}
