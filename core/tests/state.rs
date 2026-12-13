@@ -414,3 +414,36 @@ fn model_corrections_cannot_target_corrections() {
     ]);
     assert_eq!(owner_of(&k), Some(eid("person/sam")));
 }
+
+// ---- final review item 17: legacy corrections (no `resolves` key) ----
+
+fn two_doubt_fact() -> Record {
+    let Record::Fact(mut f) =
+        fact("f1", "n1", "b1", item(ItemOp::Assign, "item/abc-1", Some("person/alex"), None), Some(d(1)), 0)
+    else {
+        unreachable!()
+    };
+    f.doubts = vec![Doubt::NewEntity, Doubt::RelativeDate];
+    f.status = Status::Unconfirmed;
+    Record::Fact(f)
+}
+
+#[test]
+fn legacy_owner_confirm_without_resolves_clears_every_doubt() {
+    let line = r#"{"kind":"correction","id":"c1","batch":"b2","op":"confirm","fact":"f1","source":"owner","status":"confirmed","at":"2026-12-30T09:00:00+07:00"}"#;
+    let c: Record = serde_json::from_str(line).unwrap();
+    let k = knowledge(vec![two_doubt_fact(), c], base_entities());
+    let f = &run(&k, &[note("n1", 1)]).facts[&FactId::new("f1")];
+    assert_eq!(f.status, Status::Confirmed);
+    assert!(f.doubts.is_empty());
+}
+
+#[test]
+fn owner_confirm_with_resolves_clears_only_that_doubt() {
+    let line = r#"{"kind":"correction","id":"c1","batch":"b2","op":"confirm","fact":"f1","source":"owner","status":"confirmed","resolves":["new_entity"],"at":"2026-12-30T09:00:00+07:00"}"#;
+    let c: Record = serde_json::from_str(line).unwrap();
+    let k = knowledge(vec![two_doubt_fact(), c], base_entities());
+    let f = &run(&k, &[note("n1", 1)]).facts[&FactId::new("f1")];
+    assert_eq!(f.status, Status::Unconfirmed);
+    assert_eq!(f.doubts, vec![Doubt::RelativeDate]);
+}
