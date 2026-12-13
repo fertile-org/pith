@@ -448,3 +448,40 @@ fn current_mode_falls_back_to_history_for_shipped_and_filters_metrics() {
     let other = ask::retrieve(&l.idx, &l.st, &l.reg, &plan(&["Lan"], &["metric"], Mode::Current), &[], 30_000);
     assert!(other.items.is_empty(), "{:?}", other.items);
 }
+
+// ---- final review item 13: history reads facts from fresh state ----
+
+#[test]
+fn history_skips_a_fact_retracted_after_the_index_was_built() {
+    let (_d, kb) = filed_kb();
+    let k = store::load(&kb).unwrap();
+    let target = k
+        .records
+        .iter()
+        .find_map(|r| match r {
+            Record::Fact(f) if matches!(&f.body, FactBody::Item { op: ItemOp::Assign, .. }) => Some(f.id.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let p = plan(&[], &["item"], Mode::History);
+    let l = load(&kb);
+    let before = ask::try_retrieve(&l.idx, &l.st, &l.reg, &p, &[], 30_000).unwrap();
+    assert!(before.items.iter().any(|i| i.id == target.as_str()), "{:?}", before.items);
+    // An owner retract lands, but nothing rebuilds the index yet.
+    let c = Record::Correction(Correction {
+        id: new_fact_id(),
+        batch: BatchId::new("b_owner"),
+        op: CorrectionOp::Retract { fact: target.clone() },
+        source: CorrectionSource::Owner,
+        status: Status::Confirmed,
+        resolves: None,
+        at: t0() + secs(900),
+    });
+    store::append_batch(&kb, &BatchId::new("b_owner"), &[c], &[], &[], t0() + secs(900)).unwrap();
+    let notes = inbox::read_all(&kb).unwrap();
+    let k = store::load(&kb).unwrap();
+    let reg = Registry::from_knowledge(&k);
+    let st = state::compute(&k, &notes, &reg);
+    let after = ask::try_retrieve(&l.idx, &st, &reg, &p, &[], 30_000).unwrap();
+    assert!(after.items.iter().all(|i| i.id != target.as_str()), "{:?}", after.items);
+}

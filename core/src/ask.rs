@@ -394,6 +394,7 @@ pub fn retrieve(
 
 fn history_items(
     idx: &Index,
+    state: &State,
     reg: &Registry,
     plan: &QueryPlan,
     ents: &BTreeSet<EntityId>,
@@ -405,7 +406,9 @@ fn history_items(
     }
     let filter = FactFilter { entities: ents.iter().cloned().collect(), types: types.to_vec(), from: plan.from, to: plan.to };
     let mut out = Vec::new();
-    for f in idx.facts_where(&filter)? {
+    for indexed in idx.facts_where(&filter)? {
+        // The index may be a write behind: the facts as they stand now decide.
+        let Some(f) = state.facts.get(&indexed.id) else { continue };
         let mut e: Vec<String> = f.body.entities().iter().map(|e| canon(reg, e).to_string()).collect();
         e.sort();
         let metric = match &f.body {
@@ -413,7 +416,7 @@ fn history_items(
             _ => String::new(),
         };
         let key = (format!("{}{}", e.join("|"), metric), f.body.type_name().to_string());
-        out.push((fact_item(&f, reg), Some(key)));
+        out.push((fact_item(f, reg), Some(key)));
     }
     Ok(out)
 }
@@ -436,10 +439,10 @@ pub fn try_retrieve(
             let hist: Vec<String> =
                 plan.types.iter().filter(|t| ["shipped", "meeting", "idea"].contains(&t.as_str())).cloned().collect();
             if !hist.is_empty() {
-                raw.extend(history_items(idx, reg, plan, &ents, &hist)?);
+                raw.extend(history_items(idx, state, reg, plan, &ents, &hist)?);
             }
         }
-        Mode::History => raw.extend(history_items(idx, reg, plan, &ents, &plan.types)?),
+        Mode::History => raw.extend(history_items(idx, state, reg, plan, &ents, &plan.types)?),
         Mode::Search => {
             let mut terms: Vec<String> = plan.terms.iter().chain(unknown.iter()).cloned().collect();
             if terms.is_empty() {
