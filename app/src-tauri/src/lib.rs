@@ -6,8 +6,12 @@ use coppice_connectors::probe::{self, ProbeEnv};
 use pith_core::ask::{Answer, Bundle};
 use pith_core::config::{Config, Provider};
 use pith_core::entities::Registry;
-use pith_core::ids::{BatchId, EntityId, FactId};
+use pith_core::ids::{BatchId, EntityId, FactId, NoteId};
+use pith_core::index::Hit;
 use pith_core::kb::Kb;
+use pith_core::library::{
+    self, EntityLists, EntityRow, FactLine, LedgerDay, NoteStatus,
+};
 use pith_core::records::Doubt;
 use pith_core::{filer, inbox, questions, state, store};
 use serde::Serialize;
@@ -118,6 +122,118 @@ struct FailedNoteOut {
     attempts: u32,
     failed_at: String,
     next_retry_at: String,
+}
+
+#[derive(Serialize)]
+struct LedgerNoteOut {
+    id: String,
+    device: String,
+    captured_at: String,
+    text: String,
+    status: NoteStatus,
+}
+
+#[derive(Serialize)]
+struct LedgerDayOut {
+    date: String,
+    label: String,
+    notes: Vec<LedgerNoteOut>,
+}
+
+#[derive(Serialize)]
+struct FactLineOut {
+    id: String,
+    text: String,
+}
+
+#[derive(Serialize)]
+struct EntityRowOut {
+    id: String,
+    kind: String,
+    name: String,
+    confirmed: bool,
+    state_path: Option<String>,
+}
+
+#[derive(Serialize)]
+struct EntityListsOut {
+    people: Vec<EntityRowOut>,
+    projects: Vec<EntityRowOut>,
+    items: Vec<EntityRowOut>,
+}
+
+#[derive(Serialize)]
+struct HitOut {
+    kind: String,
+    id: String,
+    snippet: String,
+}
+
+#[derive(Serialize)]
+struct CiteOut {
+    note_id: String,
+}
+
+fn entity_row_out(row: EntityRow) -> EntityRowOut {
+    EntityRowOut {
+        id: row.id.to_string(),
+        kind: match row.kind {
+            pith_core::entities::EntityKind::Person => "person".into(),
+            pith_core::entities::EntityKind::Project => "project".into(),
+            pith_core::entities::EntityKind::Item => "item".into(),
+        },
+        name: row.name,
+        confirmed: row.confirmed,
+        state_path: row.state_path,
+    }
+}
+
+fn entity_lists_out(lists: EntityLists) -> EntityListsOut {
+    EntityListsOut {
+        people: lists.people.into_iter().map(entity_row_out).collect(),
+        projects: lists.projects.into_iter().map(entity_row_out).collect(),
+        items: lists.items.into_iter().map(entity_row_out).collect(),
+    }
+}
+
+fn ledger_out(days: Vec<LedgerDay>) -> Vec<LedgerDayOut> {
+    days.into_iter()
+        .map(|day| LedgerDayOut {
+            date: day.date,
+            label: day.label,
+            notes: day
+                .notes
+                .into_iter()
+                .map(|n| LedgerNoteOut {
+                    id: n.id.to_string(),
+                    device: n.device,
+                    captured_at: n.captured_at,
+                    text: n.text,
+                    status: n.status,
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+fn fact_lines_out(lines: Vec<FactLine>) -> Vec<FactLineOut> {
+    lines
+        .into_iter()
+        .map(|l| FactLineOut {
+            id: l.id.to_string(),
+            text: l.text,
+        })
+        .collect()
+}
+
+fn hits_out(hits: Vec<Hit>) -> Vec<HitOut> {
+    hits.into_iter()
+        .map(|h| HitOut {
+            kind: h.kind,
+            id: h.id,
+            snippet: h.snippet,
+        })
+        .collect()
 }
 
 impl AppState {
@@ -616,6 +732,101 @@ async fn failed_notes(state: State<'_, AppState>) -> Result<Vec<FailedNoteOut>, 
 }
 
 #[tauri::command]
+async fn library_ledger(state: State<'_, AppState>) -> Result<Vec<LedgerDayOut>, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        let (notes, knowledge, registry, computed) = library::load_world(&kb)?;
+        Ok(ledger_out(library::list_ledger(
+            &knowledge, &notes, &registry, &computed,
+        )))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn library_note_facts(
+    state: State<'_, AppState>,
+    note_id: String,
+) -> Result<Vec<FactLineOut>, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        let (_notes, _knowledge, registry, computed) = library::load_world(&kb)?;
+        Ok(fact_lines_out(library::facts_for_note(
+            &NoteId::new(note_id),
+            &registry,
+            &computed,
+        )))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn library_entities(state: State<'_, AppState>) -> Result<EntityListsOut, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        let (_notes, _knowledge, registry, computed) = library::load_world(&kb)?;
+        Ok(entity_lists_out(library::list_entities(&registry, &computed)))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn library_state_page(state: State<'_, AppState>, path: String) -> Result<String, String> {
+    let kb = open_kb(&state)?;
+    block(move || library::state_page(&kb, &path)).await
+}
+
+#[tauri::command]
+async fn library_search(
+    state: State<'_, AppState>,
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<HitOut>, String> {
+    let kb = open_kb(&state)?;
+    let lim = limit.unwrap_or(40);
+    block(move || Ok(hits_out(library::search_notes(&kb, &query, lim)?))).await
+}
+
+#[tauri::command]
+async fn library_resolve_cite(
+    state: State<'_, AppState>,
+    cite_id: String,
+    linked_facts: Option<Vec<String>>,
+) -> Result<CiteOut, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        let (_notes, knowledge, _registry, computed) = library::load_world(&kb)?;
+        let facts: Vec<FactId> = linked_facts
+            .unwrap_or_default()
+            .into_iter()
+            .map(FactId::new)
+            .collect();
+        let note_id = library::note_id_for_cite(&cite_id, &computed, &knowledge, &facts)?;
+        Ok(CiteOut {
+            note_id: note_id.to_string(),
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn library_entity_facts(
+    state: State<'_, AppState>,
+    entity_id: String,
+) -> Result<Vec<FactLineOut>, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        let (_notes, _knowledge, registry, computed) = library::load_world(&kb)?;
+        Ok(fact_lines_out(library::facts_for_entity(
+            &EntityId::new(entity_id),
+            &registry,
+            &computed,
+        )))
+    })
+    .await
+}
+
+#[tauri::command]
 async fn config_get() -> Result<Config, String> {
     block(|| Config::load_from(&Config::path())).await
 }
@@ -709,6 +920,13 @@ pub fn run() {
             undo_batch,
             batches_list,
             failed_notes,
+            library_ledger,
+            library_note_facts,
+            library_entities,
+            library_state_page,
+            library_search,
+            library_resolve_cite,
+            library_entity_facts,
             config_get,
             config_save,
             capture_show,

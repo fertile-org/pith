@@ -7,6 +7,7 @@
   import Ask from "./lib/Ask.svelte";
   import Questions from "./lib/Questions.svelte";
   import Changes from "./lib/Changes.svelte";
+  import Library from "./lib/Library.svelte";
   import {
     captureShow,
     configGet,
@@ -37,6 +38,7 @@
   let busy = $state(false);
   let kbPath = $state("");
   let route = $state<Route>("ask");
+  let libraryNoteId = $state<string | null>(null);
   let hotkeyError = $state("");
   let chip = $state<Status>({
     queue_len: 0,
@@ -49,9 +51,13 @@
 
   const title = $derived(NAV.find((item) => item[0] === route)?.[1] ?? "Ask");
 
-  function routeFromHash(): Route {
-    const id = location.hash.replace(/^#/, "");
-    return NAV.some((item) => item[0] === id) ? (id as Route) : "ask";
+  function applyHash() {
+    const raw = location.hash.replace(/^#/, "");
+    const q = raw.indexOf("?");
+    const path = (q >= 0 ? raw.slice(0, q) : raw) || "ask";
+    const params = new URLSearchParams(q >= 0 ? raw.slice(q + 1) : "");
+    route = NAV.some((item) => item[0] === path) ? (path as Route) : "ask";
+    libraryNoteId = route === "library" ? params.get("note") : null;
   }
 
   function message(err: unknown): string {
@@ -138,7 +144,7 @@
       else stopHotkey = unlisten;
     });
     const onHash = () => {
-      if (!gate) route = routeFromHash();
+      if (!gate) applyHash();
     };
     window.addEventListener("hashchange", onHash);
     void boot();
@@ -229,6 +235,8 @@
           <Questions />
         {:else if route === "changes"}
           <Changes />
+        {:else if route === "library"}
+          <Library focusNoteId={libraryNoteId} />
         {:else}
           <main class="main">
             <h1>{title}</h1>

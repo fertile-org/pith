@@ -163,6 +163,82 @@ export function failedNotes(): Promise<FailedNote[]> {
   return invoke("failed_notes");
 }
 
+export type NoteStatus =
+  | { kind: "queued" }
+  | { kind: "failed"; reason?: string | null }
+  | { kind: "needs_yes_no" }
+  | { kind: "filed"; fact_count: number };
+
+export type LedgerNote = {
+  id: string;
+  device: string;
+  captured_at: string;
+  text: string;
+  status: NoteStatus;
+};
+
+export type LedgerDay = {
+  date: string;
+  label: string;
+  notes: LedgerNote[];
+};
+
+export type FactLine = {
+  id: string;
+  text: string;
+};
+
+export type EntityRow = {
+  id: string;
+  kind: "person" | "project" | "item";
+  name: string;
+  confirmed: boolean;
+  state_path: string | null;
+};
+
+export type EntityLists = {
+  people: EntityRow[];
+  projects: EntityRow[];
+  items: EntityRow[];
+};
+
+export type SearchHit = {
+  kind: string;
+  id: string;
+  snippet: string;
+};
+
+export function libraryLedger(): Promise<LedgerDay[]> {
+  return invoke("library_ledger");
+}
+
+export function libraryNoteFacts(noteId: string): Promise<FactLine[]> {
+  return invoke("library_note_facts", { noteId });
+}
+
+export function libraryEntities(): Promise<EntityLists> {
+  return invoke("library_entities");
+}
+
+export function libraryStatePage(path: string): Promise<string> {
+  return invoke("library_state_page", { path });
+}
+
+export function librarySearch(query: string, limit?: number): Promise<SearchHit[]> {
+  return invoke("library_search", { query, limit });
+}
+
+export function libraryResolveCite(
+  citeId: string,
+  linkedFacts?: string[],
+): Promise<{ note_id: string }> {
+  return invoke("library_resolve_cite", { citeId, linkedFacts });
+}
+
+export function libraryEntityFacts(entityId: string): Promise<FactLine[]> {
+  return invoke("library_entity_facts", { entityId });
+}
+
 export function configGet(): Promise<Config> {
   return invoke("config_get");
 }
