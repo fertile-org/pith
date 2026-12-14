@@ -12,6 +12,7 @@ anyhow = "1"
 coppice-connectors = { path = "../connectors" }
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "5"
+keyring = "3.6"
 fs4 = "1.1.1"
 hex = "0.4"
 rand = "0.8"

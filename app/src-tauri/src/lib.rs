@@ -3,6 +3,7 @@ mod worker;
 use crate::worker::launch_worker;
 use anyhow::{Context, Result};
 use coppice_connectors::probe::{self, ProbeEnv};
+use coppice_connectors::sign_in::{self, Readiness};
 use pith_core::ask::{Answer, Bundle};
 use pith_core::config::{Config, Provider};
 use pith_core::entities::Registry;
@@ -12,6 +13,7 @@ use pith_core::kb::Kb;
 use pith_core::library::{
     self, EntityLists, EntityRow, FactLine, LedgerDay, NoteStatus,
 };
+use pith_core::llm::secret;
 use pith_core::records::Doubt;
 use pith_core::{filer, inbox, questions, state, store};
 use serde::Serialize;
@@ -172,6 +174,21 @@ struct HitOut {
 #[derive(Serialize)]
 struct CiteOut {
     note_id: String,
+}
+
+#[derive(Serialize)]
+struct OwnerOut {
+    name: String,
+    aliases: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct ConnectorDetailOut {
+    /// `not_on_path` | `ready` | `found_not_signed_in` | `found` | `anthropic`
+    readiness: String,
+    reason: String,
+    docs_url: Option<String>,
+    sign_in_command: Option<String>,
 }
 
 fn entity_row_out(row: EntityRow) -> EntityRowOut {
@@ -382,13 +399,7 @@ fn home_dir() -> PathBuf {
         .unwrap_or_default()
 }
 
-fn probe_connector(cfg: &Config) -> ConnectorStatus {
-    let Provider::Connector { id, .. } = &cfg.provider else {
-        return ConnectorStatus::Ready;
-    };
-    let Some(desc) = coppice_connectors::get(id) else {
-        return ConnectorStatus::Unsupported;
-    };
+fn with_probe_env<R>(f: impl FnOnce(ProbeEnv<'_>) -> R) -> R {
     let home = home_dir();
     let current = std::env::var_os("PATH").unwrap_or_default();
     let path = probe::augment_path(&home, &current);
@@ -399,11 +410,105 @@ fn probe_connector(cfg: &Config) -> ConnectorStatus {
         command_override: None,
         env_lookup: &lookup,
     };
-    let report = probe::probe(desc, &env, Duration::from_secs(10));
-    match (&report.binary, report.auth_ok()) {
-        (None, _) => ConnectorStatus::NotFound,
-        (Some(_), false) => ConnectorStatus::SignedOut,
-        (Some(_), true) => ConnectorStatus::Ready,
+    f(env)
+}
+
+fn probe_connector(cfg: &Config) -> ConnectorStatus {
+    let Provider::Connector { id, .. } = &cfg.provider else {
+        return ConnectorStatus::Ready;
+    };
+    let Some(desc) = coppice_connectors::get(id) else {
+        return ConnectorStatus::Unsupported;
+    };
+    with_probe_env(|env| {
+        let report = probe::probe(desc, &env, Duration::from_secs(10));
+        match (&report.binary, report.auth_ok()) {
+            (None, _) => ConnectorStatus::NotFound,
+            (Some(_), false) => ConnectorStatus::SignedOut,
+            (Some(_), true) => ConnectorStatus::Ready,
+        }
+    })
+}
+
+fn connector_detail_for(cfg: &Config) -> ConnectorDetailOut {
+    match &cfg.provider {
+        Provider::Anthropic { .. } => {
+            let keychain = secret::anthropic_present();
+            let env = std::env::var("ANTHROPIC_API_KEY")
+                .map(|k| !k.trim().is_empty())
+                .unwrap_or(false);
+            let (readiness, reason) = if keychain {
+                (
+                    "anthropic".into(),
+                    "Anthropic API key is saved in the OS keychain.".into(),
+                )
+            } else if env {
+                (
+                    "anthropic".into(),
+                    "Using ANTHROPIC_API_KEY from the environment (no keychain key yet).".into(),
+                )
+            } else {
+                (
+                    "anthropic".into(),
+                    "No Anthropic API key: save one below, or set ANTHROPIC_API_KEY.".into(),
+                )
+            };
+            ConnectorDetailOut {
+                readiness,
+                reason,
+                docs_url: Some("https://docs.anthropic.com/en/api/getting-started".into()),
+                sign_in_command: None,
+            }
+        }
+        Provider::Connector { id, .. } => {
+            let Some(desc) = coppice_connectors::get(id) else {
+                return ConnectorDetailOut {
+                    readiness: "not_on_path".into(),
+                    reason: format!("Unsupported connector `{id}`."),
+                    docs_url: None,
+                    sign_in_command: None,
+                };
+            };
+            with_probe_env(|env| {
+                let report = probe::probe(desc, &env, Duration::from_secs(10));
+                let readiness = sign_in::assess(desc, &env, report.binary.as_deref(), Duration::from_secs(10));
+                let (label, reason) = match readiness {
+                    Readiness::NotOnPath => (
+                        "not_on_path",
+                        format!(
+                            "{} is not installed (binary `{}` not on PATH).",
+                            desc.display_name, desc.binary
+                        ),
+                    ),
+                    Readiness::FoundNotSignedIn => (
+                        "found_not_signed_in",
+                        format!("{} is installed but not signed in.", desc.display_name),
+                    ),
+                    Readiness::Ready => (
+                        "ready",
+                        format!("{} is ready.", desc.display_name),
+                    ),
+                    Readiness::Found => (
+                        "found",
+                        format!(
+                            "{} was found; sign-in was not verified with a free check.",
+                            desc.display_name
+                        ),
+                    ),
+                };
+                let docs = desc.install.docs_url;
+                ConnectorDetailOut {
+                    readiness: label.into(),
+                    reason,
+                    docs_url: if docs.is_empty() {
+                        None
+                    } else {
+                        Some(docs.into())
+                    },
+                    sign_in_command: desc.install.sign_in_command.map(str::to_string),
+                }
+            })
+        }
     }
 }
 
@@ -838,7 +943,80 @@ async fn config_save(app: AppHandle, state: State<'_, AppState>, config: Config)
     if let Err(err) = apply_capture_hotkey(&app, state.inner(), &hotkey) {
         let _ = app.emit("hotkey-error", hotkey_failure_message(&hotkey, &err));
     }
+    kick_probe(Arc::clone(&state.inner));
+    emit_status(&app, &state.inner);
     Ok(())
+}
+
+#[tauri::command]
+async fn connector_status() -> Result<ConnectorDetailOut, String> {
+    block(|| {
+        let cfg = Config::load_from(&Config::path())?;
+        Ok(connector_detail_for(&cfg))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn api_key_set(provider: String, key: String) -> Result<(), String> {
+    block(move || {
+        if provider != "anthropic" {
+            anyhow::bail!("unsupported provider `{provider}`");
+        }
+        secret::set_anthropic(&key)?;
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn api_key_clear(provider: String) -> Result<(), String> {
+    block(move || {
+        if provider != "anthropic" {
+            anyhow::bail!("unsupported provider `{provider}`");
+        }
+        secret::clear_anthropic()?;
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn api_key_present(provider: String) -> Result<bool, String> {
+    block(move || {
+        if provider != "anthropic" {
+            anyhow::bail!("unsupported provider `{provider}`");
+        }
+        Ok(secret::anthropic_present())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn owner_get(state: State<'_, AppState>) -> Result<OwnerOut, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        let info = kb.owner_info()?;
+        Ok(OwnerOut {
+            name: info.name,
+            aliases: info.aliases,
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn owner_add_aliases(state: State<'_, AppState>, aliases: Vec<String>) -> Result<OwnerOut, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        kb.add_owner_aliases(&aliases)?;
+        let info = kb.owner_info()?;
+        Ok(OwnerOut {
+            name: info.name,
+            aliases: info.aliases,
+        })
+    })
+    .await
 }
 
 #[tauri::command]
@@ -929,6 +1107,12 @@ pub fn run() {
             library_entity_facts,
             config_get,
             config_save,
+            connector_status,
+            api_key_set,
+            api_key_clear,
+            api_key_present,
+            owner_get,
+            owner_add_aliases,
             capture_show,
             capture_hide,
         ])

@@ -1,8 +1,13 @@
 //! Per-machine configuration.
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+
+/// Sensible Anthropic Messages API default when the user picks Anthropic.
+pub const DEFAULT_ANTHROPIC_MODEL: &str = "claude-sonnet-4-20250514";
+
+const BATCH_WINDOW_MAX_SECS: u64 = 86_400;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -68,7 +73,37 @@ impl Config {
         toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
     }
 
+    /// Reject values that would break ask/filing or the capture hotkey.
+    pub fn validate(&self) -> Result<()> {
+        if self.batch_window_secs < 1 || self.batch_window_secs > BATCH_WINDOW_MAX_SECS {
+            bail!(
+                "batch_window_secs must be between 1 and {BATCH_WINDOW_MAX_SECS} (got {})",
+                self.batch_window_secs
+            );
+        }
+        if self.batch_max < 1 {
+            bail!("batch_max must be at least 1 (got {})", self.batch_max);
+        }
+        if self.capture_hotkey.trim().is_empty() {
+            bail!("capture_hotkey must not be empty");
+        }
+        match &self.provider {
+            Provider::Connector { id, .. } => {
+                if id != coppice_connectors::CLAUDE_CODE {
+                    bail!("unsupported connector `{id}`: only claude-code is supported");
+                }
+            }
+            Provider::Anthropic { model } => {
+                if model.trim().is_empty() {
+                    bail!("Anthropic model must not be empty");
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn save_to(&self, path: &Path) -> Result<()> {
+        self.validate()?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
