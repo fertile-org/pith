@@ -1,0 +1,468 @@
+mod worker;
+
+use crate::worker::launch_worker;
+use anyhow::{Context, Result};
+use coppice_connectors::probe::{self, ProbeEnv};
+use pith_core::ask::{Answer, Bundle};
+use pith_core::config::{Config, Provider};
+use pith_core::entities::Registry;
+use pith_core::ids::{BatchId, EntityId, FactId};
+use pith_core::kb::Kb;
+use pith_core::records::Doubt;
+use pith_core::{filer, inbox, questions, state, store};
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tauri::{AppHandle, Emitter, State};
+
+#[derive(Clone)]
+struct AppState {
+    inner: Arc<Mutex<Inner>>,
+}
+
+struct Inner {
+    kb: Option<Kb>,
+    worker_attempted: bool,
+    worker_running: bool,
+    worker_error: Option<String>,
+    connector: ConnectorStatus,
+    probe_inflight: bool,
+    last: StatusPayload,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ConnectorStatus {
+    Ready,
+    NotFound,
+    SignedOut,
+    Unsupported,
+}
+
+#[derive(Clone, Serialize)]
+struct StatusPayload {
+    queue_len: usize,
+    failed_count: usize,
+    open_questions: usize,
+    connector: ConnectorStatus,
+    worker_running: bool,
+    worker_error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct KbInfo {
+    root: String,
+    device: String,
+}
+
+#[derive(Serialize)]
+struct NoteOut {
+    id: String,
+}
+
+#[derive(Serialize)]
+struct BatchOut {
+    batch: String,
+}
+
+#[derive(Serialize)]
+struct AskOut {
+    answer: Answer,
+    bundle: Bundle,
+}
+
+#[derive(Serialize)]
+struct OptionOut {
+    label: String,
+}
+
+#[derive(Serialize)]
+struct QuestionOut {
+    id: String,
+    kind: Doubt,
+    prompt: String,
+    entity: Option<EntityId>,
+    name: Option<String>,
+    facts: Vec<FactId>,
+    options: Vec<OptionOut>,
+}
+
+impl AppState {
+    fn new() -> Self {
+        let last = StatusPayload {
+            queue_len: 0,
+            failed_count: 0,
+            open_questions: 0,
+            connector: ConnectorStatus::NotFound,
+            worker_running: false,
+            worker_error: None,
+        };
+        Self {
+            inner: Arc::new(Mutex::new(Inner {
+                kb: None,
+                worker_attempted: false,
+                worker_running: false,
+                worker_error: None,
+                connector: ConnectorStatus::NotFound,
+                probe_inflight: false,
+                last,
+            })),
+        }
+    }
+}
+
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_default()
+}
+
+fn probe_connector(cfg: &Config) -> ConnectorStatus {
+    let Provider::Connector { id, .. } = &cfg.provider else {
+        return ConnectorStatus::Ready;
+    };
+    let Some(desc) = coppice_connectors::get(id) else {
+        return ConnectorStatus::Unsupported;
+    };
+    let home = home_dir();
+    let current = std::env::var_os("PATH").unwrap_or_default();
+    let path = probe::augment_path(&home, &current);
+    let lookup = |key: &str| std::env::var(key).ok();
+    let env = ProbeEnv {
+        home: &home,
+        path: &path,
+        command_override: None,
+        env_lookup: &lookup,
+    };
+    let report = probe::probe(desc, &env, Duration::from_secs(10));
+    match (&report.binary, report.auth_ok()) {
+        (None, _) => ConnectorStatus::NotFound,
+        (Some(_), false) => ConnectorStatus::SignedOut,
+        (Some(_), true) => ConnectorStatus::Ready,
+    }
+}
+
+fn read_counts(kb: &Kb) -> Result<(usize, usize, usize)> {
+    let notes = inbox::read_all(kb)?;
+    let knowledge = store::load(kb)?;
+    let pending = filer::pending(kb, &knowledge, &notes);
+    let failed = filer::failed_reasons(&knowledge, &pending);
+    let registry = Registry::from_knowledge(&knowledge);
+    let computed = state::compute(&knowledge, &notes, &registry);
+    let open = questions::derive(&knowledge, &registry, &computed).len();
+    Ok((pending.len(), failed.len(), open))
+}
+
+/// Disk failure keeps the previous payload. Counts are the same ones `pith status` prints.
+fn snapshot(inner: &Arc<Mutex<Inner>>) -> StatusPayload {
+    let kb = inner.lock().expect("state").kb.clone();
+    let counts = kb.as_ref().and_then(|kb| read_counts(kb).ok());
+    let mut guard = inner.lock().expect("state");
+    if let Some((queue_len, failed_count, open_questions)) = counts {
+        guard.last = StatusPayload {
+            queue_len,
+            failed_count,
+            open_questions,
+            connector: guard.connector,
+            worker_running: guard.worker_running,
+            worker_error: guard.worker_error.clone(),
+        };
+    }
+    guard.last.clone()
+}
+
+fn emit_status(app: &AppHandle, inner: &Arc<Mutex<Inner>>) {
+    if inner.lock().expect("state").kb.is_none() {
+        return;
+    }
+    let _ = app.emit("status", snapshot(inner));
+}
+
+fn kick_probe(inner: Arc<Mutex<Inner>>) {
+    {
+        let mut guard = inner.lock().expect("state");
+        if guard.kb.is_none() || guard.probe_inflight {
+            return;
+        }
+        guard.probe_inflight = true;
+    }
+    std::thread::spawn(move || {
+        let next = Config::load_from(&Config::path()).ok().map(|cfg| probe_connector(&cfg));
+        let mut guard = inner.lock().expect("state");
+        if let Some(status) = next {
+            guard.connector = status;
+            guard.last.connector = status;
+        }
+        guard.probe_inflight = false;
+    });
+}
+
+fn ensure_worker(inner: &Arc<Mutex<Inner>>, kb: &Kb) {
+    {
+        let mut guard = inner.lock().expect("state");
+        if guard.worker_attempted {
+            return;
+        }
+        guard.worker_attempted = true;
+    }
+    let (running, error) = launch_worker(kb);
+    if let Some(message) = &error {
+        eprintln!("pith worker: {message}");
+    }
+    let mut guard = inner.lock().expect("state");
+    guard.worker_running = running;
+    guard.worker_error = error.clone();
+    guard.last.worker_running = running;
+    guard.last.worker_error = error;
+}
+
+fn save_kb_path(root: &Path) -> Result<()> {
+    let path = Config::path();
+    let mut cfg = Config::load_from(&path)?;
+    cfg.kb_path = Some(root.to_path_buf());
+    cfg.save_to(&path)
+}
+
+fn open_kb(state: &AppState) -> Result<Kb, String> {
+    state
+        .inner
+        .lock()
+        .map_err(|_| "state lock poisoned".to_string())?
+        .kb
+        .clone()
+        .ok_or_else(|| "no knowledge base is open".to_string())
+}
+
+async fn block<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T, String> {
+    match tauri::async_runtime::spawn_blocking(work).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(err)) => Err(format!("{err:#}")),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+async fn opened(state: &AppState, app: &AppHandle, kb: Kb) -> Result<KbInfo, String> {
+    let root = kb.root.clone();
+    let device = kb.device.clone();
+    block(move || save_kb_path(&root)).await?;
+    {
+        let mut guard = state.inner.lock().map_err(|_| "state lock poisoned".to_string())?;
+        guard.kb = Some(kb.clone());
+    }
+    let inner = Arc::clone(&state.inner);
+    let worker_kb = kb.clone();
+    block(move || {
+        ensure_worker(&inner, &worker_kb);
+        Ok(())
+    })
+    .await?;
+    kick_probe(Arc::clone(&state.inner));
+    emit_status(app, &state.inner);
+    Ok(KbInfo { root: kb.root.display().to_string(), device })
+}
+
+#[tauri::command]
+async fn kb_init(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    path: String,
+    owner: String,
+    aliases: Vec<String>,
+) -> Result<KbInfo, String> {
+    let kb = block(move || Kb::init(Path::new(&path), &owner, &aliases)).await?;
+    opened(&state, &app, kb).await
+}
+
+#[tauri::command]
+async fn kb_open(state: State<'_, AppState>, app: AppHandle, path: String) -> Result<KbInfo, String> {
+    let kb = block(move || Kb::open(Path::new(&path))).await?;
+    opened(&state, &app, kb).await
+}
+
+#[tauri::command]
+async fn note_add(state: State<'_, AppState>, text: String) -> Result<NoteOut, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        let note = inbox::append(&kb, &text, chrono::Local::now().fixed_offset())?;
+        Ok(NoteOut { id: note.id.to_string() })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn status(state: State<'_, AppState>) -> Result<StatusPayload, String> {
+    let inner = Arc::clone(&state.inner);
+    block(move || Ok(snapshot(&inner))).await
+}
+
+#[tauri::command]
+async fn ask(state: State<'_, AppState>, question: String) -> Result<AskOut, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        let cfg = Config::load_from(&Config::path())?;
+        let model = pith_core::llm::model_from_config(&cfg)?;
+        let (answer, bundle) = pith_core::ask::ask(
+            &kb,
+            model.as_ref(),
+            &cfg,
+            &question,
+            chrono::Local::now().fixed_offset(),
+        )?;
+        Ok(AskOut { answer, bundle })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn questions_list(state: State<'_, AppState>) -> Result<Vec<QuestionOut>, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        let notes = inbox::read_all(&kb)?;
+        let knowledge = store::load(&kb)?;
+        let registry = Registry::from_knowledge(&knowledge);
+        let computed = state::compute(&knowledge, &notes, &registry);
+        let listed = questions::derive(&knowledge, &registry, &computed);
+        let out = listed
+            .into_iter()
+            .map(|question| QuestionOut {
+                id: question.id,
+                kind: question.kind,
+                prompt: question.prompt,
+                entity: question.entity,
+                name: question.name,
+                facts: question.facts,
+                options: question
+                    .options
+                    .iter()
+                    .map(|option| OptionOut { label: option.label(&registry) })
+                    .collect(),
+            })
+            .collect();
+        Ok(out)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn questions_answer(
+    state: State<'_, AppState>,
+    question_id: String,
+    option_index: usize,
+) -> Result<BatchOut, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        let notes = inbox::read_all(&kb)?;
+        let knowledge = store::load(&kb)?;
+        let registry = Registry::from_knowledge(&knowledge);
+        let computed = state::compute(&knowledge, &notes, &registry);
+        let listed = questions::derive(&knowledge, &registry, &computed);
+        let question = listed
+            .iter()
+            .find(|question| question.id == question_id)
+            .context("that question is gone; reload the list")?;
+        let choice = question
+            .options
+            .get(option_index)
+            .context("that option is gone; reload the list")?;
+        let batch = questions::answer(&kb, question, choice, chrono::Local::now().fixed_offset())?;
+        Ok(BatchOut { batch: batch.to_string() })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn fact_retract(state: State<'_, AppState>, fact_id: String) -> Result<BatchOut, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        let batch = questions::retract(&kb, &FactId::new(fact_id), chrono::Local::now().fixed_offset())?;
+        Ok(BatchOut { batch: batch.to_string() })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn fact_replace(
+    state: State<'_, AppState>,
+    fact_id: String,
+    field: String,
+    value: String,
+) -> Result<BatchOut, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        let batch = questions::replace_field(
+            &kb,
+            &FactId::new(fact_id),
+            &field,
+            &value,
+            chrono::Local::now().fixed_offset(),
+        )?;
+        Ok(BatchOut { batch: batch.to_string() })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn undo_batch(state: State<'_, AppState>, batch_id: String) -> Result<BatchOut, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        let batch = questions::undo_batch(&kb, &BatchId::new(batch_id), chrono::Local::now().fixed_offset())?;
+        Ok(BatchOut { batch: batch.to_string() })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn config_get() -> Result<Config, String> {
+    block(|| Config::load_from(&Config::path())).await
+}
+
+#[tauri::command]
+async fn config_save(config: Config) -> Result<(), String> {
+    block(move || config.save_to(&Config::path())).await
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let state = AppState::new();
+    let tick_state = Arc::clone(&state.inner);
+    let probe_state = Arc::clone(&state.inner);
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(state)
+        .setup(move |app| {
+            let handle = app.handle().clone();
+            let inner = tick_state;
+            std::thread::spawn(move || {
+                loop {
+                    std::thread::sleep(Duration::from_secs(2));
+                    emit_status(&handle, &inner);
+                }
+            });
+            let inner = probe_state;
+            std::thread::spawn(move || {
+                loop {
+                    std::thread::sleep(Duration::from_secs(60));
+                    kick_probe(Arc::clone(&inner));
+                }
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            kb_init,
+            kb_open,
+            note_add,
+            status,
+            ask,
+            questions_list,
+            questions_answer,
+            fact_retract,
+            fact_replace,
+            undo_batch,
+            config_get,
+            config_save,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running pith");
+}

@@ -1,0 +1,25 @@
+[package]
+name = "pith-app"
+version = "0.1.0"
+description = "Pith desktop shell"
+edition = "2021"
+license.workspace = true
+
+[lib]
+name = "pith_app"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.8.1", features = [] }
+
+[dependencies]
+anyhow = "1"
+chrono = "0.4"
+coppice-connectors = { path = "../../connectors" }
+pith-core = { path = "../../core" }
+serde = { version = "1", features = ["derive"] }
+tauri = { version = "2.13.1", features = [] }
+tauri-plugin-dialog = "2.9.0"
+
+[dev-dependencies]
+tempfile = "3"
