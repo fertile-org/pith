@@ -1,15 +1,23 @@
 //! A knowledge base folder: layout, device id, init/open.
 
-use crate::text::nfc;
+use crate::text::{fold, nfc};
 use crate::ids::{new_batch_id, new_device_id};
 use anyhow::{bail, Context, Result};
-use crate::entities::{EntityKind, EntityOp, EntityRecord};
+use crate::entities::{EntityKind, EntityOp, EntityRecord, Registry};
 use crate::ids::EntityId;
 use crate::records::Status;
 use crate::store;
 use chrono::{Local, Timelike};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// Canonical owner (`person/me`) as shown in Settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnerInfo {
+    pub name: String,
+    pub aliases: Vec<String>,
+}
 
 const AGENTS_TEMPLATE: &str = include_str!("../templates/AGENTS.md");
 
@@ -84,6 +92,56 @@ impl Kb {
     }
     pub fn pith_dir(&self) -> PathBuf {
         self.root.join(".pith")
+    }
+
+    /// Read-only owner name + aliases from the knowledge store.
+    pub fn owner_info(&self) -> Result<OwnerInfo> {
+        let knowledge = store::load(self)?;
+        let reg = Registry::from_knowledge(&knowledge);
+        let me = EntityId::new("person/me");
+        let Some(ent) = reg.get(&me) else {
+            bail!("owner person/me is missing from this knowledge base");
+        };
+        Ok(OwnerInfo {
+            name: ent.name.clone(),
+            aliases: ent.aliases.clone(),
+        })
+    }
+
+    /// Append new aliases for `person/me` (trim, NFC, skip empties/dupes). Name stays read-only.
+    pub fn add_owner_aliases(&self, aliases: &[String]) -> Result<usize> {
+        let info = self.owner_info()?;
+        let mut seen: HashSet<String> = std::iter::once(fold(&info.name))
+            .chain(info.aliases.iter().map(|a| fold(a)))
+            .collect();
+        let batch = new_batch_id();
+        let at = Local::now().fixed_offset().with_nanosecond(0).expect("zero nanos");
+        let me = EntityId::new("person/me");
+        let mut entities = Vec::new();
+        for raw in aliases {
+            let alias = nfc(raw.trim());
+            if alias.is_empty() {
+                continue;
+            }
+            let key = fold(&alias);
+            if !seen.insert(key) {
+                continue;
+            }
+            entities.push(EntityRecord {
+                batch: batch.clone(),
+                op: EntityOp::Alias {
+                    id: me.clone(),
+                    alias,
+                },
+                status: Status::Confirmed,
+                at,
+            });
+        }
+        if entities.is_empty() {
+            return Ok(0);
+        }
+        store::append_batch(self, &batch, &[], &entities, &[], at)?;
+        Ok(entities.len())
     }
 
     fn write_owner(&self, owner: &str, aliases: &[String]) -> Result<()> {

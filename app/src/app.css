@@ -491,3 +491,61 @@ html.capture-window body {
 @media (max-width: 900px) {
   .library-preview { max-width: none; border-left: 0; border-top: 1px solid var(--line); }
 }
+
+.settings { max-width: 720px; }
+.settings-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line-soft);
+}
+.settings-section:first-of-type { border-top: 0; padding-top: 0; }
+.settings-section h2 { font-size: 16px; font-weight: 600; }
+.settings label { display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
+.settings .check {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+}
+.settings .check input { width: 18px; height: 18px; accent-color: var(--accent); }
+.settings .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.settings-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 16px;
+}
+.settings-card > div { flex: 1 1 240px; min-width: 0; }
+.settings-ok { color: var(--success); }
+.help {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--warn-line);
+  border-radius: 8px;
+  background: var(--warn-soft);
+  font-size: 12px;
+  color: var(--muted);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.help-ok {
+  border-color: var(--line);
+  background: var(--success-soft);
+  color: var(--success);
+}
+.cmd {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 8px 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-sunk);
+  font-family: var(--mono);
+  font-size: 13px;
+}
+.cmd code { flex: 1; min-width: 0; overflow-x: auto; }

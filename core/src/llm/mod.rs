@@ -3,6 +3,7 @@
 pub mod anthropic;
 pub mod claude_code;
 pub mod replay;
+pub mod secret;
 
 use crate::config::{Config, Provider};
 use anyhow::{bail, Result};
@@ -78,8 +79,7 @@ pub fn model_from_config(cfg: &Config) -> Result<Box<dyn Model>> {
         }
         Provider::Connector { id, .. } => bail!("unsupported connector `{id}`: only claude-code is supported"),
         Provider::Anthropic { model } => {
-            let key = std::env::var("ANTHROPIC_API_KEY")
-                .map_err(|_| anyhow::anyhow!("ANTHROPIC_API_KEY is not set"))?;
+            let key = secret::anthropic_api_key()?;
             Ok(Box::new(anthropic::Anthropic::new(key, model.clone())))
         }
     }

@@ -8,6 +8,7 @@
   import Questions from "./lib/Questions.svelte";
   import Changes from "./lib/Changes.svelte";
   import Library from "./lib/Library.svelte";
+  import Settings from "./lib/Settings.svelte";
   import {
     captureShow,
     configGet,
@@ -48,8 +49,6 @@
     worker_running: false,
     worker_error: null,
   });
-
-  const title = $derived(NAV.find((item) => item[0] === route)?.[1] ?? "Ask");
 
   function applyHash() {
     const raw = location.hash.replace(/^#/, "");
@@ -238,9 +237,7 @@
         {:else if route === "library"}
           <Library focusNoteId={libraryNoteId} />
         {:else}
-          <main class="main">
-            <h1>{title}</h1>
-          </main>
+          <Settings onKbPath={(path) => (kbPath = path)} />
         {/if}
       </div>
     {/if}

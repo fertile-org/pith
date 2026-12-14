@@ -246,3 +246,39 @@ export function configGet(): Promise<Config> {
 export function configSave(config: Config): Promise<void> {
   return invoke("config_save", { config });
 }
+
+export type ConnectorDetail = {
+  readiness: "not_on_path" | "ready" | "found_not_signed_in" | "found" | "anthropic" | string;
+  reason: string;
+  docs_url: string | null;
+  sign_in_command: string | null;
+};
+
+export type OwnerInfo = {
+  name: string;
+  aliases: string[];
+};
+
+export function connectorStatus(): Promise<ConnectorDetail> {
+  return invoke("connector_status");
+}
+
+export function apiKeySet(provider: "anthropic", key: string): Promise<void> {
+  return invoke("api_key_set", { provider, key });
+}
+
+export function apiKeyClear(provider: "anthropic"): Promise<void> {
+  return invoke("api_key_clear", { provider });
+}
+
+export function apiKeyPresent(provider: "anthropic"): Promise<boolean> {
+  return invoke("api_key_present", { provider });
+}
+
+export function ownerGet(): Promise<OwnerInfo> {
+  return invoke("owner_get");
+}
+
+export function ownerAddAliases(aliases: string[]): Promise<OwnerInfo> {
+  return invoke("owner_add_aliases", { aliases });
+}
