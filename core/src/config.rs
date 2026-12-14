@@ -23,6 +23,11 @@ impl Default for Provider {
     }
 }
 
+fn default_capture_hotkey() -> String {
+    // Accelerator form accepted by tauri-plugin-global-shortcut / global-hotkey (e.g. Ctrl+Alt+Space).
+    "Ctrl+Alt+Space".into()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -32,6 +37,8 @@ pub struct Config {
     pub batch_max: usize,
     pub day_first: bool,
     pub bundle_budget_tokens: usize,
+    #[serde(default = "default_capture_hotkey")]
+    pub capture_hotkey: String,
 }
 
 impl Default for Config {
@@ -43,6 +50,7 @@ impl Default for Config {
             batch_max: 10,
             day_first: true,
             bundle_budget_tokens: 30_000,
+            capture_hotkey: default_capture_hotkey(),
         }
     }
 }
