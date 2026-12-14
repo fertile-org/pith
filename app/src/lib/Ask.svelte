@@ -3,6 +3,7 @@
     ask,
     factReplace,
     factRetract,
+    libraryResolveCite,
     questionsAnswer,
     questionsList,
     type Answer,
@@ -23,6 +24,7 @@
     resolveFactId,
     type AnswerView,
   } from "./answerView";
+  import { clientNoteIdFromCite, linkedFactsForCite } from "./libraryHelpers";
 
   type Props = { connector: Connector };
   let { connector }: Props = $props();
@@ -194,10 +196,22 @@
     }
   }
 
-  function openSource(citeId: string) {
-    if (!active?.bundle) return;
-    sourceItem = findBundleItem(citeId, active.bundle);
+  async function openSource(citeId: string) {
     wrongFor = null;
+    actionError = "";
+    const bundle = active?.bundle ?? null;
+    if (bundle) {
+      sourceItem = findBundleItem(citeId, bundle);
+    }
+    const local = clientNoteIdFromCite(citeId, bundle);
+    try {
+      const noteId =
+        local ??
+        (await libraryResolveCite(citeId, linkedFactsForCite(citeId, bundle))).note_id;
+      location.hash = `#library?note=${encodeURIComponent(noteId)}`;
+    } catch (err) {
+      actionError = message(err);
+    }
   }
 
   function factForClaim(claimIndex: number): string | null {
@@ -469,7 +483,7 @@
                       {cellDisplay(row.cells[col.key] ?? null)}
                       {#if col === view.columns[0]}
                         {#each row.citeIds as cite (cite)}
-                          <button class="cite" type="button" onclick={() => openSource(cite)}>{cite}</button>
+                          <button class="cite" type="button" onclick={() => void openSource(cite)}>{cite}</button>
                         {/each}
                       {/if}
                     </td>
@@ -495,7 +509,7 @@
                     {/if}
                   {/each}
                   {#each row.citeIds as cite (cite)}
-                    <button class="cite" type="button" onclick={() => openSource(cite)}>{cite}</button>
+                    <button class="cite" type="button" onclick={() => void openSource(cite)}>{cite}</button>
                   {/each}
                 </div>
               {/each}
@@ -512,7 +526,7 @@
             <div class="claim {p.warnUnconfirmed ? 'unconfirmed' : ''} {p.struck ? 'unsupported' : ''}">
               <span class="t">{p.text}</span>
               {#each p.citeIds as cite (cite)}
-                <button class="cite" type="button" onclick={() => openSource(cite)}>{cite}</button>
+                <button class="cite" type="button" onclick={() => void openSource(cite)}>{cite}</button>
               {/each}
               {#if p.warnUnconfirmed}
                 <span class="chip chip-warn">unconfirmed</span>
@@ -559,7 +573,7 @@
                     </div>
                   {/if}
                   {#each p.citeIds as cite (cite)}
-                    <button class="btn btn-sm" type="button" onclick={() => openSource(cite)}>Open source</button>
+                    <button class="btn btn-sm" type="button" onclick={() => void openSource(cite)}>Open source</button>
                   {/each}
                 </div>
               {/if}

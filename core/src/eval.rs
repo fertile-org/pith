@@ -149,7 +149,7 @@ fn read_jsonl<T: for<'a> Deserialize<'a>>(path: &Path) -> Result<Vec<T>> {
 }
 
 /// A stable seed from the case folder name.
-fn seed_for(case: &Path) -> u64 {
+pub fn seed_for(case: &Path) -> u64 {
     let name = case.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let h = Sha256::digest(name.as_bytes());
     u64::from_be_bytes(h[..8].try_into().expect("8 bytes"))

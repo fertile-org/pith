@@ -79,7 +79,7 @@ fn mark(confirmed: bool) -> &'static str {
     }
 }
 
-fn slug(id: &EntityId) -> String {
+pub fn slug(id: &EntityId) -> String {
     let s = id.as_str();
     let tail = s.split_once('/').map_or(s, |(_, t)| t);
     tail.chars()
@@ -102,6 +102,42 @@ fn slugs(ids: impl Iterator<Item = EntityId>) -> BTreeMap<EntityId, String> {
         out.insert(id, s);
     }
     out
+}
+
+fn people_page_slugs(state: &State, reg: &Registry) -> BTreeMap<EntityId, String> {
+    let mut by_entity: BTreeSet<EntityId> = BTreeSet::new();
+    for f in state.facts.values() {
+        for e in f.body.entities() {
+            by_entity.insert(reg.get(&e).map_or_else(|| e.clone(), |x| x.id.clone()));
+        }
+        if let Some(s) = &f.speaker {
+            by_entity.insert(reg.get(s).map_or_else(|| s.clone(), |x| x.id.clone()));
+        }
+    }
+    slugs(
+        reg.all()
+            .filter(|e| e.kind == EntityKind::Person)
+            .map(|e| e.id.clone())
+            .filter(|id| by_entity.contains(id) || state.items.values().any(|i| i.owner.as_ref() == Some(id))),
+    )
+}
+
+fn item_page_slugs(state: &State) -> BTreeMap<EntityId, String> {
+    slugs(state.items.keys().cloned())
+}
+
+/// Path relative to the KB root for a generated person/item page, when views would write one.
+/// Projects have no state pages today — returns `None`.
+pub fn entity_state_path(id: &EntityId, kind: EntityKind, state: &State, reg: &Registry) -> Option<String> {
+    match kind {
+        EntityKind::Project => None,
+        EntityKind::Person => people_page_slugs(state, reg)
+            .get(id)
+            .map(|s| format!("state/people/{s}.md")),
+        EntityKind::Item => item_page_slugs(state)
+            .get(id)
+            .map(|s| format!("state/items/{s}.md")),
+    }
 }
 
 fn when_str(w: &When) -> String {
@@ -140,12 +176,7 @@ fn render(state: &State, reg: &Registry, notes: &[Note]) -> BTreeMap<String, Str
     }
 
     // People.
-    let people = slugs(
-        reg.all()
-            .filter(|e| e.kind == EntityKind::Person)
-            .map(|e| e.id.clone())
-            .filter(|id| by_entity.contains_key(id) || state.items.values().any(|i| i.owner.as_ref() == Some(id))),
-    );
+    let people = people_page_slugs(state, reg);
     for (id, s) in &people {
         let mut out = doc(&cx.name(id));
         out.push_str("\n## Current items\n\n");
@@ -168,7 +199,7 @@ fn render(state: &State, reg: &Registry, notes: &[Note]) -> BTreeMap<String, Str
     }
 
     // Items.
-    let items = slugs(state.items.keys().cloned());
+    let items = item_page_slugs(state);
     for (id, s) in &items {
         let st = &state.items[id];
         let mut out = doc(&cx.name(id));
