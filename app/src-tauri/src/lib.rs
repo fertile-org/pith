@@ -39,6 +39,8 @@ struct Inner {
     worker_error: Option<String>,
     connector: ConnectorStatus,
     probe_inflight: bool,
+    /// Another kick arrived while a probe was running; run again when it finishes.
+    probe_queued: bool,
     last: StatusPayload,
     /// Currently registered capture accelerator (plugin form), if any.
     registered_hotkey: Option<String>,
@@ -271,6 +273,7 @@ impl AppState {
                 worker_error: None,
                 connector: ConnectorStatus::NotFound,
                 probe_inflight: false,
+                probe_queued: false,
                 last,
                 registered_hotkey: None,
             })),
@@ -420,12 +423,13 @@ fn probe_connector(cfg: &Config) -> ConnectorStatus {
     let Some(desc) = coppice_connectors::get(id) else {
         return ConnectorStatus::Unsupported;
     };
+    // Same readiness evidence as Settings (`sign_in::assess`), not coarse auth_ok.
     with_probe_env(|env| {
         let report = probe::probe(desc, &env, Duration::from_secs(10));
-        match (&report.binary, report.auth_ok()) {
-            (None, _) => ConnectorStatus::NotFound,
-            (Some(_), false) => ConnectorStatus::SignedOut,
-            (Some(_), true) => ConnectorStatus::Ready,
+        match sign_in::assess(desc, &env, report.binary.as_deref(), Duration::from_secs(10)) {
+            Readiness::NotOnPath => ConnectorStatus::NotFound,
+            Readiness::FoundNotSignedIn => ConnectorStatus::SignedOut,
+            Readiness::Ready | Readiness::Found => ConnectorStatus::Ready,
         }
     })
 }
@@ -548,23 +552,48 @@ fn emit_status(app: &AppHandle, inner: &Arc<Mutex<Inner>>) {
     let _ = app.emit("status", snapshot(inner));
 }
 
-fn kick_probe(inner: Arc<Mutex<Inner>>) {
+fn kick_probe(app: AppHandle, inner: Arc<Mutex<Inner>>) {
     {
         let mut guard = inner.lock().expect("state");
-        if guard.kb.is_none() || guard.probe_inflight {
+        if guard.kb.is_none() {
+            return;
+        }
+        if guard.probe_inflight {
+            guard.probe_queued = true;
             return;
         }
         guard.probe_inflight = true;
+        guard.probe_queued = false;
     }
     std::thread::spawn(move || {
-        let next = Config::load_from(&Config::path()).ok().map(|cfg| probe_connector(&cfg));
-        let mut guard = inner.lock().expect("state");
-        if let Some(status) = next {
-            guard.connector = status;
-            guard.last.connector = status;
+        loop {
+            let next = Config::load_from(&Config::path())
+                .ok()
+                .map(|cfg| probe_connector(&cfg));
+            let again = {
+                let mut guard = inner.lock().expect("state");
+                if let Some(status) = next {
+                    guard.connector = status;
+                    guard.last.connector = status;
+                }
+                let queued = std::mem::take(&mut guard.probe_queued);
+                if !queued {
+                    guard.probe_inflight = false;
+                }
+                queued
+            };
+            emit_status(&app, &inner);
+            if !again {
+                break;
+            }
         }
-        guard.probe_inflight = false;
     });
+}
+
+fn set_connector_status(inner: &Arc<Mutex<Inner>>, status: ConnectorStatus) {
+    let mut guard = inner.lock().expect("state");
+    guard.connector = status;
+    guard.last.connector = status;
 }
 
 fn ensure_worker(inner: &Arc<Mutex<Inner>>, kb: &Kb) {
@@ -626,7 +655,7 @@ async fn opened(state: &AppState, app: &AppHandle, kb: Kb) -> Result<KbInfo, Str
         Ok(())
     })
     .await?;
-    kick_probe(Arc::clone(&state.inner));
+    kick_probe(app.clone(), Arc::clone(&state.inner));
     emit_status(app, &state.inner);
     Ok(KbInfo { root: kb.root.display().to_string(), device })
 }
@@ -939,12 +968,18 @@ async fn config_get() -> Result<Config, String> {
 #[tauri::command]
 async fn config_save(app: AppHandle, state: State<'_, AppState>, config: Config) -> Result<(), String> {
     let hotkey = config.capture_hotkey.clone();
+    let anthropic = matches!(config.provider, Provider::Anthropic { .. });
     block(move || config.save_to(&Config::path())).await?;
     if let Err(err) = apply_capture_hotkey(&app, state.inner(), &hotkey) {
         let _ = app.emit("hotkey-error", hotkey_failure_message(&hotkey, &err));
     }
-    kick_probe(Arc::clone(&state.inner));
-    emit_status(&app, &state.inner);
+    // Anthropic does not need a CLI probe — unblock Ask/chip immediately.
+    if anthropic {
+        set_connector_status(&state.inner, ConnectorStatus::Ready);
+        emit_status(&app, &state.inner);
+    }
+    // Connector path: probe finishes then emits (do not emit stale pre-probe status).
+    kick_probe(app.clone(), Arc::clone(&state.inner));
     Ok(())
 }
 
@@ -1067,11 +1102,12 @@ pub fn run() {
                     emit_status(&handle, &inner);
                 }
             });
+            let probe_handle = app.handle().clone();
             let inner = probe_state;
             std::thread::spawn(move || {
                 loop {
                     std::thread::sleep(Duration::from_secs(60));
-                    kick_probe(Arc::clone(&inner));
+                    kick_probe(probe_handle.clone(), Arc::clone(&inner));
                 }
             });
             Ok(())
