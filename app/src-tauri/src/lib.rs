@@ -147,6 +147,16 @@ fn hotkey_failure_message(hotkey: &str, err: &str) -> String {
     )
 }
 
+fn register_capture_shortcut(app: &AppHandle, hotkey: &str) -> Result<(), String> {
+    app.global_shortcut()
+        .on_shortcut(hotkey, |app, _shortcut, event| {
+            if event.state == ShortcutState::Pressed {
+                show_capture(app);
+            }
+        })
+        .map_err(|err| err.to_string())
+}
+
 fn apply_capture_hotkey(app: &AppHandle, state: &AppState, hotkey: &str) -> Result<(), String> {
     let previous = state
         .inner
@@ -167,13 +177,19 @@ fn apply_capture_hotkey(app: &AppHandle, state: &AppState, hotkey: &str) -> Resu
             .map_err(|_| "state lock poisoned".to_string())?;
         guard.registered_hotkey = None;
     }
-    app.global_shortcut()
-        .on_shortcut(hotkey, |app, _shortcut, event| {
-            if event.state == ShortcutState::Pressed {
-                show_capture(app);
+    if let Err(err) = register_capture_shortcut(app, hotkey) {
+        // Restore the previous accelerator so a bad UI 6 edit does not leave capture dead.
+        if let Some(old) = previous {
+            if register_capture_shortcut(app, &old).is_ok() {
+                state
+                    .inner
+                    .lock()
+                    .map_err(|_| "state lock poisoned".to_string())?
+                    .registered_hotkey = Some(old);
             }
-        })
-        .map_err(|err| err.to_string())?;
+        }
+        return Err(err);
+    }
     state
         .inner
         .lock()
@@ -592,7 +608,8 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if window.label() == "main" {
+            // Keep main and capture alive for tray/hotkey reopen; Quit exits the process.
+            if matches!(window.label(), "main" | "capture") {
                 if let WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
                     let _ = window.hide();
