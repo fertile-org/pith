@@ -365,17 +365,43 @@ fn failed_details_reason_and_retry() {
 
     let (_dir, kb) = setup();
     let note = add(&kb, "broken note that will fail", t0());
-    let failed_at = t0();
-    let line = FiledLine {
-        note: note.id.clone(),
-        batch: BatchId::new("bfail"),
-        outcome: Outcome::Failed {
-            reason: "quote not in note".into(),
-            attempts: 2,
-        },
-        at: failed_at,
-    };
-    store::append_batch(&kb, &BatchId::new("bfail"), &[], &[], &[line], failed_at).unwrap();
+    // Model-error path always writes attempts: 1; backoff uses fail-line count like unfiled.
+    let first_at = t0();
+    let second_at = t0() + secs(60);
+    store::append_batch(
+        &kb,
+        &BatchId::new("bfail1"),
+        &[],
+        &[],
+        &[FiledLine {
+            note: note.id.clone(),
+            batch: BatchId::new("bfail1"),
+            outcome: Outcome::Failed {
+                reason: "model timeout".into(),
+                attempts: 1,
+            },
+            at: first_at,
+        }],
+        first_at,
+    )
+    .unwrap();
+    store::append_batch(
+        &kb,
+        &BatchId::new("bfail2"),
+        &[],
+        &[],
+        &[FiledLine {
+            note: note.id.clone(),
+            batch: BatchId::new("bfail2"),
+            outcome: Outcome::Failed {
+                reason: "quote not in note".into(),
+                attempts: 1,
+            },
+            at: second_at,
+        }],
+        second_at,
+    )
+    .unwrap();
 
     let k = store::load(&kb).unwrap();
     let pending = filer::pending(&kb, &k, &[note.clone()]);
@@ -385,7 +411,10 @@ fn failed_details_reason_and_retry() {
     assert_eq!(details[0].note, note.id);
     assert!(details[0].reason.contains("quote not in note"), "{:?}", details[0]);
     assert_eq!(details[0].attempts, 2);
-    assert_eq!(details[0].failed_at, failed_at);
-    // attempts=2 → 10 minute backoff
-    assert_eq!(details[0].next_retry_at, failed_at + secs(600));
+    assert_eq!(details[0].failed_at, second_at);
+    // Two failed lines → 10 minute backoff (same as unfiled), not 1m from attempts: 1.
+    assert_eq!(details[0].next_retry_at, second_at + secs(600));
+    let all = inbox::read_all(&kb).unwrap();
+    assert!(filer::unfiled(&kb, &k, &all, second_at + secs(599)).is_empty());
+    assert_eq!(filer::unfiled(&kb, &k, &all, second_at + secs(600)).len(), 1);
 }
