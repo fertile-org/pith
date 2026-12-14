@@ -298,7 +298,43 @@ html.capture-window body {
   color: var(--danger);
   border-radius: 12px;
   padding: 14px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
 }
+
+.q-group { display: flex; flex-direction: column; gap: 12px; }
+.q-group h2 { font-size: 14px; font-weight: 600; color: var(--muted); }
+
+.batch-list, .failed-section { display: flex; flex-direction: column; gap: 12px; }
+.failed-section h2, .batch-list h2 { font-size: 14px; font-weight: 600; }
+.batch-card { display: flex; flex-direction: column; gap: 8px; }
+.batch-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.batch-undone .fact-lines, .batch-undone .note-preview { text-decoration: line-through; color: var(--muted); }
+.note-preview { margin: 0; font-size: 13px; }
+.fact-lines { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
+.fact-lines li { font-size: 13px; }
+.failed-card { border-color: var(--warn-line); background: var(--warn-soft); }
+.row { display: flex; flex-wrap: wrap; gap: 8px; }
+
+.scrim { position: fixed; inset: 0; background: rgba(28, 27, 24, 0.35); z-index: 40; }
+.dialog {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: min(480px, calc(100% - 32px));
+  background: var(--surface);
+  border-radius: 14px;
+  padding: 20px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.25);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  z-index: 41;
+}
+.dialog h2 { font-size: 16px; font-weight: 600; }
 
 @media (max-width: 900px) {
   .body-ask { grid-template-columns: 1fr; }

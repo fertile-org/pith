@@ -95,6 +95,31 @@ struct QuestionOut {
     options: Vec<OptionOut>,
 }
 
+#[derive(Serialize)]
+struct NotePreviewOut {
+    id: String,
+    preview: String,
+}
+
+#[derive(Serialize)]
+struct BatchSummaryOut {
+    batch: String,
+    at: String,
+    notes: Vec<NotePreviewOut>,
+    facts: Vec<String>,
+    undone: bool,
+    can_undo: bool,
+}
+
+#[derive(Serialize)]
+struct FailedNoteOut {
+    note: String,
+    reason: String,
+    attempts: u32,
+    failed_at: String,
+    next_retry_at: String,
+}
+
 impl AppState {
     fn new() -> Self {
         let last = StatusPayload {
@@ -536,6 +561,61 @@ async fn undo_batch(state: State<'_, AppState>, batch_id: String) -> Result<Batc
 }
 
 #[tauri::command]
+async fn batches_list(state: State<'_, AppState>) -> Result<Vec<BatchSummaryOut>, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        let notes = inbox::read_all(&kb)?;
+        let knowledge = store::load(&kb)?;
+        let registry = Registry::from_knowledge(&knowledge);
+        let computed = state::compute(&knowledge, &notes, &registry);
+        let listed = questions::list_batches(&knowledge, &notes, &registry, &computed);
+        let out = listed
+            .into_iter()
+            .map(|b| BatchSummaryOut {
+                batch: b.batch.to_string(),
+                at: b.at.to_rfc3339(),
+                notes: b
+                    .notes
+                    .into_iter()
+                    .map(|n| NotePreviewOut {
+                        id: n.id.to_string(),
+                        preview: n.preview,
+                    })
+                    .collect(),
+                facts: b.facts,
+                undone: b.undone,
+                can_undo: b.can_undo,
+            })
+            .collect();
+        Ok(out)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn failed_notes(state: State<'_, AppState>) -> Result<Vec<FailedNoteOut>, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        let now = chrono::Local::now().fixed_offset();
+        let notes = inbox::read_all(&kb)?;
+        let knowledge = store::load(&kb)?;
+        let pending = filer::pending(&kb, &knowledge, &notes);
+        let out = filer::failed_details(&knowledge, &pending, now)
+            .into_iter()
+            .map(|d| FailedNoteOut {
+                note: d.note.to_string(),
+                reason: d.reason,
+                attempts: d.attempts,
+                failed_at: d.failed_at.to_rfc3339(),
+                next_retry_at: d.next_retry_at.to_rfc3339(),
+            })
+            .collect();
+        Ok(out)
+    })
+    .await
+}
+
+#[tauri::command]
 async fn config_get() -> Result<Config, String> {
     block(|| Config::load_from(&Config::path())).await
 }
@@ -627,6 +707,8 @@ pub fn run() {
             fact_retract,
             fact_replace,
             undo_batch,
+            batches_list,
+            failed_notes,
             config_get,
             config_save,
             capture_show,

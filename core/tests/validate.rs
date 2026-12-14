@@ -256,7 +256,7 @@ fn state_with_fact(target: &str) -> (State, Registry) {
         by: "t".into(),
         at: now(),
     };
-    let k = Knowledge { records: vec![Record::Fact(fact)], entities: base_entities(), filed: vec![], warnings: vec![] };
+    let k = Knowledge { records: vec![Record::Fact(fact)], entities: base_entities(), ..Default::default() };
     let reg = Registry::from_knowledge(&k);
     let st = compute(&k, &[note("n0", "old")], &reg);
     (st, reg)
@@ -312,7 +312,7 @@ fn correction_target_in_recent_is_accepted() {
 #[test]
 fn conflicts_become_doubts_and_reasons() {
     let n = note("n1", "Bảo marked ABC-1 done");
-    let mut k = Knowledge { records: vec![], entities: base_entities(), filed: vec![], warnings: vec![] };
+    let mut k = Knowledge { records: vec![], entities: base_entities(), ..Default::default() };
     k.entities.push(ent(EntityOp::Create { id: eid("item/abc-1"), kind: EntityKind::Item, name: "ABC-1".into() }, Status::Confirmed));
     let create = Fact {
         id: FactId::new("f_old"),
@@ -358,7 +358,7 @@ fn unsure_flag_makes_unconfirmed() {
 #[test]
 fn request_contains_only_context() {
     let n = note("n1", "Lan is working on ABC-1506 with @Nhật Quân");
-    let mut k = Knowledge { records: vec![], entities: base_entities(), filed: vec![], warnings: vec![] };
+    let mut k = Knowledge { records: vec![], entities: base_entities(), ..Default::default() };
     k.entities.push(person("person/zed", "Zed Unrelated"));
     k.entities.push(ent(EntityOp::Create { id: eid("item/abc-1506"), kind: EntityKind::Item, name: "ABC-1506".into() }, Status::Confirmed));
     let mk = |id: &str, item: &str, to: &str| {
@@ -398,7 +398,7 @@ fn request_contains_only_context() {
 }
 
 fn item_state_registry() -> (State, Registry) {
-    let mut k = Knowledge { records: vec![], entities: base_entities(), filed: vec![], warnings: vec![] };
+    let mut k = Knowledge { records: vec![], entities: base_entities(), ..Default::default() };
     k.entities.push(ent(EntityOp::Create { id: eid("item/abc-9"), kind: EntityKind::Item, name: "ABC-9".into() }, Status::Confirmed));
     let reg = Registry::from_knowledge(&k);
     let st = compute(&k, &[], &reg);

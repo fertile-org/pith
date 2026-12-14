@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, FixedOffset};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -22,6 +22,8 @@ pub struct Knowledge {
     pub records: Vec<Record>,
     pub entities: Vec<EntityRecord>,
     pub filed: Vec<FiledLine>,
+    /// Complete-batch end times from `FiledEntry::BatchEnd` (earliest per batch).
+    pub batch_ends: BTreeMap<BatchId, DateTime<FixedOffset>>,
     /// Lines skipped while loading (path:line: reason).
     pub warnings: Vec<String>,
 }
@@ -204,5 +206,6 @@ pub fn load(kb: &Kb) -> Result<Knowledge> {
         Record::Fact(f) => ends.contains_key(&f.batch) && keeps(&f.note, &f.batch),
         Record::Correction(c) => ends.contains_key(&c.batch),
     });
-    Ok(Knowledge { records, entities, filed: lines, warnings })
+    let batch_ends: BTreeMap<BatchId, DateTime<FixedOffset>> = ends.into_iter().collect();
+    Ok(Knowledge { records, entities, filed: lines, batch_ends, warnings })
 }

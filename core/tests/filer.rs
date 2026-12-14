@@ -357,3 +357,64 @@ fn poison_note_is_retried_alone_and_does_not_hold_back_the_others() {
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].id, notes[2].id);
 }
+
+#[test]
+fn failed_details_reason_and_retry() {
+    use pith_core::ids::BatchId;
+    use pith_core::records::FiledLine;
+
+    let (_dir, kb) = setup();
+    let note = add(&kb, "broken note that will fail", t0());
+    // Model-error path always writes attempts: 1; backoff uses fail-line count like unfiled.
+    let first_at = t0();
+    let second_at = t0() + secs(60);
+    store::append_batch(
+        &kb,
+        &BatchId::new("bfail1"),
+        &[],
+        &[],
+        &[FiledLine {
+            note: note.id.clone(),
+            batch: BatchId::new("bfail1"),
+            outcome: Outcome::Failed {
+                reason: "model timeout".into(),
+                attempts: 1,
+            },
+            at: first_at,
+        }],
+        first_at,
+    )
+    .unwrap();
+    store::append_batch(
+        &kb,
+        &BatchId::new("bfail2"),
+        &[],
+        &[],
+        &[FiledLine {
+            note: note.id.clone(),
+            batch: BatchId::new("bfail2"),
+            outcome: Outcome::Failed {
+                reason: "quote not in note".into(),
+                attempts: 1,
+            },
+            at: second_at,
+        }],
+        second_at,
+    )
+    .unwrap();
+
+    let k = store::load(&kb).unwrap();
+    let pending = filer::pending(&kb, &k, &[note.clone()]);
+    assert_eq!(pending.len(), 1);
+    let details = filer::failed_details(&k, &pending, t0());
+    assert_eq!(details.len(), 1);
+    assert_eq!(details[0].note, note.id);
+    assert!(details[0].reason.contains("quote not in note"), "{:?}", details[0]);
+    assert_eq!(details[0].attempts, 2);
+    assert_eq!(details[0].failed_at, second_at);
+    // Two failed lines → 10 minute backoff (same as unfiled), not 1m from attempts: 1.
+    assert_eq!(details[0].next_retry_at, second_at + secs(600));
+    let all = inbox::read_all(&kb).unwrap();
+    assert!(filer::unfiled(&kb, &k, &all, second_at + secs(599)).is_empty());
+    assert_eq!(filer::unfiled(&kb, &k, &all, second_at + secs(600)).len(), 1);
+}

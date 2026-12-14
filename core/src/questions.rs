@@ -3,8 +3,8 @@
 
 use crate::entities::{entity_id, Entity, EntityKind, EntityOp, EntityRecord, Registry, Resolution};
 use crate::filer;
-use crate::ids::{new_batch_id, new_fact_id, BatchId, EntityId, FactId};
-use crate::inbox;
+use crate::ids::{new_batch_id, new_fact_id, BatchId, EntityId, FactId, NoteId};
+use crate::inbox::{self, Note};
 use crate::kb::Kb;
 use crate::records::*;
 use crate::state::{self, State};
@@ -13,7 +13,7 @@ use crate::text::{fold, nfc};
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, FixedOffset, NaiveDate};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AnswerOption {
@@ -553,6 +553,190 @@ pub fn replace_field(kb: &Kb, fact: &FactId, field: &str, value: &str, now: Date
     let mut b = Batch::new(now);
     b.correct(CorrectionOp::Replace { fact: fact.clone(), with: body, when });
     b.commit(kb, &format!("fix {field} of fact {fact}"))
+}
+
+/// One note that contributed to a batch, with a short plain-text preview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotePreview {
+    pub id: NoteId,
+    pub preview: String,
+}
+
+/// A complete filing or owner batch for the Changes screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchSummary {
+    pub batch: BatchId,
+    pub at: DateTime<FixedOffset>,
+    pub notes: Vec<NotePreview>,
+    /// Plain-language lines via [`describe`] for every fact written in the batch.
+    pub facts: Vec<String>,
+    /// True when the batch wrote facts/entity-creates that are all gone from live state.
+    pub undone: bool,
+    /// True when Undo would still retract live facts, entities, aliases, or corrections.
+    pub can_undo: bool,
+}
+
+fn note_preview(text: &str) -> String {
+    let line = text.lines().next().unwrap_or(text).trim();
+    const MAX: usize = 120;
+    if line.chars().count() <= MAX {
+        line.to_string()
+    } else {
+        let truncated: String = line.chars().take(MAX).collect();
+        format!("{truncated}…")
+    }
+}
+
+fn batch_at(k: &Knowledge, batch: &BatchId) -> DateTime<FixedOffset> {
+    if let Some(&at) = k.batch_ends.get(batch) {
+        return at;
+    }
+    let mut at: Option<DateTime<FixedOffset>> = None;
+    let bump = |cur: &mut Option<DateTime<FixedOffset>>, t: DateTime<FixedOffset>| {
+        *cur = Some(cur.map_or(t, |x| x.max(t)));
+    };
+    for r in &k.records {
+        match r {
+            Record::Fact(f) if f.batch == *batch => bump(&mut at, f.at),
+            Record::Correction(c) if c.batch == *batch => bump(&mut at, c.at),
+            _ => {}
+        }
+    }
+    for e in k.entities.iter().filter(|e| e.batch == *batch) {
+        bump(&mut at, e.at);
+    }
+    for l in k.filed.iter().filter(|l| l.batch == *batch) {
+        bump(&mut at, l.at);
+    }
+    at.unwrap_or_else(|| DateTime::parse_from_rfc3339("1970-01-01T00:00:00+00:00").unwrap())
+}
+
+fn batch_undone(k: &Knowledge, reg: &Registry, state: &State, batch: &BatchId) -> bool {
+    let mut had = false;
+    let mut all_gone = true;
+    for r in &k.records {
+        if let Record::Fact(f) = r {
+            if f.batch == *batch {
+                had = true;
+                if state.facts.contains_key(&f.id) {
+                    all_gone = false;
+                }
+            }
+        }
+    }
+    for e in k.entities.iter().filter(|e| e.batch == *batch) {
+        if let EntityOp::Create { id, .. } = &e.op {
+            had = true;
+            if reg.get(id).is_some() {
+                all_gone = false;
+            }
+        }
+    }
+    had && all_gone
+}
+
+fn batch_can_undo(k: &Knowledge, reg: &Registry, state: &State, batch: &BatchId) -> bool {
+    if batch_undone(k, reg, state, batch) {
+        return false;
+    }
+    for r in &k.records {
+        if let Record::Fact(f) = r {
+            if f.batch == *batch && state.facts.contains_key(&f.id) {
+                return true;
+            }
+        }
+    }
+    for e in k.entities.iter().filter(|e| e.batch == *batch) {
+        match &e.op {
+            EntityOp::Create { id, .. } if reg.get(id).is_some() => return true,
+            EntityOp::Alias { id, alias } => {
+                if let Some(ent) = reg.get(id) {
+                    let folded = fold(alias);
+                    if ent.aliases.iter().any(|a| fold(a) == folded) {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let corrections: Vec<Correction> = k
+        .records
+        .iter()
+        .filter_map(|r| match r {
+            Record::Correction(c) => Some(c.clone()),
+            _ => None,
+        })
+        .collect();
+    let live = effective_corrections(&corrections);
+    let live_ids: BTreeSet<&FactId> = live.iter().map(|c| &c.id).collect();
+    for r in &k.records {
+        if let Record::Correction(c) = r {
+            if c.batch == *batch && live_ids.contains(&c.id) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Newest-first history of complete filing and owner batches.
+pub fn list_batches(k: &Knowledge, notes: &[Note], reg: &Registry, state: &State) -> Vec<BatchSummary> {
+    let mut ids: BTreeSet<BatchId> = k.batch_ends.keys().cloned().collect();
+    for r in &k.records {
+        match r {
+            Record::Fact(f) => {
+                ids.insert(f.batch.clone());
+            }
+            Record::Correction(c) => {
+                ids.insert(c.batch.clone());
+            }
+        }
+    }
+    for e in &k.entities {
+        ids.insert(e.batch.clone());
+    }
+    for l in &k.filed {
+        ids.insert(l.batch.clone());
+    }
+
+    let by_id: HashMap<&NoteId, &Note> = notes.iter().map(|n| (&n.id, n)).collect();
+
+    let mut out: Vec<BatchSummary> = ids
+        .into_iter()
+        .map(|batch| {
+            let at = batch_at(k, &batch);
+            let mut note_ids: BTreeSet<NoteId> = BTreeSet::new();
+            for l in k.filed.iter().filter(|l| l.batch == batch) {
+                note_ids.insert(l.note.clone());
+            }
+            let mut facts = Vec::new();
+            for r in &k.records {
+                if let Record::Fact(f) = r {
+                    if f.batch == batch {
+                        note_ids.insert(f.note.clone());
+                        facts.push(describe(f, reg));
+                    }
+                }
+            }
+            let notes: Vec<NotePreview> = note_ids
+                .into_iter()
+                .map(|id| {
+                    let preview = by_id
+                        .get(&id)
+                        .map(|n| note_preview(&n.text))
+                        .unwrap_or_default();
+                    NotePreview { id, preview }
+                })
+                .collect();
+            let undone = batch_undone(k, reg, state, &batch);
+            let can_undo = batch_can_undo(k, reg, state, &batch);
+            BatchSummary { batch, at, notes, facts, undone, can_undo }
+        })
+        .collect();
+
+    out.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| b.batch.cmp(&a.batch)));
+    out
 }
 
 /// Retract every record of `batch` and every entity it created. Works for
