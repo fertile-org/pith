@@ -4,6 +4,7 @@
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { open } from "@tauri-apps/plugin-dialog";
   import Capture from "./lib/Capture.svelte";
+  import Ask from "./lib/Ask.svelte";
   import {
     captureShow,
     configGet,
@@ -209,7 +210,7 @@
         </span>
         <button class="btn btn-sm" type="button" onclick={() => void captureShow()}>Capture</button>
       </header>
-      <div class="body">
+      <div class="body {route === 'ask' ? 'body-ask' : ''}">
         <nav class="sidenav" aria-label="Main">
           {#each NAV as [id, label] (id)}
             <a href={"#" + id} aria-current={route === id ? "page" : undefined}>
@@ -220,9 +221,13 @@
             </a>
           {/each}
         </nav>
-        <main class="main">
-          <h1>{title}</h1>
-        </main>
+        {#if route === "ask"}
+          <Ask connector={chip.connector} />
+        {:else}
+          <main class="main">
+            <h1>{title}</h1>
+          </main>
+        {/if}
       </div>
     {/if}
   </div>
