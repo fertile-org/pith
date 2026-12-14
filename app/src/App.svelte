@@ -5,6 +5,8 @@
   import { open } from "@tauri-apps/plugin-dialog";
   import Capture from "./lib/Capture.svelte";
   import Ask from "./lib/Ask.svelte";
+  import Questions from "./lib/Questions.svelte";
+  import Changes from "./lib/Changes.svelte";
   import {
     captureShow,
     configGet,
@@ -223,6 +225,10 @@
         </nav>
         {#if route === "ask"}
           <Ask connector={chip.connector} />
+        {:else if route === "questions"}
+          <Questions />
+        {:else if route === "changes"}
+          <Changes />
         {:else}
           <main class="main">
             <h1>{title}</h1>

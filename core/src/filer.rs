@@ -57,6 +57,46 @@ pub fn failed_reasons(k: &Knowledge, pending: &[Note]) -> Vec<(NoteId, String)> 
         .collect()
 }
 
+/// One pending note whose latest complete outcome is a failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedDetail {
+    pub note: NoteId,
+    pub reason: String,
+    pub attempts: u32,
+    pub failed_at: DateTime<FixedOffset>,
+    pub next_retry_at: DateTime<FixedOffset>,
+}
+
+fn backoff_secs(attempts: u32) -> i64 {
+    let n = (attempts as usize).clamp(1, BACKOFF_SECS.len());
+    BACKOFF_SECS[n - 1]
+}
+
+/// Pending notes with failure reason, attempt count, and next retry time
+/// (same 1m / 10m / 1h ladder as [`unfiled`]).
+pub fn failed_details(k: &Knowledge, pending: &[Note], _now: DateTime<FixedOffset>) -> Vec<FailedDetail> {
+    pending
+        .iter()
+        .filter_map(|n| {
+            let last = k.filed.iter().filter(|l| l.note == n.id).max_by_key(|l| l.at)?;
+            match &last.outcome {
+                Outcome::Failed { reason, attempts } => {
+                    let failed_at = last.at;
+                    let next_retry_at = failed_at + Duration::seconds(backoff_secs(*attempts));
+                    Some(FailedDetail {
+                        note: n.id.clone(),
+                        reason: reason.clone(),
+                        attempts: *attempts,
+                        failed_at,
+                        next_retry_at,
+                    })
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
 /// Pending notes whose back-off, if any, has expired at `now`.
 pub fn unfiled(kb: &Kb, k: &Knowledge, notes: &[Note], now: DateTime<FixedOffset>) -> Vec<Note> {
     pending(kb, k, notes)

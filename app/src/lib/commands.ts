@@ -78,6 +78,28 @@ export type Question = {
 
 export type Batch = { batch: string };
 
+export type NotePreview = {
+  id: string;
+  preview: string;
+};
+
+export type BatchSummary = {
+  batch: string;
+  at: string;
+  notes: NotePreview[];
+  facts: string[];
+  undone: boolean;
+  can_undo: boolean;
+};
+
+export type FailedNote = {
+  note: string;
+  reason: string;
+  attempts: number;
+  failed_at: string;
+  next_retry_at: string;
+};
+
 export function splitAliases(raw: string): string[] {
   return raw
     .split(/[,\n]/)
@@ -131,6 +153,14 @@ export function factReplace(factId: string, field: string, value: string): Promi
 
 export function undoBatch(batchId: string): Promise<Batch> {
   return invoke("undo_batch", { batchId });
+}
+
+export function batchesList(): Promise<BatchSummary[]> {
+  return invoke("batches_list");
+}
+
+export function failedNotes(): Promise<FailedNote[]> {
+  return invoke("failed_notes");
 }
 
 export function configGet(): Promise<Config> {

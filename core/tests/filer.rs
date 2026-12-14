@@ -357,3 +357,35 @@ fn poison_note_is_retried_alone_and_does_not_hold_back_the_others() {
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].id, notes[2].id);
 }
+
+#[test]
+fn failed_details_reason_and_retry() {
+    use pith_core::ids::BatchId;
+    use pith_core::records::FiledLine;
+
+    let (_dir, kb) = setup();
+    let note = add(&kb, "broken note that will fail", t0());
+    let failed_at = t0();
+    let line = FiledLine {
+        note: note.id.clone(),
+        batch: BatchId::new("bfail"),
+        outcome: Outcome::Failed {
+            reason: "quote not in note".into(),
+            attempts: 2,
+        },
+        at: failed_at,
+    };
+    store::append_batch(&kb, &BatchId::new("bfail"), &[], &[], &[line], failed_at).unwrap();
+
+    let k = store::load(&kb).unwrap();
+    let pending = filer::pending(&kb, &k, &[note.clone()]);
+    assert_eq!(pending.len(), 1);
+    let details = filer::failed_details(&k, &pending, t0());
+    assert_eq!(details.len(), 1);
+    assert_eq!(details[0].note, note.id);
+    assert!(details[0].reason.contains("quote not in note"), "{:?}", details[0]);
+    assert_eq!(details[0].attempts, 2);
+    assert_eq!(details[0].failed_at, failed_at);
+    // attempts=2 → 10 minute backoff
+    assert_eq!(details[0].next_retry_at, failed_at + secs(600));
+}

@@ -581,3 +581,56 @@ fn yes_on_the_fallback_question_confirms() {
     assert_eq!(st.facts[&FactId::new("f0")].status, Status::Confirmed);
     assert!(ask(&kb).is_empty());
 }
+
+#[test]
+fn list_batches_newest_first_and_undone_flag() {
+    let (_d, kb) = assigned_kb();
+    write(
+        &kb,
+        "b2",
+        vec![fact(
+            "f2",
+            "b2",
+            item_body("item/abc-1506", Some("person/lan")),
+            "Lan still has ABC-1506",
+            &[],
+            2,
+        )],
+        vec![],
+    );
+
+    let (k, reg, st) = world(&kb);
+    let notes = inbox::read_all(&kb).unwrap();
+    let listed = questions::list_batches(&k, &notes, &reg, &st);
+    assert!(listed.len() >= 2, "{listed:?}");
+    for w in listed.windows(2) {
+        assert!(w[0].at >= w[1].at, "{listed:?}");
+    }
+    let b1 = listed.iter().find(|b| b.batch == BatchId::new("b1")).expect("b1");
+    assert!(!b1.facts.is_empty(), "{b1:?}");
+    assert!(!b1.undone);
+    assert!(b1.can_undo);
+
+    let undo = questions::undo_batch(&kb, &BatchId::new("b1"), ts(30, 5)).unwrap();
+    let (k, reg, st) = world(&kb);
+    let listed = questions::list_batches(&k, &notes, &reg, &st);
+    let b1 = listed.iter().find(|b| b.batch == BatchId::new("b1")).unwrap();
+    assert!(b1.undone, "{b1:?}");
+    assert!(!b1.can_undo, "{b1:?}");
+
+    questions::undo_batch(&kb, &undo, ts(30, 9)).unwrap();
+    let (k, reg, st) = world(&kb);
+    let listed = questions::list_batches(&k, &notes, &reg, &st);
+    let b1 = listed.iter().find(|b| b.batch == BatchId::new("b1")).unwrap();
+    assert!(!b1.undone, "{b1:?}");
+    assert!(b1.can_undo, "{b1:?}");
+}
+
+#[test]
+fn answer_then_derive_empty_for_that_case() {
+    let (_d, kb) = ambiguous_kb();
+    let qs = ask(&kb);
+    assert_eq!(qs.len(), 1);
+    questions::answer(&kb, &qs[0], &AnswerOption::Yes, now()).unwrap();
+    assert!(ask(&kb).is_empty());
+}
