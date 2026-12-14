@@ -24,6 +24,8 @@ export type Config = {
   batch_max: number;
   day_first: boolean;
   bundle_budget_tokens: number;
+  /** Accelerator for tauri-plugin-global-shortcut, e.g. Ctrl+Alt+Space. */
+  capture_hotkey: string;
 };
 
 export type Flag = "unconfirmed" | "unsupported";
@@ -93,6 +95,14 @@ export function kbOpen(path: string): Promise<KbInfo> {
 
 export function noteAdd(text: string): Promise<{ id: string }> {
   return invoke("note_add", { text });
+}
+
+export function captureShow(): Promise<void> {
+  return invoke("capture_show");
+}
+
+export function captureHide(): Promise<void> {
+  return invoke("capture_hide");
 }
 
 export function status(): Promise<Status> {

@@ -1,8 +1,11 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { getCurrentWindow } from "@tauri-apps/api/window";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { open } from "@tauri-apps/plugin-dialog";
+  import Capture from "./lib/Capture.svelte";
   import {
+    captureShow,
     configGet,
     kbInit,
     kbOpen,
@@ -10,6 +13,8 @@
     status as fetchStatus,
     type Status,
   } from "./lib/commands";
+
+  const isCapture = getCurrentWindow().label === "capture";
 
   const NAV = [
     ["ask", "Ask"],
@@ -29,6 +34,7 @@
   let busy = $state(false);
   let kbPath = $state("");
   let route = $state<Route>("ask");
+  let hotkeyError = $state("");
   let chip = $state<Status>({
     queue_len: 0,
     failed_count: 0,
@@ -112,13 +118,21 @@
   }
 
   onMount(() => {
+    if (isCapture) return;
     let stop: UnlistenFn | undefined;
+    let stopHotkey: UnlistenFn | undefined;
     let dead = false;
     void listen<Status>("status", (event) => {
       chip = event.payload;
     }).then((unlisten) => {
       if (dead) unlisten();
       else stop = unlisten;
+    });
+    void listen<string>("hotkey-error", (event) => {
+      hotkeyError = event.payload;
+    }).then((unlisten) => {
+      if (dead) unlisten();
+      else stopHotkey = unlisten;
     });
     const onHash = () => {
       if (!gate) route = routeFromHash();
@@ -128,74 +142,88 @@
     return () => {
       dead = true;
       stop?.();
+      stopHotkey?.();
       window.removeEventListener("hashchange", onHash);
     };
   });
 </script>
 
-<div class="app">
-  {#if gate}
-    <header class="topbar">
-      <span class="brand"><b>◉ Pith</b></span>
-    </header>
-    <main class="main">
-      <form
-        class="gate"
-        onsubmit={(event) => {
-          event.preventDefault();
-          void submit();
-        }}
-      >
-        <h1>Set up your knowledge base</h1>
-        <label>
-          Folder
-          <input class="field" readonly value={folder} />
-        </label>
-        <button class="btn" type="button" onclick={() => void pickFolder()} disabled={busy}>
-          Choose folder
-        </button>
-        <label>
-          Owner
-          <input class="field" bind:value={owner} autocomplete="name" />
-        </label>
-        <p class="muted">Required for a new folder. Ignored if this folder is already a knowledge base.</p>
-        <label>
-          Aliases
-          <textarea class="field" rows="3" bind:value={aliases}></textarea>
-        </label>
-        <p class="muted">Comma or newline separated.</p>
-        {#if error}
-          <p class="form-error" role="alert">{error}</p>
-        {/if}
-        <button class="btn btn-primary" type="submit" disabled={busy}>Continue</button>
-      </form>
-    </main>
-  {:else}
-    <header class="topbar">
-      <span class="brand"><b>◉ Pith</b></span>
-      <span class="mono muted">{kbPath}</span>
-      <span class="spacer"></span>
-      {#if chip.worker_error}
-        <span class="muted">{chip.worker_error}</span>
-      {/if}
-      <span class="chip {chip.failed_count > 0 ? 'chip-warn' : 'chip-ok'}">
-        Filing: {chip.queue_len} queued
-      </span>
-    </header>
-    <div class="body">
-      <nav class="sidenav" aria-label="Main">
-        {#each NAV as [id, label] (id)}
-          <a href={"#" + id} aria-current={route === id ? "page" : undefined}>
-            {label}
-            {#if id === "questions" && chip.open_questions > 0}
-              <span class="chip chip-warn">{chip.open_questions}</span>
-            {/if}
-          </a>
-        {/each}
-      </nav>
+{#if isCapture}
+  <Capture />
+{:else}
+  <div class="app">
+    {#if hotkeyError}
+      <div class="banner" role="status">
+        <span>{hotkeyError}</span>
+        <button class="btn btn-sm" type="button" onclick={() => (hotkeyError = "")}>Dismiss</button>
+      </div>
+    {/if}
+    {#if gate}
+      <header class="topbar">
+        <span class="brand"><b>◉ Pith</b></span>
+        <span class="spacer"></span>
+        <button class="btn btn-sm" type="button" onclick={() => void captureShow()}>Capture</button>
+      </header>
       <main class="main">
-        <h1>{title}</h1>
+        <form
+          class="gate"
+          onsubmit={(event) => {
+            event.preventDefault();
+            void submit();
+          }}
+        >
+          <h1>Set up your knowledge base</h1>
+          <label>
+            Folder
+            <input class="field" readonly value={folder} />
+          </label>
+          <button class="btn" type="button" onclick={() => void pickFolder()} disabled={busy}>
+            Choose folder
+          </button>
+          <label>
+            Owner
+            <input class="field" bind:value={owner} autocomplete="name" />
+          </label>
+          <p class="muted">Required for a new folder. Ignored if this folder is already a knowledge base.</p>
+          <label>
+            Aliases
+            <textarea class="field" rows="3" bind:value={aliases}></textarea>
+          </label>
+          <p class="muted">Comma or newline separated.</p>
+          {#if error}
+            <p class="form-error" role="alert">{error}</p>
+          {/if}
+          <button class="btn btn-primary" type="submit" disabled={busy}>Continue</button>
+        </form>
       </main>
-    </div>
-  {/if}
-</div>
+    {:else}
+      <header class="topbar">
+        <span class="brand"><b>◉ Pith</b></span>
+        <span class="mono muted">{kbPath}</span>
+        <span class="spacer"></span>
+        {#if chip.worker_error}
+          <span class="muted">{chip.worker_error}</span>
+        {/if}
+        <span class="chip {chip.failed_count > 0 ? 'chip-warn' : 'chip-ok'}">
+          Filing: {chip.queue_len} queued
+        </span>
+        <button class="btn btn-sm" type="button" onclick={() => void captureShow()}>Capture</button>
+      </header>
+      <div class="body">
+        <nav class="sidenav" aria-label="Main">
+          {#each NAV as [id, label] (id)}
+            <a href={"#" + id} aria-current={route === id ? "page" : undefined}>
+              {label}
+              {#if id === "questions" && chip.open_questions > 0}
+                <span class="chip chip-warn">{chip.open_questions}</span>
+              {/if}
+            </a>
+          {/each}
+        </nav>
+        <main class="main">
+          <h1>{title}</h1>
+        </main>
+      </div>
+    {/if}
+  </div>
+{/if}

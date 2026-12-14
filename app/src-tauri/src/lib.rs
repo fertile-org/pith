@@ -14,7 +14,12 @@ use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, State};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::TrayIconBuilder;
+use tauri::{
+    AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 #[derive(Clone)]
 struct AppState {
@@ -29,6 +34,8 @@ struct Inner {
     connector: ConnectorStatus,
     probe_inflight: bool,
     last: StatusPayload,
+    /// Currently registered capture accelerator (plugin form), if any.
+    registered_hotkey: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
@@ -107,9 +114,124 @@ impl AppState {
                 connector: ConnectorStatus::NotFound,
                 probe_inflight: false,
                 last,
+                registered_hotkey: None,
             })),
         }
     }
+}
+
+fn show_main(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+fn show_capture(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("capture") {
+        let _ = window.show();
+        let _ = window.set_focus();
+        let _ = window.emit("capture-shown", ());
+    }
+}
+
+fn hide_capture(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("capture") {
+        let _ = window.hide();
+    }
+}
+
+fn hotkey_failure_message(hotkey: &str, err: &str) -> String {
+    format!(
+        "Could not register the global capture shortcut ({hotkey}). Use the tray Capture item instead. ({err})"
+    )
+}
+
+fn register_capture_shortcut(app: &AppHandle, hotkey: &str) -> Result<(), String> {
+    app.global_shortcut()
+        .on_shortcut(hotkey, |app, _shortcut, event| {
+            if event.state == ShortcutState::Pressed {
+                show_capture(app);
+            }
+        })
+        .map_err(|err| err.to_string())
+}
+
+fn apply_capture_hotkey(app: &AppHandle, state: &AppState, hotkey: &str) -> Result<(), String> {
+    let previous = state
+        .inner
+        .lock()
+        .map_err(|_| "state lock poisoned".to_string())?
+        .registered_hotkey
+        .clone();
+    if previous.as_deref() == Some(hotkey) && app.global_shortcut().is_registered(hotkey) {
+        return Ok(());
+    }
+    if let Some(old) = &previous {
+        let _ = app.global_shortcut().unregister(old.as_str());
+    }
+    {
+        let mut guard = state
+            .inner
+            .lock()
+            .map_err(|_| "state lock poisoned".to_string())?;
+        guard.registered_hotkey = None;
+    }
+    if let Err(err) = register_capture_shortcut(app, hotkey) {
+        // Restore the previous accelerator so a bad UI 6 edit does not leave capture dead.
+        if let Some(old) = previous {
+            if register_capture_shortcut(app, &old).is_ok() {
+                state
+                    .inner
+                    .lock()
+                    .map_err(|_| "state lock poisoned".to_string())?
+                    .registered_hotkey = Some(old);
+            }
+        }
+        return Err(err);
+    }
+    state
+        .inner
+        .lock()
+        .map_err(|_| "state lock poisoned".to_string())?
+        .registered_hotkey = Some(hotkey.to_string());
+    Ok(())
+}
+
+fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
+    let open = MenuItem::with_id(app, "open", "Open Pith", true, None::<&str>)?;
+    let capture = MenuItem::with_id(app, "capture", "Capture", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open, &capture, &quit])?;
+    let icon = app
+        .default_window_icon()
+        .cloned()
+        .expect("bundle icons are configured in tauri.conf.json");
+    TrayIconBuilder::new()
+        .icon(icon)
+        .menu(&menu)
+        .tooltip("Pith")
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "open" => show_main(app),
+            "capture" => show_capture(app),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .build(app)?;
+    Ok(())
+}
+
+fn setup_capture_window(app: &AppHandle) -> tauri::Result<()> {
+    let _ = WebviewWindowBuilder::new(app, "capture", WebviewUrl::App("index.html".into()))
+        .title("Quick capture")
+        .inner_size(600.0, 220.0)
+        .resizable(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .decorations(false)
+        .visible(false)
+        .build()?;
+    Ok(())
 }
 
 fn home_dir() -> PathBuf {
@@ -419,8 +541,25 @@ async fn config_get() -> Result<Config, String> {
 }
 
 #[tauri::command]
-async fn config_save(config: Config) -> Result<(), String> {
-    block(move || config.save_to(&Config::path())).await
+async fn config_save(app: AppHandle, state: State<'_, AppState>, config: Config) -> Result<(), String> {
+    let hotkey = config.capture_hotkey.clone();
+    block(move || config.save_to(&Config::path())).await?;
+    if let Err(err) = apply_capture_hotkey(&app, state.inner(), &hotkey) {
+        let _ = app.emit("hotkey-error", hotkey_failure_message(&hotkey, &err));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn capture_show(app: AppHandle) -> Result<(), String> {
+    show_capture(&app);
+    Ok(())
+}
+
+#[tauri::command]
+async fn capture_hide(app: AppHandle) -> Result<(), String> {
+    hide_capture(&app);
+    Ok(())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -430,8 +569,27 @@ pub fn run() {
     let probe_state = Arc::clone(&state.inner);
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(state)
         .setup(move |app| {
+            setup_capture_window(app.handle())?;
+            setup_tray(app.handle())?;
+
+            let hotkey = Config::load_from(&Config::path())
+                .map(|cfg| cfg.capture_hotkey)
+                .unwrap_or_else(|_| Config::default().capture_hotkey);
+            if let Err(err) = apply_capture_hotkey(app.handle(), app.state::<AppState>().inner(), &hotkey)
+            {
+                let message = hotkey_failure_message(&hotkey, &err);
+                eprintln!("pith hotkey: {message}");
+                let handle = app.handle().clone();
+                // Main webview may not be ready yet; emit shortly after.
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(800));
+                    let _ = handle.emit("hotkey-error", message);
+                });
+            }
+
             let handle = app.handle().clone();
             let inner = tick_state;
             std::thread::spawn(move || {
@@ -449,6 +607,15 @@ pub fn run() {
             });
             Ok(())
         })
+        .on_window_event(|window, event| {
+            // Keep main and capture alive for tray/hotkey reopen; Quit exits the process.
+            if matches!(window.label(), "main" | "capture") {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             kb_init,
             kb_open,
@@ -462,6 +629,8 @@ pub fn run() {
             undo_batch,
             config_get,
             config_save,
+            capture_show,
+            capture_hide,
         ])
         .run(tauri::generate_context!())
         .expect("error while running pith");
