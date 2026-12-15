@@ -53,4 +53,9 @@ jobs:
         if: runner.os == 'macOS'
         working-directory: app/src-tauri
         run: npm exec --prefix .. -- tauri build --bundles dmg
+      - name: Release scripts (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y --no-install-recommends gnupg dpkg
+          node --test scripts/release/*.test.mjs
       - run: cargo test --workspace

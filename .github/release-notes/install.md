@@ -17,6 +17,20 @@
 
 ### Linux (Ubuntu 22.04+ / Debian 12+, `amd64`)
 
+Prefer apt (updates via `apt upgrade`):
+
+```sh
+sudo install -d -m 0755 /usr/share/keyrings
+sudo curl -fsSL -o /usr/share/keyrings/pith-archive-keyring.gpg \
+  https://apt.pith.getcoppice.app/pith-archive-keyring.gpg
+echo 'deb [arch=amd64 signed-by=/usr/share/keyrings/pith-archive-keyring.gpg] https://apt.pith.getcoppice.app stable main' \
+  | sudo tee /etc/apt/sources.list.d/pith.list
+sudo apt update
+sudo apt install pith
+```
+
+Or install the release `.deb` once (registers the same apt source):
+
 ```sh
 sudo apt install ./Pith-<version>-linux-amd64.deb
 ```
