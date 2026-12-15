@@ -230,6 +230,28 @@ jobs:
             fi
           done
           npm exec --prefix app -- tauri build --bundles "${{ matrix.bundle }}"
+      - name: Check apt keyring and stamp Debian Version
+        if: matrix.platform == 'linux-amd64'
+        env:
+          PITH_APT_KEY_FINGERPRINT: ${{ vars.PITH_APT_KEY_FINGERPRINT }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob globstar
+          candidates=(app/src-tauri/target/**/bundle/deb/*.deb)
+          if [ "${#candidates[@]}" -eq 0 ]; then
+            echo "no .deb under app/src-tauri/target" >&2
+            exit 1
+          fi
+          src="${candidates[0]}"
+          mkdir -p dist
+          versioned="dist/Pith-${VERSION}-linux-amd64.deb"
+          cp "$src" "$versioned"
+          node scripts/release/apt-repo.mjs check-keyring \
+            --keyring app/src-tauri/linux/pith-archive-keyring.gpg \
+            --fingerprint "$PITH_APT_KEY_FINGERPRINT"
+          node scripts/release/deb-version.mjs --stamp "$versioned"
+          node scripts/release/deb-version.mjs --check "$versioned"
       - name: Upload installer
         env:
           GH_TOKEN: ${{ github.token }}
@@ -240,26 +262,29 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob globstar
-          case "$BUNDLE" in
-            dmg)  candidates=(app/src-tauri/target/**/bundle/dmg/*.dmg) ;;
-            deb)  candidates=(app/src-tauri/target/**/bundle/deb/*.deb) ;;
-            nsis) candidates=(app/src-tauri/target/**/bundle/nsis/*.exe) ;;
-            *) echo "unknown bundle $BUNDLE" >&2; exit 1 ;;
-          esac
-          if [ "${#candidates[@]}" -eq 0 ]; then
-            echo "no installer found for $BUNDLE under app/src-tauri/target" >&2
-            find app/src-tauri/target -type f \( -name '*.dmg' -o -name '*.deb' -o -name '*.exe' \) 2>/dev/null || true
-            exit 1
-          fi
-          # Prefer the non-setup / primary artifact when multiple match.
-          src="${candidates[0]}"
-          if [ "${#candidates[@]}" -gt 1 ]; then
-            echo "multiple installers: ${candidates[*]}; using $src" >&2
-          fi
           mkdir -p dist
           versioned="Pith-${VERSION}-${PLATFORM}.${EXT}"
           stable="Pith-${PLATFORM}.${EXT}"
-          cp "$src" "dist/$versioned"
+          if [ "$PLATFORM" = 'linux-amd64' ]; then
+            # Stamped in the previous step.
+            test -f "dist/$versioned"
+          else
+            case "$BUNDLE" in
+              dmg)  candidates=(app/src-tauri/target/**/bundle/dmg/*.dmg) ;;
+              nsis) candidates=(app/src-tauri/target/**/bundle/nsis/*.exe) ;;
+              *) echo "unknown bundle $BUNDLE" >&2; exit 1 ;;
+            esac
+            if [ "${#candidates[@]}" -eq 0 ]; then
+              echo "no installer found for $BUNDLE under app/src-tauri/target" >&2
+              find app/src-tauri/target -type f \( -name '*.dmg' -o -name '*.exe' \) 2>/dev/null || true
+              exit 1
+            fi
+            src="${candidates[0]}"
+            if [ "${#candidates[@]}" -gt 1 ]; then
+              echo "multiple installers: ${candidates[*]}; using $src" >&2
+            fi
+            cp "$src" "dist/$versioned"
+          fi
           cp "dist/$versioned" "dist/$stable"
           gh release upload "$TAG" "dist/$versioned" "dist/$stable" --clobber
 

@@ -34,6 +34,16 @@
     ],
     "macOS": {
       "minimumSystemVersion": "11.0"
+    },
+    "linux": {
+      "deb": {
+        "files": {
+          "/usr/lib/Pith/apt/pith-archive-keyring.gpg": "linux/pith-archive-keyring.gpg",
+          "/usr/lib/Pith/apt/pith.list": "linux/pith.list"
+        },
+        "postInstallScript": "linux/after-install.sh",
+        "postRemoveScript": "linux/after-remove.sh"
+      }
     }
   }
 }
