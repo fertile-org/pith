@@ -28,7 +28,7 @@ import {
   renderPackageEntry,
 } from './apt-repo.mjs';
 
-const RELEASE_KEY_FINGERPRINT = 'AD8EBA116F9F41F7201128B3022E1702167DBEB5';
+const RELEASE_KEY_FINGERPRINT = '8EC076AA3D42DBE5F87A1C72DEE9613C28AB06BD';
 const KEYRING = fileURLToPath(new URL('../../app/src-tauri/linux/pith-archive-keyring.gpg', import.meta.url));
 const SCRIPT = fileURLToPath(new URL('./apt-repo.mjs', import.meta.url));
 
@@ -114,7 +114,7 @@ test('package entries keep the Debian version and a pool path', () => {
 test('committed keyring is a public key only', () => {
   const shown = spawnSync('gpg', ['--batch', '--show-keys', KEYRING], { encoding: 'utf8' });
   assert.equal(shown.status, 0, shown.stderr);
-  assert.match(shown.stdout, /Pith Archive <releases@pith\.getcoppice\.app>/);
+  assert.match(shown.stdout, /Pith Archive Signing Key <apt@pith\.getcoppice\.app>/);
   const packets = spawnSync('gpg', ['--batch', '--list-packets', KEYRING], { encoding: 'utf8' });
   assert.equal(packets.status, 0, packets.stderr);
   assert.match(packets.stdout, /public key packet/);
