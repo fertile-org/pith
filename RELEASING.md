@@ -56,9 +56,11 @@ Secrets and variables:
 | `PITH_APT_SIGNING_PASSPHRASE` | `github-pages` environment secret | Passphrase for that key (empty string if unprotected) |
 | `PITH_APT_KEY_FINGERPRINT` | repository variable | 40-char fingerprint; must match the committed keyring and the signing key |
 
-The public keyring in git is `app/src-tauri/linux/pith-archive-keyring.gpg`. Before the first real release, replace it with `gpg --export` of the same key as `PITH_APT_SIGNING_KEY` (the committed copy is a placeholder whose private half was not kept). Fingerprint for the current placeholder: `AD8EBA116F9F41F7201128B3022E1702167DBEB5`.
+The public keyring in git is `app/src-tauri/linux/pith-archive-keyring.gpg` (`Pith Archive Signing Key <apt@pith.getcoppice.app>`). Expected fingerprint (must match `PITH_APT_KEY_FINGERPRINT` and the `github-pages` signing secret):
 
-Release packaging stamps Debian `Version` (`-rc.` → `~rc.`) on the `.deb` and checks the keyring fingerprint. Wrong or missing fingerprint fails the Linux release leg and the apt-repo workflow.
+`8EC076AA3D42DBE5F87A1C72DEE9613C28AB06BD`
+
+Release packaging stamps Debian `Version` (`-rc.` → `~rc.`) on the `.deb` and checks that fingerprint. Wrong or missing fingerprint fails the Linux release leg and the apt-repo workflow.
 
 Install / upgrade on Ubuntu 22.04+:
 
