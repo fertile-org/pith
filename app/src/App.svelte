@@ -221,7 +221,7 @@
     {/if}
     {#if gate}
       <header class="topbar">
-        <span class="brand"><b>◉ Pith</b></span>
+        <span class="brand"><img src="/logo.png" alt="" width="24" height="24" /><b>Pith</b></span>
         <span class="spacer"></span>
         <button class="btn btn-sm" type="button" onclick={() => void captureShow()}>Capture</button>
       </header>
@@ -320,7 +320,7 @@
       </main>
     {:else}
       <header class="topbar">
-        <span class="brand"><b>◉ Pith</b></span>
+        <span class="brand"><img src="/logo.png" alt="" width="24" height="24" /><b>Pith</b></span>
         <span class="mono muted kbpath">{kbPath}</span>
         <span class="spacer"></span>
         {#if view}

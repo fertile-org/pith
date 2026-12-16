@@ -374,10 +374,8 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let capture = MenuItem::with_id(app, "capture", "Capture", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&open, &capture, &quit])?;
-    let icon = app
-        .default_window_icon()
-        .cloned()
-        .expect("bundle icons are configured in tauri.conf.json");
+    // Thicker-stroke variant: the window icon's thin rings blur at tray size.
+    let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))?;
     TrayIconBuilder::new()
         .icon(icon)
         .menu(&menu)
