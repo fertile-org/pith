@@ -2,9 +2,29 @@
 
 use serde::Serialize;
 
+pub mod acp;
+pub mod acp_cli;
+pub mod acp_connector;
+pub mod claude_code;
+pub mod cli_runner;
+pub mod cli_version;
+pub mod codex;
+pub mod cursor;
+pub mod env_hygiene;
+pub mod error;
+pub mod kilo_code;
+pub mod line_reader;
+pub mod model;
+pub mod model_flag;
+pub mod opencode;
+pub mod opencode_acp;
+pub mod opencode_cli;
 pub mod probe;
 pub mod run_contract;
 pub mod sign_in;
+
+pub use error::ConnectorError;
+pub use model::ConnectorModel;
 
 pub use run_contract::{
     version_at_least, version_token, LaunchSubst, PermissionMode, PinnedFlag, PromptPlace,
@@ -929,7 +949,6 @@ mod tests {
     }
 
     /// `web/src/lib/schemas/connector.ts` parses these exact strings.
-
     fn core(tool: &str) -> Option<GatewayTool> {
         Some(GatewayTool {
             plugin: None,

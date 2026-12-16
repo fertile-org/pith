@@ -1,6 +1,5 @@
 use pith_core::config::{Config, Provider};
 use pith_core::kb::Kb;
-use pith_core::llm::secret;
 
 #[test]
 fn init_creates_layout() {
@@ -61,7 +60,7 @@ fn config_roundtrip() {
     let p = d.path().join("sub/config.toml");
     let c = Config {
         kb_path: Some(d.path().join("kb")),
-        provider: Provider::Anthropic { model: "m".into() },
+        provider: Provider::Connector { id: "codex".into(), model: Some("m".into()) },
         batch_window_secs: 5,
         day_first: false,
         ..Config::default()
@@ -102,76 +101,6 @@ fn invalid_batch_window_secs_rejected() {
     let save_err = c.save_to(&path).unwrap_err().to_string();
     assert!(save_err.contains("batch_window_secs"), "{save_err}");
     assert!(!path.exists());
-}
-
-#[test]
-fn api_key_not_written_to_config_or_kb() {
-    let secret = "sk-ant-PITH-TEST-DO-NOT-LEAK-9f3a2c";
-    let previous = secret::anthropic_from_keychain().filter(|k| k != secret);
-    secret::set_anthropic(secret).expect("OS keychain must be available for this test");
-
-    let d = tempfile::tempdir().unwrap();
-    let cfg_path = d.path().join("config.toml");
-    let kb_root = d.path().join("kb");
-    let cfg = Config {
-        kb_path: Some(kb_root.clone()),
-        provider: Provider::Anthropic {
-            model: "claude-sonnet-4-20250514".into(),
-        },
-        ..Config::default()
-    };
-    cfg.save_to(&cfg_path).unwrap();
-    let kb = Kb::init(&kb_root, "Hung", &["H".into()]).unwrap();
-
-    let cfg_text = std::fs::read_to_string(&cfg_path).unwrap();
-    assert!(!cfg_text.contains(secret), "config.toml must not contain the API key");
-    assert!(
-        !cfg_text.to_ascii_lowercase().contains("api_key"),
-        "config.toml must not grow an api_key field: {cfg_text}"
-    );
-
-    fn walk_contains(dir: &std::path::Path, needle: &str) -> bool {
-        for entry in walkdir_files(dir) {
-            if let Ok(text) = std::fs::read_to_string(&entry) {
-                if text.contains(needle) {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    fn walkdir_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
-        let mut out = Vec::new();
-        let mut stack = vec![dir.to_path_buf()];
-        while let Some(cur) = stack.pop() {
-            let Ok(rd) = std::fs::read_dir(&cur) else { continue };
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if p.is_dir() {
-                    if p.file_name().and_then(|n| n.to_str()) == Some(".git") {
-                        continue;
-                    }
-                    stack.push(p);
-                } else {
-                    out.push(p);
-                }
-            }
-        }
-        out
-    }
-
-    assert!(
-        !walk_contains(&kb.root, secret),
-        "KB files must not contain the API key"
-    );
-    assert_eq!(kb.owner_info().unwrap().name, "Hung");
-
-    // Restore prior keychain state so local runs do not leave the test secret behind.
-    let _ = secret::clear_anthropic();
-    if let Some(prev) = previous {
-        let _ = secret::set_anthropic(&prev);
-    }
 }
 
 #[test]

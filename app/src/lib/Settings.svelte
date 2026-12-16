@@ -2,28 +2,49 @@
   import { onMount } from "svelte";
   import { open } from "@tauri-apps/plugin-dialog";
   import {
-    apiKeyClear,
-    apiKeyPresent,
-    apiKeySet,
     configGet,
     configSave,
-    connectorStatus,
+    connectorsList,
     kbOpen,
     ownerAddAliases,
     ownerGet,
     splitAliases,
     type Config,
-    type ConnectorDetail,
+    type ConnectorInfo,
     type OwnerInfo,
     type Provider,
   } from "./commands";
+  import {
+    READINESS_LABEL,
+    filterCounts,
+    matchesFilter,
+    readinessTone,
+    usable,
+    type ConnectorFilter,
+  } from "./connectorsView";
 
   type Props = {
     onKbPath: (path: string) => void;
   };
   let { onKbPath }: Props = $props();
 
-  const DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-20250514";
+  type Tab = "connectors" | "kb" | "filing" | "you";
+  const TABS: [Tab, string][] = [
+    ["connectors", "Connectors"],
+    ["kb", "Knowledge base"],
+    ["filing", "Filing"],
+    ["you", "You & hotkey"],
+  ];
+  const FILTERS: [ConnectorFilter, string][] = [
+    ["all", "All"],
+    ["ready", "Ready"],
+    ["attention", "Needs attention"],
+  ];
+
+  let tab = $state<Tab>("connectors");
+  let filter = $state<ConnectorFilter>("all");
+  let openId = $state<string | null>(null);
+  let checking = $state(false);
 
   let loading = $state(true);
   let saving = $state(false);
@@ -32,9 +53,8 @@
   let restartNote = $state("");
   let kbRestartNote = $state("");
 
-  let providerKind = $state<"connector" | "anthropic">("connector");
+  let connectorId = $state("claude-code");
   let connectorModel = $state("");
-  let anthropicModel = $state(DEFAULT_ANTHROPIC_MODEL);
   let batchWindow = $state(120);
   let batchMax = $state(10);
   let dayFirst = $state(true);
@@ -42,10 +62,10 @@
   let captureHotkey = $state("Ctrl+Alt+Space");
   let kbPath = $state("");
 
-  let detail = $state<ConnectorDetail | null>(null);
-  let keyPresent = $state(false);
-  let keyDraft = $state("");
-  let keyBusy = $state(false);
+  let connectors = $state<ConnectorInfo[]>([]);
+  const selected = $derived(connectors.find((c) => c.id === connectorId) ?? null);
+  const opened = $derived(connectors.find((c) => c.id === openId) ?? null);
+  const counts = $derived(filterCounts(connectors));
 
   let owner = $state<OwnerInfo | null>(null);
   let aliasDraft = $state("");
@@ -60,15 +80,8 @@
   }
 
   function buildProvider(): Provider {
-    if (providerKind === "anthropic") {
-      return { kind: "anthropic", model: anthropicModel.trim() || DEFAULT_ANTHROPIC_MODEL };
-    }
     const model = connectorModel.trim();
-    return {
-      kind: "connector",
-      id: "claude-code",
-      ...(model ? { model } : {}),
-    };
+    return { kind: "connector", id: connectorId, ...(model ? { model } : {}) };
   }
 
   function buildConfig(): Config {
@@ -90,20 +103,17 @@
     dayFirst = cfg.day_first;
     bundleBudget = cfg.bundle_budget_tokens;
     captureHotkey = cfg.capture_hotkey;
-    if (cfg.provider.kind === "anthropic") {
-      providerKind = "anthropic";
-      anthropicModel = cfg.provider.model || DEFAULT_ANTHROPIC_MODEL;
-      connectorModel = "";
-    } else {
-      providerKind = "connector";
-      connectorModel = cfg.provider.model ?? "";
-      anthropicModel = DEFAULT_ANTHROPIC_MODEL;
-    }
+    connectorId = cfg.provider.id;
+    connectorModel = cfg.provider.model ?? "";
   }
 
   async function refreshStatus() {
-    detail = await connectorStatus();
-    keyPresent = await apiKeyPresent("anthropic");
+    checking = true;
+    try {
+      connectors = await connectorsList();
+    } finally {
+      checking = false;
+    }
   }
 
   async function load() {
@@ -113,11 +123,16 @@
       const cfg = await configGet();
       applyConfig(cfg);
       owner = await ownerGet();
-      await refreshStatus();
     } catch (err) {
       error = message(err);
     } finally {
       loading = false;
+    }
+    // Probing nine CLIs can take seconds; do not hold the page for it.
+    try {
+      await refreshStatus();
+    } catch (err) {
+      error = message(err);
     }
   }
 
@@ -140,36 +155,21 @@
     }
   }
 
-  async function saveKey() {
-    keyBusy = true;
-    error = "";
-    notice = "";
-    try {
-      await apiKeySet("anthropic", keyDraft);
-      keyDraft = "";
-      keyPresent = true;
-      notice = "API key saved to the OS keychain. The next ask will use it.";
-      await refreshStatus();
-    } catch (err) {
-      error = message(err);
-    } finally {
-      keyBusy = false;
-    }
+  /** Switch the connector Pith uses and save right away. */
+  async function useConnector(id: string) {
+    if (id === connectorId) return;
+    connectorId = id;
+    // A model name belongs to one connector; do not carry it to another.
+    connectorModel = "";
+    await saveSettings({ providerOrBatch: true });
   }
 
-  async function removeKey() {
-    keyBusy = true;
+  async function recheck() {
     error = "";
-    notice = "";
     try {
-      await apiKeyClear("anthropic");
-      keyPresent = false;
-      notice = "API key removed from the OS keychain.";
       await refreshStatus();
     } catch (err) {
       error = message(err);
-    } finally {
-      keyBusy = false;
     }
   }
 
@@ -218,9 +218,7 @@
     }
   }
 
-  async function copySignIn() {
-    const cmd = detail?.sign_in_command;
-    if (!cmd) return;
+  async function copySignIn(cmd: string) {
     try {
       await navigator.clipboard.writeText(cmd);
       copied = true;
@@ -234,6 +232,37 @@
     void load();
   });
 </script>
+
+{#snippet help(c: ConnectorInfo)}
+  {#if c.readiness === "found"}
+    <p class="hint">
+      Pith cannot check this sign-in without using your plan. A run will show an error if you are
+      signed out.
+    </p>
+  {:else if c.readiness === "not_on_path"}
+    <div class="help" role="status">
+      <span>{c.display_name} is not installed on this computer (binary not on PATH).</span>
+      {#if c.docs_url}
+        <a href={c.docs_url} target="_blank" rel="noreferrer">Install {c.display_name}</a>
+      {/if}
+      <span class="muted">Then choose Check again.</span>
+    </div>
+  {:else if c.readiness === "found_not_signed_in"}
+    <div class="help" role="status">
+      <span>{c.display_name} is installed but not signed in.</span>
+      {#if c.sign_in_command}
+        {@const command = c.sign_in_command}
+        <div class="cmd">
+          <code class="mono">{command}</code>
+          <button class="btn btn-sm" type="button" onclick={() => void copySignIn(command)}>
+            {copied ? "Copied" : "Copy"}
+          </button>
+        </div>
+      {/if}
+      <span class="muted">Run that in a terminal, then choose Check again.</span>
+    </div>
+  {/if}
+{/snippet}
 
 <main class="main settings">
   <h1>Settings</h1>
@@ -254,181 +283,231 @@
       <div class="help" role="status">{kbRestartNote}</div>
     {/if}
 
-    <section id="provider" class="settings-section">
-      <h2>Provider</h2>
-      <p class="muted">
-        Ask reloads this on every question. Filing keeps the process-start provider until you restart
-        Pith.
-      </p>
-      <label>
-        Pith uses
-        <select
-          class="field"
-          value={providerKind}
-          onchange={(e) => {
-            providerKind = e.currentTarget.value === "anthropic" ? "anthropic" : "connector";
-          }}
+    <div class="tabs" role="tablist" aria-label="Settings sections">
+      {#each TABS as [id, label] (id)}
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === id}
+          onclick={() => (tab = id)}
         >
-          <option value="connector">Claude Code (connector)</option>
-          <option value="anthropic">Anthropic API</option>
-        </select>
-      </label>
+          {label}
+        </button>
+      {/each}
+    </div>
 
-      {#if providerKind === "connector"}
-        <label>
-          Model override <span class="muted">(optional)</span>
-          <input class="field" bind:value={connectorModel} placeholder="Leave blank for connector default" />
-        </label>
-      {:else}
-        <label>
-          Anthropic model
-          <input class="field" bind:value={anthropicModel} required />
-        </label>
-      {/if}
-
-      {#if detail}
-        <div
-          class="help"
-          class:help-ok={detail.readiness === "ready" || (detail.readiness === "anthropic" && keyPresent)}
-        >
-          <b>Status</b>
-          <span>{detail.reason}</span>
-          {#if detail.docs_url && detail.readiness === "not_on_path"}
-            <a href={detail.docs_url} target="_blank" rel="noreferrer">Install docs</a>
-          {/if}
-          {#if detail.sign_in_command && detail.readiness === "found_not_signed_in"}
-            <div class="cmd">
-              <code class="mono">{detail.sign_in_command}</code>
-              <button class="btn btn-sm" type="button" onclick={() => void copySignIn()}>
-                {copied ? "Copied" : "Copy"}
-              </button>
-            </div>
-            <span class="muted">Run that in a terminal, then save settings again to re-check.</span>
-          {/if}
+    {#if tab === "connectors"}
+      <section id="provider" class="settings-section">
+        <div class="card settings-card conn-use">
+          <label class="conn-pick">
+            Pith uses
+            <select
+              class="field"
+              value={connectorId}
+              disabled={saving || connectors.length === 0}
+              onchange={(e) => void useConnector(e.currentTarget.value)}
+            >
+              {#each connectors as c (c.id)}
+                <option value={c.id}>{c.display_name} — {READINESS_LABEL[c.readiness]}</option>
+              {:else}
+                <option value={connectorId}>{connectorId}</option>
+              {/each}
+            </select>
+          </label>
+          <label class="conn-model">
+            Model <span class="muted">(optional)</span>
+            <input class="field" bind:value={connectorModel} placeholder="Connector default" />
+          </label>
+          <button
+            class="btn btn-primary"
+            type="button"
+            disabled={saving}
+            onclick={() => void saveSettings({ providerOrBatch: true })}
+          >
+            Save
+          </button>
+          <p class="hint conn-note">
+            Ask picks this up on the next question. Filing picks it up after you restart Pith.
+          </p>
         </div>
-      {/if}
 
-      <div class="row">
-        <button
-          class="btn btn-primary"
-          type="button"
-          disabled={saving}
-          onclick={() => void saveSettings({ providerOrBatch: true })}
-        >
-          Save provider
-        </button>
-        <button class="btn" type="button" disabled={saving} onclick={() => void refreshStatus()}>
-          Re-check
-        </button>
-      </div>
-    </section>
+        {#if selected}
+          {@render help(selected)}
+        {/if}
 
-    <section id="api-key" class="settings-section">
-      <h2>API key</h2>
-      <p class="muted">
-        Anthropic keys stay in the OS keychain (never in config.toml or the knowledge base). Env
-        <span class="mono">ANTHROPIC_API_KEY</span> remains a fallback.
-      </p>
-      {#if keyPresent}
-        <p class="mono muted">Key on file: sk-ant-••••••••</p>
-      {:else}
-        <p class="muted">No keychain key stored yet.</p>
-      {/if}
-      <label>
-        {keyPresent ? "Replace key" : "Anthropic API key"}
-        <input class="field" type="password" bind:value={keyDraft} autocomplete="off" />
-      </label>
+        <div class="row" role="group" aria-label="Filter connectors">
+          {#each FILTERS as [id, label] (id)}
+            <button class="pill" type="button" aria-pressed={filter === id} onclick={() => (filter = id)}>
+              {label}
+              {counts[id]}
+            </button>
+          {/each}
+          <button class="btn btn-sm" type="button" disabled={checking} onclick={() => void recheck()}>
+            {checking ? "Checking…" : "Check again"}
+          </button>
+        </div>
+
+        {#if connectors.length === 0}
+          <p class="muted">{checking ? "Checking installed CLIs…" : "No connectors found."}</p>
+        {:else}
+          <ul class="card conn-list">
+            {#each connectors.filter((c) => matchesFilter(c, filter)) as c (c.id)}
+              <li class="conn-row" class:sel={c.id === connectorId}>
+                <button class="conn-open" type="button" onclick={() => (openId = c.id)}>
+                  <span class="conn-text">
+                    <b>{c.display_name}</b>
+                    <span class="mono muted conn-id">{c.id}</span>
+                    <span class="conn-state tone-{readinessTone(c.readiness)}">
+                      {READINESS_LABEL[c.readiness]}{c.version ? ` · ${c.version}` : ""}
+                    </span>
+                  </span>
+                  {#if c.id === connectorId}
+                    <span class="hint">In use</span>
+                  {/if}
+                </button>
+                <button
+                  class="switch"
+                  type="button"
+                  role="switch"
+                  aria-checked={c.id === connectorId}
+                  aria-label="Use {c.display_name}"
+                  disabled={saving || c.id === connectorId}
+                  onclick={() => void useConnector(c.id)}
+                ></button>
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      </section>
+    {:else if tab === "kb"}
+      <section id="kb" class="settings-section">
+        <div class="card settings-card">
+          <div>
+            <b>Folder</b>
+            <div class="mono muted">{kbPath || "—"}</div>
+          </div>
+          <button class="btn" type="button" onclick={() => void changeKb()}>Change</button>
+        </div>
+      </section>
+    {:else if tab === "filing"}
+      <section id="filing" class="settings-section">
+        <label>
+          Batch window (seconds)
+          <input class="field" type="number" min="1" max="86400" bind:value={batchWindow} />
+        </label>
+        <label>
+          Batch max notes
+          <input class="field" type="number" min="1" bind:value={batchMax} />
+        </label>
+        <label class="check">
+          <input type="checkbox" bind:checked={dayFirst} />
+          Day-first dates (DD/MM vs MM/DD)
+        </label>
+        <div class="row">
+          <button
+            class="btn btn-primary"
+            type="button"
+            disabled={saving}
+            onclick={() => void saveSettings({ providerOrBatch: true })}
+          >
+            Save filing
+          </button>
+        </div>
+      </section>
+    {:else}
+      <section id="owner" class="settings-section">
+        <h2>Owner</h2>
+        <p class="muted">Name was set when the KB was created and cannot be renamed here.</p>
+        {#if owner}
+          <div class="card settings-card">
+            <div>
+              <b>{owner.name}</b>
+              <div class="muted">
+                {#if owner.aliases.length}
+                  Aliases: {owner.aliases.join(", ")}
+                {:else}
+                  No extra aliases yet.
+                {/if}
+              </div>
+            </div>
+          </div>
+        {/if}
+        <label>
+          Add aliases
+          <textarea class="field" rows="2" bind:value={aliasDraft} placeholder="Comma or newline separated"></textarea>
+        </label>
+        <div class="row">
+          <button class="btn" type="button" disabled={ownerBusy || !aliasDraft.trim()} onclick={() => void addAliases()}>
+            Add aliases
+          </button>
+        </div>
+      </section>
+
+      <section id="hotkey" class="settings-section">
+        <h2>Capture hotkey</h2>
+        <p class="muted">
+          Accelerator form for the global shortcut (for example <span class="mono">Ctrl+Alt+Space</span>).
+          Tray Capture still works if registration fails.
+        </p>
+        <label>
+          Hotkey
+          <input class="field" bind:value={captureHotkey} />
+        </label>
+        <div class="row">
+          <button class="btn btn-primary" type="button" disabled={saving} onclick={() => void saveSettings()}>
+            Save hotkey
+          </button>
+        </div>
+      </section>
+    {/if}
+  {/if}
+</main>
+
+{#if opened}
+  <div class="scrim" role="presentation" onclick={() => (openId = null)}></div>
+  <div class="drawer" role="dialog" aria-modal="true" aria-label={opened.display_name}>
+    <div class="drawer-head">
+      <b>{opened.display_name}</b>
+      <button class="btn btn-sm" type="button" aria-label="Close" onclick={() => (openId = null)}>Close</button>
+    </div>
+    <div class="drawer-body">
+      <dl class="dl">
+        <div>
+          <dt>CLI</dt>
+          <dd>
+            <span class="tone-{readinessTone(opened.readiness)}">{READINESS_LABEL[opened.readiness]}</span>
+            {#if opened.binary_path}
+              <span class="mono conn-path">{opened.binary_path}</span>
+            {/if}
+          </dd>
+        </div>
+        {#if opened.version}
+          <div>
+            <dt>Version</dt>
+            <dd class="mono">{opened.version}</dd>
+          </div>
+        {/if}
+        <div>
+          <dt>Id</dt>
+          <dd class="mono">{opened.id}</dd>
+        </div>
+      </dl>
+      {@render help(opened)}
       <div class="row">
-        <button
-          class="btn btn-primary"
-          type="button"
-          disabled={keyBusy || !keyDraft.trim()}
-          onclick={() => void saveKey()}
-        >
-          {keyPresent ? "Replace" : "Save"}
+        <button class="btn btn-sm" type="button" disabled={checking} onclick={() => void recheck()}>
+          {checking ? "Checking…" : "Check again"}
         </button>
-        {#if keyPresent}
-          <button class="btn" type="button" disabled={keyBusy} onclick={() => void removeKey()}>
-            Remove
+        {#if opened.id !== connectorId}
+          <button
+            class="btn btn-sm btn-primary"
+            type="button"
+            disabled={saving || !usable(opened)}
+            onclick={() => void useConnector(opened.id)}
+          >
+            Use for Pith
           </button>
         {/if}
       </div>
-    </section>
-
-    <section id="kb" class="settings-section">
-      <h2>Knowledge base</h2>
-      <div class="card settings-card">
-        <div>
-          <b>Folder</b>
-          <div class="mono muted">{kbPath || "—"}</div>
-        </div>
-        <button class="btn" type="button" onclick={() => void changeKb()}>Change</button>
-      </div>
-    </section>
-
-    <section id="filing" class="settings-section">
-      <h2>Filing</h2>
-      <label>
-        Batch window (seconds)
-        <input class="field" type="number" min="1" max="86400" bind:value={batchWindow} />
-      </label>
-      <label>
-        Batch max notes
-        <input class="field" type="number" min="1" bind:value={batchMax} />
-      </label>
-      <label class="check">
-        <input type="checkbox" bind:checked={dayFirst} />
-        Day-first dates (DD/MM vs MM/DD)
-      </label>
-      <button
-        class="btn btn-primary"
-        type="button"
-        disabled={saving}
-        onclick={() => void saveSettings({ providerOrBatch: true })}
-      >
-        Save filing
-      </button>
-    </section>
-
-    <section id="owner" class="settings-section">
-      <h2>Owner</h2>
-      <p class="muted">Name was set when the KB was created and cannot be renamed here.</p>
-      {#if owner}
-        <div class="card settings-card">
-          <div>
-            <b>{owner.name}</b>
-            <div class="muted">
-              {#if owner.aliases.length}
-                Aliases: {owner.aliases.join(", ")}
-              {:else}
-                No extra aliases yet.
-              {/if}
-            </div>
-          </div>
-        </div>
-      {/if}
-      <label>
-        Add aliases
-        <textarea class="field" rows="2" bind:value={aliasDraft} placeholder="Comma or newline separated"></textarea>
-      </label>
-      <button class="btn" type="button" disabled={ownerBusy || !aliasDraft.trim()} onclick={() => void addAliases()}>
-        Add aliases
-      </button>
-    </section>
-
-    <section id="hotkey" class="settings-section">
-      <h2>Capture hotkey</h2>
-      <p class="muted">
-        Accelerator form for the global shortcut (for example <span class="mono">Ctrl+Alt+Space</span>).
-        Tray Capture still works if registration fails.
-      </p>
-      <label>
-        Hotkey
-        <input class="field" bind:value={captureHotkey} />
-      </label>
-      <button class="btn btn-primary" type="button" disabled={saving} onclick={() => void saveSettings()}>
-        Save hotkey
-      </button>
-    </section>
-  {/if}
-</main>
+    </div>
+  </div>
+{/if}

@@ -84,9 +84,7 @@ knowledge-base/
 - **Lint pass (optional/periodic):** Flags contradictions (e.g., two owners on one ticket) or stale items with no update for 30+ days.
 
 ### Agent & Provider Layer
-- Pluggable backend so the user can choose:
-  - Direct API key (OpenAI, Anthropic, Google, local Ollama/OpenAI-compatible endpoints), or
-  - Local coding-agent integration (Coppice, Claude Code, Codex, Cursor CLI) that operates directly on the Markdown folder using standard file tools.
+- Pluggable backend so the user can choose a local coding-agent CLI (Claude Code, Codex, Cursor, Kilo Code, OpenCode, Copilot, Qwen Code, Kimi, Grok), run read-only through the shared Coppice connectors. Pith does not take API keys (no BYOK).
 - No hardcoded prompt hacks tied to a single vendor.
 
 ### Rich Output & Canvas Layer
@@ -108,7 +106,7 @@ The app treats the answer pane as a live workspace, not just a chat transcript:
 ### In Scope for V1
 1. Desktop app (Windows & Linux first) with a global-hotkey quick-capture box.
 2. Local Markdown folder with the `inbox/` + `state/` + `AGENTS.md` structure and git-backed history.
-3. Provider setup supporting at least one generic API key (OpenAI-compatible / Anthropic) and one local coding-agent CLI integration.
+3. Provider setup supporting the local coding-agent CLI connectors (Claude Code, Codex, Cursor, Kilo Code, OpenCode, Copilot, Qwen Code, Kimi, Grok).
 4. Ask UI with a split view: conversation on one side, sandboxed rich-output canvas (HTML, tables, Mermaid diagrams, HTML slides) on the other.
 5. Diff viewer and one-click undo for agent updates to `state/`.
 6. Basic export (save HTML / copy Markdown / download CSV).

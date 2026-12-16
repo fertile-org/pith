@@ -7,12 +7,15 @@ license.workspace = true
 [lib]
 name = "pith_core"
 
+[features]
+# Admits the built-in `mock` connector id in `Config::validate`. Off by default.
+mock = ["coppice-connectors/mock"]
+
 [dependencies]
 anyhow = "1"
 coppice-connectors = { path = "../connectors" }
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "5"
-keyring = "3.6"
 fs4 = "1.1.1"
 hex = "0.4"
 rand = "0.8"
@@ -23,6 +26,5 @@ sha2 = "0.10"
 tempfile = "3"
 thiserror = "1"
 toml = "0.8"
-ureq = { version = "2", features = ["json"] }
 unicode-normalization = "0.1"
 rusqlite = { version = "0.44.0", features = ["bundled"] }

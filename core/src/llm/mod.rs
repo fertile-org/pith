@@ -1,12 +1,10 @@
 //! Model access: one trait, several backends.
 
-pub mod anthropic;
-pub mod claude_code;
+pub mod connector;
 pub mod replay;
-pub mod secret;
 
 use crate::config::{Config, Provider};
-use anyhow::{bail, Result};
+use anyhow::Result;
 use serde_json::Value;
 use std::time::Duration;
 
@@ -74,13 +72,8 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub fn model_from_config(cfg: &Config) -> Result<Box<dyn Model>> {
     match &cfg.provider {
-        Provider::Connector { id, model } if id == coppice_connectors::CLAUDE_CODE => {
-            Ok(Box::new(claude_code::ClaudeCode::new(model.clone(), DEFAULT_TIMEOUT)?))
-        }
-        Provider::Connector { id, .. } => bail!("unsupported connector `{id}`: only claude-code is supported"),
-        Provider::Anthropic { model } => {
-            let key = secret::anthropic_api_key()?;
-            Ok(Box::new(anthropic::Anthropic::new(key, model.clone())))
+        Provider::Connector { id, model } => {
+            Ok(Box::new(connector::Connector::new(id, model.clone(), DEFAULT_TIMEOUT)?))
         }
     }
 }

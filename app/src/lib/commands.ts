@@ -13,9 +13,8 @@ export type Status = {
   worker_error: string | null;
 };
 
-export type Provider =
-  | { kind: "connector"; id: string; model?: string }
-  | { kind: "anthropic"; model: string };
+/** The only provider kind. A saved `anthropic` provider is migrated to the default connector on load. */
+export type Provider = { kind: "connector"; id: string; model?: string };
 
 export type Config = {
   kb_path: string | null;
@@ -247,11 +246,19 @@ export function configSave(config: Config): Promise<void> {
   return invoke("config_save", { config });
 }
 
-export type ConnectorDetail = {
-  readiness: "not_on_path" | "ready" | "found_not_signed_in" | "found" | "anthropic" | string;
-  reason: string;
+export type Readiness = "not_on_path" | "ready" | "found_not_signed_in" | "found";
+
+/** One of the connectors Pith can drive, with live CLI status. */
+export type ConnectorInfo = {
+  id: string;
+  display_name: string;
+  readiness: Readiness;
+  version: string | null;
+  binary_path: string | null;
   docs_url: string | null;
   sign_in_command: string | null;
+  /** True for the connector config.toml selects. */
+  selected: boolean;
 };
 
 export type OwnerInfo = {
@@ -259,20 +266,9 @@ export type OwnerInfo = {
   aliases: string[];
 };
 
-export function connectorStatus(): Promise<ConnectorDetail> {
-  return invoke("connector_status");
-}
-
-export function apiKeySet(provider: "anthropic", key: string): Promise<void> {
-  return invoke("api_key_set", { provider, key });
-}
-
-export function apiKeyClear(provider: "anthropic"): Promise<void> {
-  return invoke("api_key_clear", { provider });
-}
-
-export function apiKeyPresent(provider: "anthropic"): Promise<boolean> {
-  return invoke("api_key_present", { provider });
+/** Probes every connector's CLI in parallel; can take a few seconds when a CLI is slow. */
+export function connectorsList(): Promise<ConnectorInfo[]> {
+  return invoke("connectors_list");
 }
 
 export function ownerGet(): Promise<OwnerInfo> {

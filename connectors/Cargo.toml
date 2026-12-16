@@ -15,7 +15,15 @@ mock = []
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-
-[dev-dependencies]
 serde_json = "1"
 tempfile = "3"
+thiserror = "1"
+# `acp.rs` is the Coppice ACP client, which is tokio-based. `ConnectorModel`
+# builds a current-thread runtime per call, so no multi-thread runtime is needed.
+tokio = { version = "1", features = ["rt", "process", "io-util", "time", "sync", "macros"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros"] }
