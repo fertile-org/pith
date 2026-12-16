@@ -5,6 +5,7 @@
     configGet,
     configSave,
     connectorsList,
+    connectorTest,
     kbOpen,
     ownerAddAliases,
     ownerGet,
@@ -14,6 +15,7 @@
     type OwnerInfo,
     type Provider,
   } from "./commands";
+  import ConnectorHelp from "./ConnectorHelp.svelte";
   import {
     READINESS_LABEL,
     filterCounts,
@@ -45,6 +47,8 @@
   let filter = $state<ConnectorFilter>("all");
   let openId = $state<string | null>(null);
   let checking = $state(false);
+  let testing = $state(false);
+  let testResult = $state<{ id: string; ok: boolean; text: string } | null>(null);
 
   let loading = $state(true);
   let saving = $state(false);
@@ -70,8 +74,6 @@
   let owner = $state<OwnerInfo | null>(null);
   let aliasDraft = $state("");
   let ownerBusy = $state(false);
-
-  let copied = $state(false);
 
   function message(err: unknown): string {
     if (typeof err === "string") return err;
@@ -173,6 +175,27 @@
     }
   }
 
+  /** One real prompt on the user's plan. Explicit click only; one at a time. */
+  async function testConnector(c: ConnectorInfo) {
+    if (testing) return;
+    testing = true;
+    testResult = null;
+    try {
+      // The Model field belongs to the connector in use, not to every row.
+      const model = c.id === connectorId ? connectorModel : undefined;
+      testResult = { id: c.id, ok: true, text: await connectorTest(c.id, model) };
+    } catch (err) {
+      testResult = { id: c.id, ok: false, text: message(err) };
+    } finally {
+      testing = false;
+    }
+  }
+
+  function closeDrawer() {
+    openId = null;
+    testResult = null;
+  }
+
   async function changeKb() {
     error = "";
     const picked = await open({
@@ -218,51 +241,10 @@
     }
   }
 
-  async function copySignIn(cmd: string) {
-    try {
-      await navigator.clipboard.writeText(cmd);
-      copied = true;
-      setTimeout(() => (copied = false), 1500);
-    } catch {
-      error = "Could not copy to the clipboard.";
-    }
-  }
-
   onMount(() => {
     void load();
   });
 </script>
-
-{#snippet help(c: ConnectorInfo)}
-  {#if c.readiness === "found"}
-    <p class="hint">
-      Pith cannot check this sign-in without using your plan. A run will show an error if you are
-      signed out.
-    </p>
-  {:else if c.readiness === "not_on_path"}
-    <div class="help" role="status">
-      <span>{c.display_name} is not installed on this computer (binary not on PATH).</span>
-      {#if c.docs_url}
-        <a href={c.docs_url} target="_blank" rel="noreferrer">Install {c.display_name}</a>
-      {/if}
-      <span class="muted">Then choose Check again.</span>
-    </div>
-  {:else if c.readiness === "found_not_signed_in"}
-    <div class="help" role="status">
-      <span>{c.display_name} is installed but not signed in.</span>
-      {#if c.sign_in_command}
-        {@const command = c.sign_in_command}
-        <div class="cmd">
-          <code class="mono">{command}</code>
-          <button class="btn btn-sm" type="button" onclick={() => void copySignIn(command)}>
-            {copied ? "Copied" : "Copy"}
-          </button>
-        </div>
-      {/if}
-      <span class="muted">Run that in a terminal, then choose Check again.</span>
-    </div>
-  {/if}
-{/snippet}
 
 <main class="main settings">
   <h1>Settings</h1>
@@ -332,7 +314,7 @@
         </div>
 
         {#if selected}
-          {@render help(selected)}
+          <ConnectorHelp c={selected} />
         {/if}
 
         <div class="row" role="group" aria-label="Filter connectors">
@@ -353,7 +335,14 @@
           <ul class="card conn-list">
             {#each connectors.filter((c) => matchesFilter(c, filter)) as c (c.id)}
               <li class="conn-row" class:sel={c.id === connectorId}>
-                <button class="conn-open" type="button" onclick={() => (openId = c.id)}>
+                <button
+                  class="conn-open"
+                  type="button"
+                  onclick={() => {
+                    openId = c.id;
+                    testResult = null;
+                  }}
+                >
                   <span class="conn-text">
                     <b>{c.display_name}</b>
                     <span class="mono muted conn-id">{c.id}</span>
@@ -377,6 +366,9 @@
               </li>
             {/each}
           </ul>
+          <p class="hint">
+            The switch marks the connector Pith uses. Pith runs one at a time, so turning another on moves it.
+          </p>
         {/if}
       </section>
     {:else if tab === "kb"}
@@ -464,11 +456,11 @@
 </main>
 
 {#if opened}
-  <div class="scrim" role="presentation" onclick={() => (openId = null)}></div>
+  <div class="scrim" role="presentation" onclick={closeDrawer}></div>
   <div class="drawer" role="dialog" aria-modal="true" aria-label={opened.display_name}>
     <div class="drawer-head">
       <b>{opened.display_name}</b>
-      <button class="btn btn-sm" type="button" aria-label="Close" onclick={() => (openId = null)}>Close</button>
+      <button class="btn btn-sm" type="button" aria-label="Close" onclick={closeDrawer}>Close</button>
     </div>
     <div class="drawer-body">
       <dl class="dl">
@@ -492,10 +484,18 @@
           <dd class="mono">{opened.id}</dd>
         </div>
       </dl>
-      {@render help(opened)}
+      <ConnectorHelp c={opened} />
       <div class="row">
         <button class="btn btn-sm" type="button" disabled={checking} onclick={() => void recheck()}>
           {checking ? "Checking…" : "Check again"}
+        </button>
+        <button
+          class="btn btn-sm"
+          type="button"
+          disabled={testing || !usable(opened)}
+          onclick={() => void testConnector(opened)}
+        >
+          {testing ? "Testing…" : "Test connection"}
         </button>
         {#if opened.id !== connectorId}
           <button
@@ -508,6 +508,12 @@
           </button>
         {/if}
       </div>
+      <p class="hint">Sends one tiny prompt using your plan.</p>
+      {#if testResult && testResult.id === opened.id}
+        <p class={testResult.ok ? "settings-ok" : "form-error"} role="status">
+          {testResult.ok ? testResult.text : `Test failed: ${testResult.text}`}
+        </p>
+      {/if}
     </div>
   </div>
 {/if}

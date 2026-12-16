@@ -65,14 +65,17 @@ h1 { font-size: 20px; font-weight: 600; }
 textarea.field { height: auto; padding: 8px 12px; resize: vertical; }
 .field:focus, .btn:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
-.chip { display: inline-block; font-size: 12px; font-weight: 600; padding: 3px 8px; border-radius: 10px; white-space: nowrap; }
+.chip { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; padding: 3px 8px; border-radius: 10px; white-space: nowrap; text-decoration: none; }
+a.chip:hover { text-decoration: underline; }
+.chip .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; flex: none; }
+.chip-idle { color: var(--muted); background: var(--line-soft); }
 .chip-ok { color: var(--accent-ink); background: var(--accent-soft); }
 .chip-warn { color: var(--warn); background: var(--warn-soft); }
 .chip-info { color: var(--info); background: var(--info-soft); }
 .chip-count { font-size: 11px; color: var(--warn); background: var(--warn-soft); padding: 2px 8px; }
 
-.gate { max-width: 420px; display: flex; flex-direction: column; gap: 12px; }
-.gate label { display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
+.lbl { display: flex; flex-direction: column; gap: 6px; font-size: 13px; font-weight: 500; }
+.lbl .hint { font-weight: 400; }
 .form-error { color: var(--danger); }
 
 kbd { font-family: var(--mono); font-size: 11px; padding: 2px 6px; border: 1px solid var(--line-strong); border-radius: 4px; background: var(--surface); }
@@ -586,3 +589,30 @@ html.capture-window body {
 .dl > div { display: flex; gap: 12px; }
 .dl dt { width: 70px; flex: none; color: var(--muted); }
 .dl dd { margin: 0; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+
+/* First-run setup: centered two-step card. */
+.setup { flex: 1; display: flex; justify-content: center; padding: 48px 20px; }
+.setup-card { width: 100%; max-width: 520px; padding: 28px; display: flex; flex-direction: column; gap: 20px; align-self: flex-start; }
+.setup-card h1 { font-size: 22px; }
+.setup-form { display: flex; flex-direction: column; gap: 20px; }
+.steps { display: flex; flex-wrap: wrap; gap: 8px; font-size: 12px; color: var(--muted); }
+.steps .on { color: var(--accent-ink); font-weight: 700; }
+.picker { display: flex; gap: 8px; }
+.picker .field { flex: 1; min-width: 0; }
+.setup-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.setup-actions .btn-primary { margin-left: auto; }
+.setup-actions.end { justify-content: flex-end; }
+.radio-row { cursor: pointer; min-height: 52px; }
+.radio-row b { flex: 1; min-width: 0; }
+.radio-row input { width: 18px; height: 18px; accent-color: var(--accent); flex: none; }
+.radio-row .conn-state { display: inline; }
+.kbpath { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 40vw; }
+
+@media (max-width: 720px) {
+  /* The sidenav stays: it collapses to a row above (the only way to reach other screens). */
+  .main { padding: 20px 14px; }
+  .kbpath { display: none; }
+  .setup { padding: 20px 12px; }
+  .setup-card { padding: 20px 16px; }
+  .topbar { padding: 10px 14px; gap: 10px; }
+}

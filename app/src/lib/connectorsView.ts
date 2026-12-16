@@ -1,4 +1,4 @@
-import type { ConnectorInfo, Readiness } from "./commands";
+import type { ConnectorInfo, Readiness, Status } from "./commands";
 
 export type ConnectorFilter = "all" | "ready" | "attention";
 
@@ -33,4 +33,40 @@ export function filterCounts(list: ConnectorInfo[]): Record<ConnectorFilter, num
     ready: list.filter((c) => matchesFilter(c, "ready")).length,
     attention: list.filter((c) => matchesFilter(c, "attention")).length,
   };
+}
+
+export type ChipView = {
+  tone: "ok" | "warn" | "idle";
+  text: string;
+  /** Set when the chip should link to Settings. */
+  href: string | null;
+  /** Full error text for the hover title; never shown inline. */
+  title: string | null;
+};
+
+const CHIP_LABEL: Record<Exclude<Status["connector"], "ready">, string> = {
+  not_found: "not installed",
+  signed_out: "not signed in",
+  unsupported: "unsupported",
+};
+
+/** What the topbar model chip shows. Raw worker errors only ever go in `title`. */
+export function chipView(status: Pick<Status, "connector" | "connector_name" | "worker_error">): ChipView {
+  // The name is set by the same probe as `connector`; empty means no probe has finished yet.
+  if (!status.connector_name) {
+    return { tone: "idle", text: "Checking model…", href: null, title: null };
+  }
+  const name = status.connector_name;
+  if (status.connector !== "ready") {
+    return {
+      tone: "warn",
+      text: `${name}: ${CHIP_LABEL[status.connector]} · Fix`,
+      href: "#settings",
+      title: status.worker_error,
+    };
+  }
+  if (status.worker_error) {
+    return { tone: "warn", text: "Filing stopped · Fix", href: "#settings", title: status.worker_error };
+  }
+  return { tone: "ok", text: `${name} ready`, href: null, title: null };
 }
