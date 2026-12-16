@@ -1,5 +1,5 @@
-use pith_core::llm::anthropic::{build_request_body, extract_text};
-use pith_core::llm::claude_code::ClaudeCode;
+use coppice_connectors::ConnectorModel;
+use pith_core::llm::connector::Connector;
 use pith_core::llm::replay::{Recorder, Replay};
 use pith_core::llm::{extract_json, JsonRequest, Model, ModelError};
 use serde_json::{json, Value};
@@ -42,122 +42,93 @@ fn replay_hit_and_miss() {
     }
 }
 
-fn script(dir: &Path, body: &str) -> PathBuf {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let p = dir.join("fake-claude");
-        std::fs::write(&p, format!("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '9.9.9 (Claude Code)'; exit 0; fi\n{body}\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-        p
-    }
-    #[cfg(windows)]
-    {
-        let p = dir.join("fake-claude.cmd");
-        std::fs::write(&p, format!("@echo off\r\nif \"%1\"==\"--version\" (echo 9.9.9 (Claude Code) & exit /b 0)\r\n{body}\r\n")).unwrap();
-        p
-    }
+/// A fake CLI that answers `--version`, saves its stdin, and then runs `body`.
+#[cfg(unix)]
+fn fake_cli(dir: &Path, version: &str, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let p = dir.join("fake-cli");
+    let stdin = dir.join("stdin.txt");
+    std::fs::write(
+        &p,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '{version}'; exit 0; fi\ncat > {}\n{body}\n",
+            stdin.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p
 }
 
 #[cfg(unix)]
-const OK: &str = r#"echo '{"type":"system","subtype":"init"}'
-echo '{"type":"assistant"}'
-echo '{"type":"result","result":"{\"ok\":true}","is_error":false}'"#;
-#[cfg(windows)]
-const OK: &str = r#"echo {"type":"system","subtype":"init"}
-echo {"type":"assistant"}
-echo {"type":"result","result":"{\"ok\":true}","is_error":false}"#;
-#[cfg(unix)]
-const FAIL: &str = "echo boom >&2\nexit 1";
-#[cfg(windows)]
-const FAIL: &str = "echo boom 1>&2\r\nexit /b 1";
-#[cfg(unix)]
-const SLOW: &str = "sleep 30";
-#[cfg(windows)]
-const SLOW: &str = "ping -n 30 127.0.0.1 >nul";
+fn connector(id: &str, bin: PathBuf, timeout: Duration) -> Connector {
+    Connector::from_model(ConnectorModel::with_binary(id, bin, None, timeout).unwrap())
+}
 
+#[cfg(unix)]
+fn claude_fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../connectors/tests/fixtures/claude-code").join(format!("{name}.jsonl"))
+}
+
+#[cfg(unix)]
 #[test]
-fn claude_code_parses_result_event() {
+fn connector_replays_a_coppice_fixture_into_the_json_answer() {
     let dir = tempfile::tempdir().unwrap();
-    let m = ClaudeCode::with_binary(script(dir.path(), OK), None, Duration::from_secs(20));
-    assert_eq!(m.label(), "claude-code 9.9.9");
-    assert_eq!(m.complete_json(&req("sys", "usr")).unwrap(), json!({"ok":true}));
+    let bin = fake_cli(dir.path(), "2.1.300 (Claude Code)", &format!("cat {}", claude_fixture("done").display()));
+    let m = connector("claude-code", bin, Duration::from_secs(20));
+    assert_eq!(m.label(), "claude-code 2.1.300");
+    let got = m.complete_json(&req("SYSTEM-MARK", "USER-MARK")).unwrap();
+    assert_eq!(got["status"], "done");
+    assert_eq!(got["summary"], "Implemented the feature.");
+
+    // The prompt is Pith's system + user + schema instruction, in that order.
+    let sent = std::fs::read_to_string(dir.path().join("stdin.txt")).unwrap();
+    let (s, u, i) = (sent.find("SYSTEM-MARK"), sent.find("USER-MARK"), sent.find("Reply with JSON only"));
+    assert!(s < u && u < i && s.is_some() && i.is_some(), "{sent}");
+}
+
+#[cfg(unix)]
+#[test]
+fn connector_pulls_json_out_of_a_chatty_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    // printf, not echo: dash's echo would expand the `\n` escapes inside the JSON.
+    let body = r#"printf '%s\n' '{"type":"result","result":"Sure!\n```json\n{\"a\":1}\n```","is_error":false}'"#;
+    let m = connector("claude-code", fake_cli(dir.path(), "2.1.300", body), Duration::from_secs(20));
+    assert_eq!(m.complete_json(&req("s", "u")).unwrap(), json!({"a":1}));
 
     let d2 = tempfile::tempdir().unwrap();
-    let m = ClaudeCode::with_binary(script(d2.path(), FAIL), None, Duration::from_secs(20));
+    let body = r#"echo '{"type":"result","result":"no json at all","is_error":false}'"#;
+    let m = connector("claude-code", fake_cli(d2.path(), "2.1.300", body), Duration::from_secs(20));
+    assert!(matches!(m.complete_json(&req("s", "u")), Err(ModelError::BadOutput(_))));
+}
+
+#[cfg(unix)]
+#[test]
+fn connector_errors_map_to_model_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = connector("claude-code", fake_cli(dir.path(), "2.1.300", "echo boom >&2\nexit 1"), Duration::from_secs(20));
     match m.complete_json(&req("s", "u")) {
         Err(ModelError::Unavailable(msg)) => assert!(msg.contains("boom"), "{msg}"),
         other => panic!("{other:?}"),
     }
 
-    let d3 = tempfile::tempdir().unwrap();
-    let m = ClaudeCode::with_binary(script(d3.path(), SLOW), None, Duration::from_secs(1));
+    let d2 = tempfile::tempdir().unwrap();
+    let m = connector("claude-code", fake_cli(d2.path(), "2.1.300", "sleep 30"), Duration::from_secs(1));
     let t = std::time::Instant::now();
     assert!(matches!(m.complete_json(&req("s", "u")), Err(ModelError::Timeout)));
     assert!(t.elapsed() < Duration::from_secs(10));
 }
 
-#[test]
-fn claude_code_error_result_is_unavailable() {
-    let dir = tempfile::tempdir().unwrap();
-    #[cfg(unix)]
-    let body = r#"echo '{"type":"result","result":"Not logged in","is_error":true}'"#;
-    #[cfg(windows)]
-    let body = r#"echo {"type":"result","result":"Not logged in","is_error":true}"#;
-    let m = ClaudeCode::with_binary(script(dir.path(), body), None, Duration::from_secs(20));
-    assert!(matches!(m.complete_json(&req("s", "u")), Err(ModelError::Unavailable(_))));
-}
-
-#[test]
-fn anthropic_body_and_text() {
-    let body = build_request_body("claude-x", &req("SYS", "USR"));
-    assert_eq!(body["model"], "claude-x");
-    assert_eq!(body["max_tokens"], 8192);
-    assert!(body["system"].as_str().unwrap().starts_with("SYS"));
-    assert_eq!(body["messages"].as_array().unwrap().len(), 1);
-    assert_eq!(body["messages"][0]["role"], "user");
-    assert!(body["messages"][0]["content"].as_str().unwrap().contains("USR"));
-    let resp = json!({"content":[{"type":"text","text":"{\"a\":1}"}]});
-    assert_eq!(extract_text(&resp).unwrap(), "{\"a\":1}");
-    assert!(matches!(extract_text(&json!({"content":[]})), Err(ModelError::BadOutput(_))));
-}
-
 #[cfg(unix)]
 #[test]
-fn claude_code_prompt_goes_over_stdin_not_argv() {
+fn every_connector_id_builds_through_the_same_model() {
+    // Not signed in anywhere, so only the construction is checked: unknown ids are
+    // rejected, known ones accept a binary.
     let dir = tempfile::tempdir().unwrap();
-    let (args, stdin) = (dir.path().join("args.txt"), dir.path().join("stdin.txt"));
-    let body = format!(
-        "printf '%s\\n' \"$@\" > {}\ncat > {}\n{}",
-        args.display(),
-        stdin.display(),
-        r#"echo '{"type":"result","result":"{\"ok\":true}","is_error":false}'"#
-    );
-    let m = ClaudeCode::with_binary(script(dir.path(), &body), None, Duration::from_secs(20));
-    // 300 KB prompt: far past the 128 KiB single-argument cap.
-    let big = "x".repeat(300_000);
-    assert_eq!(m.complete_json(&req("SYSTEM-MARK", &big)).unwrap(), json!({"ok":true}));
-    let got = std::fs::read_to_string(&stdin).unwrap();
-    assert!(got.contains("SYSTEM-MARK") && got.len() > 300_000, "{}", got.len());
-    let argv = std::fs::read_to_string(&args).unwrap();
-    assert!(argv.lines().any(|l| l == "-p"), "{argv}");
-    assert!(!argv.contains("SYSTEM-MARK") && !argv.contains("xxxx"), "prompt leaked into argv");
-    assert!(argv.contains("--disallowedTools"));
-}
-
-#[cfg(unix)]
-#[test]
-fn claude_code_child_scratch_files_do_not_outlive_the_call() {
-    let dir = tempfile::tempdir().unwrap();
-    let seen = dir.path().join("tmpdir.txt");
-    let body = format!(
-        "printf '%s' \"$TMPDIR\" > {}\nmkdir -p \"$TMPDIR/scratch-from-child\"\ncat > /dev/null\n{}",
-        seen.display(),
-        r#"echo '{"type":"result","result":"{\"ok\":true}","is_error":false}'"#
-    );
-    let m = ClaudeCode::with_binary(script(dir.path(), &body), None, Duration::from_secs(20));
-    m.complete_json(&req("s", "u")).unwrap();
-    let tmp = PathBuf::from(std::fs::read_to_string(&seen).unwrap());
-    assert!(!tmp.as_os_str().is_empty() && tmp != std::env::temp_dir(), "{tmp:?}");
-    assert!(!tmp.exists(), "child scratch dir left behind: {tmp:?}");
+    let bin = fake_cli(dir.path(), "1.0.0", "exit 0");
+    for id in ["claude-code", "codex", "cursor", "kilo-code", "opencode", "copilot", "qwen-code", "kimi", "grok"] {
+        let m = connector(id, bin.clone(), Duration::from_secs(5));
+        assert!(m.label().starts_with(id), "{}", m.label());
+    }
+    assert!(ConnectorModel::with_binary("anthropic", bin, None, Duration::from_secs(5)).is_err());
 }
