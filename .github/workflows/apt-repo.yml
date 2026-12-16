@@ -1,0 +1,91 @@
+name: Apt repository
+
+# Publishes the signed apt repository to GitHub Pages when a release is
+# published, or when someone starts it by hand. Creating a draft does not run
+# it, and this workflow does not create or edit a release.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    # PITH_APT_SIGNING_KEY and PITH_APT_SIGNING_PASSPHRASE are secrets on this
+    # environment. They are not repository secrets and are not used by the
+    # packaging workflow.
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Choose the published release
+        id: rel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          EVENT_DRAFT: ${{ github.event.release.draft }}
+        run: node scripts/release/select-published-release.mjs
+      - name: Download release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.rel.outputs.tag }}
+          VERSION: ${{ steps.rel.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          gh release download "$TAG" --dir artifacts \
+            --pattern "Pith-${VERSION}-linux-amd64.deb"
+          test -f "artifacts/Pith-${VERSION}-linux-amd64.deb"
+      - name: Build the apt repository
+        env:
+          PITH_APT_SIGNING_KEY: ${{ secrets.PITH_APT_SIGNING_KEY }}
+          PITH_APT_SIGNING_PASSPHRASE: ${{ secrets.PITH_APT_SIGNING_PASSPHRASE }}
+          PITH_APT_KEY_FINGERPRINT: ${{ vars.PITH_APT_KEY_FINGERPRINT }}
+          VERSION: ${{ steps.rel.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "$PITH_APT_SIGNING_KEY" ]; then
+            echo "PITH_APT_SIGNING_KEY is not set" >&2
+            exit 1
+          fi
+          umask 077
+          printf '%s\n' "$PITH_APT_SIGNING_KEY" > "$RUNNER_TEMP/apt-key.asc"
+          printf '%s' "$PITH_APT_SIGNING_PASSPHRASE" > "$RUNNER_TEMP/apt-pass"
+          node scripts/release/apt-repo.mjs check-keyring \
+            --keyring app/src-tauri/linux/pith-archive-keyring.gpg \
+            --fingerprint "$PITH_APT_KEY_FINGERPRINT"
+          node scripts/release/apt-repo.mjs check-signing-key \
+            --key "$RUNNER_TEMP/apt-key.asc" \
+            --passphrase-file "$RUNNER_TEMP/apt-pass" \
+            --fingerprint "$PITH_APT_KEY_FINGERPRINT"
+          node scripts/release/apt-repo.mjs \
+            --deb "artifacts/Pith-${VERSION}-linux-amd64.deb" \
+            --out site \
+            --key "$RUNNER_TEMP/apt-key.asc" \
+            --passphrase-file "$RUNNER_TEMP/apt-pass"
+          rm -f "$RUNNER_TEMP/apt-key.asc" "$RUNNER_TEMP/apt-pass"
+          cp app/src-tauri/linux/pith-archive-keyring.gpg site/pith-archive-keyring.gpg
+          printf 'apt.pith.getcoppice.app\n' > site/CNAME
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v4

@@ -44,6 +44,33 @@ The workflow maps those to Tauri’s `APPLE_*` names. Optional repository variab
 
 If those secrets are missing or empty, macOS builds stay **unsigned** and still succeed. The release notes then include the quarantine / “Open Anyway” install note.
 
+## Apt repository (Linux)
+
+Publishing a release runs `.github/workflows/apt-repo.yml`, which deploys a signed `stable main` apt repo to GitHub Pages at `https://apt.pith.getcoppice.app` (custom domain already configured).
+
+Secrets and variables:
+
+| Name | Where | Purpose |
+| --- | --- | --- |
+| `PITH_APT_SIGNING_KEY` | `github-pages` environment secret | Armored private key that signs `InRelease` / `Release.gpg` |
+| `PITH_APT_SIGNING_PASSPHRASE` | `github-pages` environment secret | Passphrase for that key (empty string if unprotected) |
+| `PITH_APT_KEY_FINGERPRINT` | repository variable | 40-char fingerprint; must match the committed keyring and the signing key |
+
+The public keyring in git is `app/src-tauri/linux/pith-archive-keyring.gpg` (`Pith Archive Signing Key <apt@pith.getcoppice.app>`). Expected fingerprint (must match `PITH_APT_KEY_FINGERPRINT` and the `github-pages` signing secret):
+
+`8EC076AA3D42DBE5F87A1C72DEE9613C28AB06BD`
+
+Release packaging stamps Debian `Version` (`-rc.` → `~rc.`) on the `.deb` and checks that fingerprint. Wrong or missing fingerprint fails the Linux release leg and the apt-repo workflow.
+
+Install / upgrade on Ubuntu 22.04+:
+
+```sh
+sudo apt install ./Pith-<version>-linux-amd64.deb   # registers apt source
+sudo apt update && sudo apt upgrade pith           # later releases
+```
+
+Or add the source manually as in `.github/release-notes/install.md`, then `sudo apt install pith`.
+
 ## Local check after a signed build
 
 On a Mac with the downloaded `.dmg`:
@@ -52,3 +79,4 @@ On a Mac with the downloaded `.dmg`:
 spctl -a -vv /Applications/Pith.app
 xcrun stapler validate /Applications/Pith.app
 ```
+

@@ -13,12 +13,25 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const NUM = '(0|[1-9]\\d*)';
 const TAG_RE = new RegExp(`^v(${NUM}\\.${NUM}\\.${NUM}(-rc\\.${NUM})?)$`);
 
-function parseReleaseTag(tag) {
+export function parseReleaseTag(tag) {
   const match = typeof tag === 'string' ? TAG_RE.exec(tag) : null;
   if (!match) {
     throw new Error(`invalid release tag ${JSON.stringify(tag)}: expected vX.Y.Z or vX.Y.Z-rc.N`);
   }
   return { version: match[1], prerelease: match[5] !== undefined };
+}
+
+// Debian splits on the last hyphen, so 0.1.0-rc.7 is upstream 0.1.0 with
+// revision rc.7 and sorts AFTER the final 0.1.0. A tilde sorts before the
+// end of the upstream version, so 0.1.0~rc.7 < 0.1.0. The app version, git
+// tag, and installer file name keep the hyphen. Tauri writes Version as-is.
+const APP_VERSION_RE = new RegExp(`^${NUM}\\.${NUM}\\.${NUM}(-rc\\.${NUM})?$`);
+
+export function debianPackageVersion(appVersion) {
+  if (typeof appVersion !== 'string' || !APP_VERSION_RE.test(appVersion)) {
+    throw new Error(`invalid app version ${JSON.stringify(appVersion)}: expected X.Y.Z or X.Y.Z-rc.N`);
+  }
+  return appVersion.replace(/-rc\./, '~rc.');
 }
 
 async function setJsonVersion(file, version) {
