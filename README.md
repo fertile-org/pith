@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Send a quick note, ask anything</strong><br />
-  A local app for work notes. You write a line. Pith files it into quoted facts. When you ask a question, the answer cites those facts, and a claim it cannot support is marked.
+  Write work notes one line at a time. Ask anything later, and every answer cites what you wrote.
 </p>
 
 <p align="center">
