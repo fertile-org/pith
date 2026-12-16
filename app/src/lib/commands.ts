@@ -9,6 +9,8 @@ export type Status = {
   failed_count: number;
   open_questions: number;
   connector: Connector;
+  /** Display name of the configured connector. Empty until the first probe finishes. */
+  connector_name: string;
   worker_running: boolean;
   worker_error: string | null;
 };
@@ -269,6 +271,14 @@ export type OwnerInfo = {
 /** Probes every connector's CLI in parallel; can take a few seconds when a CLI is slow. */
 export function connectorsList(): Promise<ConnectorInfo[]> {
   return invoke("connectors_list");
+}
+
+/**
+ * Sends one tiny prompt through the connector, using the user's plan. Call only
+ * from an explicit click. Resolves with a short success line; rejects with the error text.
+ */
+export function connectorTest(id: string, model?: string): Promise<string> {
+  return invoke("connector_test", { id, model: model?.trim() || null });
 }
 
 export function ownerGet(): Promise<OwnerInfo> {

@@ -37,6 +37,7 @@ struct Inner {
     worker_running: bool,
     worker_error: Option<String>,
     connector: ConnectorStatus,
+    connector_name: String,
     probe_inflight: bool,
     /// Another kick arrived while a probe was running; run again when it finishes.
     probe_queued: bool,
@@ -60,6 +61,8 @@ struct StatusPayload {
     failed_count: usize,
     open_questions: usize,
     connector: ConnectorStatus,
+    /// Display name of the configured connector; same probe as `connector`, so they never disagree.
+    connector_name: String,
     worker_running: bool,
     worker_error: Option<String>,
 }
@@ -267,6 +270,7 @@ impl AppState {
             failed_count: 0,
             open_questions: 0,
             connector: ConnectorStatus::NotFound,
+            connector_name: String::new(),
             worker_running: false,
             worker_error: None,
         };
@@ -277,6 +281,7 @@ impl AppState {
                 worker_running: false,
                 worker_error: None,
                 connector: ConnectorStatus::NotFound,
+                connector_name: String::new(),
                 probe_inflight: false,
                 probe_queued: false,
                 last,
@@ -461,16 +466,18 @@ fn connectors_with_status(selected_id: &str) -> Vec<ConnectorOut> {
     })
 }
 
-fn probe_connector(cfg: &Config) -> ConnectorStatus {
+/// Status plus a display name for the chip; the id when the connector is unknown.
+fn probe_connector(cfg: &Config) -> (ConnectorStatus, String) {
     let Provider::Connector { id, .. } = &cfg.provider;
     let Some(desc) = coppice_connectors::get(id) else {
-        return ConnectorStatus::Unsupported;
+        return (ConnectorStatus::Unsupported, id.clone());
     };
-    match connector_info(desc, true).readiness.as_str() {
+    let status = match connector_info(desc, true).readiness.as_str() {
         "not_on_path" => ConnectorStatus::NotFound,
         "found_not_signed_in" => ConnectorStatus::SignedOut,
         _ => ConnectorStatus::Ready,
-    }
+    };
+    (status, desc.display_name.to_string())
 }
 
 fn read_counts(kb: &Kb) -> Result<(usize, usize, usize)> {
@@ -495,6 +502,7 @@ fn snapshot(inner: &Arc<Mutex<Inner>>) -> StatusPayload {
             failed_count,
             open_questions,
             connector: guard.connector,
+            connector_name: guard.connector_name.clone(),
             worker_running: guard.worker_running,
             worker_error: guard.worker_error.clone(),
         };
@@ -529,9 +537,11 @@ fn kick_probe(app: AppHandle, inner: Arc<Mutex<Inner>>) {
                 .map(|cfg| probe_connector(&cfg));
             let again = {
                 let mut guard = inner.lock().expect("state");
-                if let Some(status) = next {
+                if let Some((status, name)) = next {
                     guard.connector = status;
                     guard.last.connector = status;
+                    guard.connector_name = name.clone();
+                    guard.last.connector_name = name;
                 }
                 let queued = std::mem::take(&mut guard.probe_queued);
                 if !queued {
@@ -939,6 +949,25 @@ async fn connectors_list() -> Result<Vec<ConnectorOut>, String> {
     .await
 }
 
+/// One tiny real prompt through the connector. Spends the user's plan, so the UI
+/// calls it only from an explicit click.
+#[tauri::command]
+async fn connector_test(id: String, model: Option<String>) -> Result<String, String> {
+    block(move || {
+        use pith_core::llm::{connector::Connector, JsonRequest, Model};
+        let model = model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+        let connector = Connector::new(&id, model, Duration::from_secs(60))?;
+        let req = JsonRequest {
+            system: "Reply with JSON only".to_string(),
+            user: "Return {\"ok\":true}".to_string(),
+            schema: serde_json::json!({ "type": "object" }),
+        };
+        connector.complete_json(&req)?;
+        Ok(format!("{} answered.", connector.label()))
+    })
+    .await
+}
+
 #[tauri::command]
 async fn owner_get(state: State<'_, AppState>) -> Result<OwnerOut, String> {
     let kb = open_kb(&state)?;
@@ -1056,6 +1085,7 @@ pub fn run() {
             config_get,
             config_save,
             connectors_list,
+            connector_test,
             owner_get,
             owner_add_aliases,
             capture_show,

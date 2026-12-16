@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ConnectorInfo, Readiness } from "./commands";
-import { filterCounts, matchesFilter, readinessTone, usable } from "./connectorsView";
+import { chipView, filterCounts, matchesFilter, readinessTone, usable } from "./connectorsView";
 
 function info(id: string, readiness: Readiness): ConnectorInfo {
   return {
@@ -40,5 +40,41 @@ describe("connector list view", () => {
     expect(readinessTone("found")).toBe("muted");
     expect(readinessTone("not_on_path")).toBe("warning");
     expect(readinessTone("found_not_signed_in")).toBe("warning");
+  });
+});
+
+describe("topbar chip", () => {
+  const base = { connector: "ready" as const, connector_name: "Claude Code", worker_error: null };
+
+  it("shows a static ready chip", () => {
+    expect(chipView(base)).toEqual({ tone: "ok", text: "Claude Code ready", href: null, title: null });
+  });
+
+  it("links to Settings when the connector needs attention", () => {
+    expect(chipView({ ...base, connector: "not_found" })).toMatchObject({
+      tone: "warn",
+      text: "Claude Code: not installed · Fix",
+      href: "#settings",
+    });
+    expect(chipView({ ...base, connector: "signed_out" }).text).toBe("Claude Code: not signed in · Fix");
+    expect(chipView({ ...base, connector: "unsupported" }).text).toBe("Claude Code: unsupported · Fix");
+  });
+
+  it("keeps the raw worker error out of the text", () => {
+    const err = "model unavailable: spawn claude ENOENT";
+    const chip = chipView({ ...base, worker_error: err });
+    expect(chip.text).toBe("Filing stopped · Fix");
+    expect(chip.text).not.toContain("model unavailable");
+    expect(chip.title).toBe(err);
+    expect(chip.href).toBe("#settings");
+  });
+
+  it("does not warn before the first probe finishes", () => {
+    expect(chipView({ connector: "not_found", connector_name: "", worker_error: null })).toEqual({
+      tone: "idle",
+      text: "Checking model…",
+      href: null,
+      title: null,
+    });
   });
 });

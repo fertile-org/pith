@@ -9,15 +9,21 @@
   import Changes from "./lib/Changes.svelte";
   import Library from "./lib/Library.svelte";
   import Settings from "./lib/Settings.svelte";
+  import ConnectorHelp from "./lib/ConnectorHelp.svelte";
   import {
     captureShow,
     configGet,
+    configSave,
+    connectorsList,
     kbInit,
     kbOpen,
     splitAliases,
     status as fetchStatus,
+    type ConnectorInfo,
+    type KbInfo,
     type Status,
   } from "./lib/commands";
+  import { READINESS_LABEL, chipView, readinessTone, usable } from "./lib/connectorsView";
 
   const isCapture = getCurrentWindow().label === "capture";
 
@@ -37,6 +43,11 @@
   let aliases = $state("");
   let error = $state("");
   let busy = $state(false);
+  let step = $state<1 | 2>(1);
+  let connectors = $state<ConnectorInfo[]>([]);
+  let connectorId = $state("");
+  let checking = $state(false);
+  const picked = $derived(connectors.find((c) => c.id === connectorId) ?? null);
   let kbPath = $state("");
   let route = $state<Route>("ask");
   let libraryNoteId = $state<string | null>(null);
@@ -46,6 +57,7 @@
     failed_count: 0,
     open_questions: 0,
     connector: "not_found",
+    connector_name: "",
     worker_running: false,
     worker_error: null,
   });
@@ -85,38 +97,77 @@
   }
 
   async function pickFolder() {
-    const picked = await open({
+    const chosen = await open({
       directory: true,
       multiple: false,
       title: "Knowledge base folder",
     });
-    if (typeof picked === "string") {
-      folder = picked;
+    if (typeof chosen === "string") {
+      folder = chosen;
       error = "";
     }
   }
 
-  async function submit() {
+  async function loadConnectors() {
+    checking = true;
+    try {
+      connectors = await connectorsList();
+    } catch (err) {
+      error = message(err);
+    } finally {
+      checking = false;
+    }
+  }
+
+  /** Step 1 -> 2. Writes nothing; the KB and the model are saved together on Open Pith. */
+  async function toModelStep() {
     error = "";
     if (!folder) {
       error = "Choose a folder.";
       return;
     }
+    step = 2;
+    if (!connectorId) {
+      try {
+        connectorId = (await configGet()).provider.id;
+      } catch (err) {
+        error = message(err);
+      }
+    }
+    await loadConnectors();
+  }
+
+  function backToFolder() {
+    error = "";
+    step = 1;
+  }
+
+  /** Opens (or creates) the KB, then saves the chosen connector. Nothing is saved if the KB fails. */
+  async function submit() {
+    error = "";
+    if (!picked || !usable(picked)) return;
     busy = true;
     try {
+      let info: KbInfo;
       try {
-        const info = await kbOpen(folder);
-        await enter(info.root);
-        return;
+        info = await kbOpen(folder);
       } catch (err) {
         const text = message(err);
         if (!text.includes("not a knowledge base")) throw err;
+        if (!owner.trim()) {
+          step = 1;
+          error = "Owner name is required for a new folder.";
+          return;
+        }
+        info = await kbInit(folder, owner.trim(), splitAliases(aliases));
       }
-      if (!owner.trim()) {
-        error = "Owner name is required for a new folder.";
-        return;
-      }
-      const info = await kbInit(folder, owner.trim(), splitAliases(aliases));
+      const cfg = await configGet();
+      // A model name belongs to one connector; keep it only when the connector is unchanged.
+      const model = cfg.provider.id === picked.id ? cfg.provider.model : undefined;
+      await configSave({
+        ...cfg,
+        provider: { kind: "connector", id: picked.id, ...(model ? { model } : {}) },
+      });
       await enter(info.root);
     } catch (err) {
       error = message(err);
@@ -124,6 +175,8 @@
       busy = false;
     }
   }
+
+  const view = $derived(gate ? null : chipView(chip));
 
   onMount(() => {
     if (isCapture) return;
@@ -172,45 +225,112 @@
         <span class="spacer"></span>
         <button class="btn btn-sm" type="button" onclick={() => void captureShow()}>Capture</button>
       </header>
-      <main class="main">
-        <form
-          class="gate"
-          onsubmit={(event) => {
-            event.preventDefault();
-            void submit();
-          }}
-        >
-          <h1>Set up your knowledge base</h1>
-          <label>
-            Folder
-            <input class="field" readonly value={folder} />
-          </label>
-          <button class="btn" type="button" onclick={() => void pickFolder()} disabled={busy}>
-            Choose folder
-          </button>
-          <label>
-            Owner
-            <input class="field" bind:value={owner} autocomplete="name" />
-          </label>
-          <p class="muted">Required for a new folder. Ignored if this folder is already a knowledge base.</p>
-          <label>
-            Aliases
-            <textarea class="field" rows="3" bind:value={aliases}></textarea>
-          </label>
-          <p class="muted">Comma or newline separated.</p>
-          {#if error}
-            <p class="form-error" role="alert">{error}</p>
+      <main class="setup">
+        <div class="card setup-card">
+          <div class="steps" aria-label="Setup progress">
+            <span class:on={step === 1} aria-current={step === 1 ? "step" : undefined}>1 Knowledge base</span>
+            <span aria-hidden="true">›</span>
+            <span class:on={step === 2} aria-current={step === 2 ? "step" : undefined}>2 Model</span>
+          </div>
+          {#if step === 1}
+            <h1>Set up your knowledge base</h1>
+            <form
+              class="setup-form"
+              onsubmit={(event) => {
+                event.preventDefault();
+                void toModelStep();
+              }}
+            >
+              <label class="lbl">
+                Knowledge base folder
+                <span class="picker">
+                  <input class="field mono" readonly value={folder} placeholder="No folder chosen" />
+                  <button class="btn" type="button" onclick={() => void pickFolder()}>Choose…</button>
+                </span>
+                <span class="hint">
+                  Pick an empty folder to start a new knowledge base, or an existing one to open it.
+                </span>
+              </label>
+              <label class="lbl">
+                Owner
+                <input class="field" bind:value={owner} autocomplete="name" />
+                <span class="hint">
+                  Required for a new folder. Ignored if this folder is already a knowledge base.
+                </span>
+              </label>
+              <label class="lbl">
+                Aliases <span class="hint">optional</span>
+                <textarea class="field" rows="2" bind:value={aliases}></textarea>
+                <span class="hint">Comma or newline separated.</span>
+              </label>
+              {#if error}
+                <p class="form-error" role="alert">{error}</p>
+              {/if}
+              <div class="setup-actions end">
+                <button class="btn btn-primary" type="submit">Continue</button>
+              </div>
+            </form>
+          {:else}
+            <h1>Choose how Pith thinks</h1>
+            <p class="muted">
+              Pith uses an AI coding CLI already on this computer to file notes and answer questions.
+            </p>
+            {#if connectors.length === 0}
+              <p class="muted">{checking ? "Checking installed CLIs…" : "No connectors found."}</p>
+            {:else}
+              <div class="card conn-list" role="radiogroup" aria-label="Model connector">
+                {#each connectors as c (c.id)}
+                  <label class="conn-row radio-row" class:sel={c.id === connectorId}>
+                    <input
+                      type="radio"
+                      name="connector"
+                      value={c.id}
+                      checked={c.id === connectorId}
+                      disabled={busy}
+                      onchange={() => (connectorId = c.id)}
+                    />
+                    <b>{c.display_name}</b>
+                    <span class="conn-state tone-{readinessTone(c.readiness)}">{READINESS_LABEL[c.readiness]}</span>
+                  </label>
+                {/each}
+              </div>
+            {/if}
+            {#if picked}
+              <ConnectorHelp c={picked} />
+            {/if}
+            {#if error}
+              <p class="form-error" role="alert">{error}</p>
+            {/if}
+            <div class="setup-actions">
+              <button class="btn" type="button" disabled={busy} onclick={backToFolder}>Back</button>
+              <button class="btn" type="button" disabled={busy || checking} onclick={() => void loadConnectors()}>
+                {checking ? "Checking…" : "Check again"}
+              </button>
+              <button
+                class="btn btn-primary"
+                type="button"
+                disabled={busy || !picked || !usable(picked)}
+                onclick={() => void submit()}
+              >
+                {busy ? "Opening…" : "Open Pith"}
+              </button>
+            </div>
           {/if}
-          <button class="btn btn-primary" type="submit" disabled={busy}>Continue</button>
-        </form>
+        </div>
       </main>
     {:else}
       <header class="topbar">
         <span class="brand"><img src="/logo.png" alt="" width="24" height="24" /><b>Pith</b></span>
-        <span class="mono muted">{kbPath}</span>
+        <span class="mono muted kbpath">{kbPath}</span>
         <span class="spacer"></span>
-        {#if chip.worker_error}
-          <span class="muted">{chip.worker_error}</span>
+        {#if view}
+          {#if view.href}
+            <a class="chip chip-{view.tone}" href={view.href} title={view.title ?? undefined}>
+              <span class="dot"></span>{view.text}
+            </a>
+          {:else}
+            <span class="chip chip-{view.tone}"><span class="dot"></span>{view.text}</span>
+          {/if}
         {/if}
         <span class="chip {chip.failed_count > 0 ? 'chip-warn' : 'chip-ok'}">
           Filing: {chip.queue_len} queued
