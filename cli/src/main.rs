@@ -1,8 +1,9 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use anyhow::{bail, Context};
-use pith_core::config::Config;
+use pith_core::config::{Config, Provider};
 use coppice_connectors::probe::{self, ProbeEnv};
+use coppice_connectors::sign_in::{self, Readiness};
 use pith_core::filer;
 use pith_core::inbox;
 use pith_core::entities::Registry;
@@ -121,19 +122,23 @@ fn status(kb: &Kb) -> Result<()> {
     let reg = Registry::from_knowledge(&k);
     let st = state::compute(&k, &notes, &reg);
     println!("open questions: {}", questions::derive(&k, &reg, &st).len());
-    let desc = coppice_connectors::get(coppice_connectors::CLAUDE_CODE).context("claude-code connector")?;
+    // The connector the config selects, not a hardcoded one.
+    let cfg = Config::load_from(&Config::path())?;
+    let Provider::Connector { id, .. } = &cfg.provider;
+    let desc = coppice_connectors::get(id).with_context(|| format!("unknown connector `{id}`"))?;
     let home = dirs_home();
     let path = std::env::var_os("PATH").unwrap_or_default();
     let path = probe::augment_path(&home, &path);
     let lookup = |k: &str| std::env::var(k).ok();
     let env = ProbeEnv { home: &home, path: &path, command_override: None, env_lookup: &lookup };
     let report = probe::probe(desc, &env, Duration::from_secs(10));
-    let readiness = match (&report.binary, report.auth_ok()) {
-        (None, _) => "claude not found on PATH",
-        (Some(_), true) => "ready",
-        (Some(_), false) => "found, but not signed in",
+    let readiness = match sign_in::assess(desc, &env, report.binary.as_deref(), Duration::from_secs(10)) {
+        Readiness::NotOnPath => format!("{} not found on PATH", desc.binary),
+        Readiness::FoundNotSignedIn => "found, but not signed in".to_string(),
+        Readiness::Ready => "ready".to_string(),
+        Readiness::Found => "found (sign-in not checked)".to_string(),
     };
-    println!("claude-code: {readiness}");
+    println!("{}: {readiness}", desc.id);
     Ok(())
 }
 

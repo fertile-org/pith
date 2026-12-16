@@ -4,12 +4,11 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// Sensible Anthropic Messages API default when the user picks Anthropic.
-pub const DEFAULT_ANTHROPIC_MODEL: &str = "claude-sonnet-4-20250514";
-
 const BATCH_WINDOW_MAX_SECS: u64 = 86_400;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Which agent CLI answers Pith's questions. Serialized as
+/// `{ kind = "connector", id, model? }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Provider {
     Connector {
@@ -17,9 +16,29 @@ pub enum Provider {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
     },
-    Anthropic {
-        model: String,
-    },
+}
+
+/// Hand-rolled so an old config that says `kind = "anthropic"` (the removed
+/// API-key provider) still loads: any kind other than `connector` falls back to
+/// the default connector, and the next save writes `kind = "connector"`. The
+/// old Anthropic model name is not carried over: it names no connector model.
+impl<'de> Deserialize<'de> for Provider {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            kind: Option<String>,
+            id: Option<String>,
+            model: Option<String>,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        match raw.kind.as_deref() {
+            Some("connector") => Ok(Provider::Connector {
+                id: raw.id.ok_or_else(|| serde::de::Error::missing_field("id"))?,
+                model: raw.model,
+            }),
+            _ => Ok(Provider::default()),
+        }
+    }
 }
 
 impl Default for Provider {
@@ -87,17 +106,10 @@ impl Config {
         if self.capture_hotkey.trim().is_empty() {
             bail!("capture_hotkey must not be empty");
         }
-        match &self.provider {
-            Provider::Connector { id, .. } => {
-                if id != coppice_connectors::CLAUDE_CODE {
-                    bail!("unsupported connector `{id}`: only claude-code is supported");
-                }
-            }
-            Provider::Anthropic { model } => {
-                if model.trim().is_empty() {
-                    bail!("Anthropic model must not be empty");
-                }
-            }
+        // `get` admits `mock` only when the connectors crate is built with its `mock` feature.
+        let Provider::Connector { id, .. } = &self.provider;
+        if coppice_connectors::get(id).is_none() {
+            bail!("unknown connector `{id}`");
         }
         Ok(())
     }
