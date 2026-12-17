@@ -237,10 +237,13 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
-          shopt -s nullglob globstar
-          candidates=(app/src-tauri/target/**/bundle/deb/*.deb)
+          # The Cargo workspace root owns target/, so bundles land in ./target.
+          # find instead of globstar: macOS ships bash 3.2.
+          candidates=()
+          while IFS= read -r f; do candidates+=("$f"); done < <(
+            find target app/src-tauri/target -path '*/bundle/deb/*.deb' -type f 2>/dev/null | sort)
           if [ "${#candidates[@]}" -eq 0 ]; then
-            echo "no .deb under app/src-tauri/target" >&2
+            echo "no .deb under target/ or app/src-tauri/target" >&2
             exit 1
           fi
           src="${candidates[0]}"
@@ -261,7 +264,6 @@ jobs:
           BUNDLE: ${{ matrix.bundle }}
         run: |
           set -euo pipefail
-          shopt -s nullglob globstar
           mkdir -p dist
           versioned="Pith-${VERSION}-${PLATFORM}.${EXT}"
           stable="Pith-${PLATFORM}.${EXT}"
@@ -270,13 +272,18 @@ jobs:
             test -f "dist/$versioned"
           else
             case "$BUNDLE" in
-              dmg)  candidates=(app/src-tauri/target/**/bundle/dmg/*.dmg) ;;
-              nsis) candidates=(app/src-tauri/target/**/bundle/nsis/*.exe) ;;
+              dmg)  pattern='*/bundle/dmg/*.dmg' ;;
+              nsis) pattern='*/bundle/nsis/*.exe' ;;
               *) echo "unknown bundle $BUNDLE" >&2; exit 1 ;;
             esac
+            # The Cargo workspace root owns target/, so bundles land in ./target.
+            # find instead of globstar: macOS ships bash 3.2.
+            candidates=()
+            while IFS= read -r f; do candidates+=("$f"); done < <(
+              find target app/src-tauri/target -path "$pattern" -type f 2>/dev/null | sort)
             if [ "${#candidates[@]}" -eq 0 ]; then
-              echo "no installer found for $BUNDLE under app/src-tauri/target" >&2
-              find app/src-tauri/target -type f \( -name '*.dmg' -o -name '*.exe' \) 2>/dev/null || true
+              echo "no installer found for $BUNDLE under target/ or app/src-tauri/target" >&2
+              find target app/src-tauri/target -type f \( -name '*.dmg' -o -name '*.exe' \) 2>/dev/null || true
               exit 1
             fi
             src="${candidates[0]}"
