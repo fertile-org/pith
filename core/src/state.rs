@@ -33,6 +33,7 @@ pub struct DecisionRow {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShippedRow {
+    pub status: Option<ItemStatus>,
     pub what: String,
     pub project: Option<EntityId>,
     pub impact: Option<String>,
@@ -224,6 +225,10 @@ struct MetricAcc {
 pub fn compute(k: &Knowledge, notes: &[Note], reg: &Registry) -> State {
     let ctx = Ctx { reg };
     let (facts, retracted) = effective_facts(k);
+    let originals: HashMap<_, _> = k.records.iter().filter_map(|record| match record {
+        Record::Fact(f) => Some((&f.id, &f.body)),
+        _ => None,
+    }).collect();
     let captured: HashMap<&NoteId, _> = notes.iter().map(|n| (&n.id, n.captured_at)).collect();
 
     let mut ordered: Vec<(NaiveDate, chrono::DateTime<chrono::FixedOffset>, &Fact)> = facts
@@ -271,32 +276,27 @@ pub fn compute(k: &Knowledge, notes: &[Note], reg: &Registry) -> State {
                 });
                 acc.trace.add(f);
                 let st = &mut acc.st;
-                match op {
-                    ItemOp::Create | ItemOp::Assign => {
-                        if let Some(t) = to {
-                            st.owner = Some(ctx.map(t));
-                            st.since = Some(date);
-                            if *op == ItemOp::Assign && st.status == ItemStatus::Open {
-                                st.status = ItemStatus::InProgress;
-                            }
-                        }
-                        if let Some(p) = project {
-                            st.project = Some(ctx.map(p));
-                        }
+                // Extraction can include context from other operations. Apply only the
+                // event's own fields and additional fields changed by a correction.
+                let Some(FactBody::Item { to: old_to, to_status: old_status, due: old_due, project: old_project, .. }) =
+                    originals.get(&f.id) else { continue };
+                let assignment = matches!(op, ItemOp::Create | ItemOp::Assign);
+                if let Some(t) = to.as_ref().filter(|_| assignment || to != old_to) {
+                    st.owner = Some(ctx.map(t));
+                    st.since = Some(date);
+                    if *op == ItemOp::Assign && st.status == ItemStatus::Open {
+                        st.status = ItemStatus::InProgress;
                     }
-                    ItemOp::Status => {
-                        if let Some(s) = to_status {
-                            st.status = *s;
-                            st.since = Some(date);
-                        }
-                    }
-                    ItemOp::Due => st.due = due.clone(),
-                    ItemOp::LinkProject => {
-                        if project.is_some() {
-                            st.project = ctx.map_opt(project);
-                        }
-                    }
-                    ItemOp::Comment => {}
+                }
+                if let Some(status) = to_status.as_ref().filter(|_| *op == ItemOp::Status || to_status != old_status) {
+                    st.status = *status;
+                    st.since = Some(date);
+                }
+                if due != old_due || *op == ItemOp::Due {
+                    st.due = due.clone();
+                }
+                if project.is_some() && (assignment || *op == ItemOp::LinkProject || project != old_project) {
+                    st.project = ctx.map_opt(project);
                 }
             }
             FactBody::Decision { op, project, text, target } => {
@@ -346,11 +346,12 @@ pub fn compute(k: &Knowledge, notes: &[Note], reg: &Registry) -> State {
                     }
                 }
             }
-            FactBody::Shipped { what, project, impact } => {
+            FactBody::Shipped { what, project, impact, to_status } => {
                 let mut trace = Trace::new();
                 trace.add(f);
                 shipped.push((
                     ShippedRow {
+                        status: *to_status,
                         what: what.clone(),
                         project: ctx.map_opt(project),
                         impact: impact.clone(),
@@ -385,14 +386,12 @@ pub fn compute(k: &Knowledge, notes: &[Note], reg: &Registry) -> State {
             }
             FactBody::Idea { op, text, to_status } => {
                 let key = fold(text);
-                let status = match op {
-                    IdeaOp::Log => IdeaStatus::Open,
-                    IdeaOp::Status => to_status.unwrap_or(IdeaStatus::Open),
-                };
+                let changed = matches!(originals.get(&f.id), Some(FactBody::Idea { to_status: old, .. }) if old != to_status);
+                let status = if *op == IdeaOp::Status || changed { to_status.unwrap_or(IdeaStatus::Open) } else { IdeaStatus::Open };
                 match ideas.iter_mut().find(|i| i.key == key) {
                     Some(i) => {
                         i.trace.add(f);
-                        if *op == IdeaOp::Status {
+                        if *op == IdeaOp::Status || changed {
                             i.row.status = status;
                             i.row.when = date;
                         }

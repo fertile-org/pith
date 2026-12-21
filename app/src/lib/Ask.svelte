@@ -1,6 +1,14 @@
 <script lang="ts">
   import {
     ask,
+    answerTargets,
+    correctFact,
+    interpretFollowup,
+    libraryEntities,
+    undoBatch,
+    type Edits,
+    type EntityLists,
+    type Targets,
     factReplace,
     factRetract,
     libraryResolveCite,
@@ -26,9 +34,11 @@
   } from "./answerView";
   import { clientNoteIdFromCite, linkedFactsForCite } from "./libraryHelpers";
 
+  import EditableCell from "./EditableCell.svelte";
+  import { singleFact, previewChange } from "./answerEdits";
   import Correction from "./Correction.svelte";
   import { untrack } from "svelte";
-  import { chatContext, restoreHistory, type SessionEntry } from "./chatHistory";
+  import { chatContext, restoreHistory } from "./chatHistory";
   type Props = { connector: Connector; kbPath: string; revision: number };
   let { connector, kbPath, revision }: Props = $props();
 
@@ -56,6 +66,9 @@
   function selectChat(index: number, turn = chats[index]!.length - 1) {
     if (busy) return;
     confirmingDelete = false;
+    preview = null;
+    saved = null;
+    followupError = "";
     current = index;
     selected = turn;
     draft = "";
@@ -152,6 +165,8 @@
   async function runAsk(question: string, keepPrior: boolean) {
     const q = question.trim();
     if (!q || busy) return;
+    preview = null;
+    followupError = "";
     const index = keepPrior ? selected : session.length;
     const prior = keepPrior ? active : null;
     const context = chatContext(session.slice(0, index));
@@ -161,12 +176,12 @@
     wrongFor = null;
     sourceItem = null;
     if (!keepPrior) draft = "";
-    session[index] = { question: q, answer: prior?.answer ?? null, bundle: prior?.bundle ?? null, error: null };
+    session[index] = { question: q, corrections: prior?.corrections, answer: prior?.answer ?? null, bundle: prior?.bundle ?? null, error: null };
     selected = index;
     try {
       if (connectorNeedsSettings) throw new Error(connectorErrorMessage());
       const result = await ask(context + q);
-      session[index] = { question: q, ...result, error: null };
+      session[index] = { question: q, corrections: prior?.corrections, ...result, error: null };
     } catch (err) {
       session[index]!.error = message(err);
     } finally {
@@ -174,8 +189,94 @@
     }
   }
 
-  function submitAsk() {
-    void runAsk(draft, false);
+  let targets = $state<Targets>({});
+  let entities = $state<EntityLists | null>(null);
+  let preview = $state<ReturnType<typeof previewChange>>(null);
+  let saved = $state<{batch: string; title: string} | null>(null);
+  let followupError = $state("");
+  let interpreting = $state(false);
+  let loadingTargets = $state(false);
+
+  $effect(() => {
+    const bundle = active?.bundle;
+    const answer = view;
+    targets = {};
+    loadingTargets = false;
+    if (!bundle || !answer) return;
+    const citations = answer.rows.length ? answer.rows.map(r => r.citeIds)
+      : answer.claims.flatMap(c => (c.cites ?? []).map(id => [id]));
+    const ids = [...new Set(citations.map(c => singleFact(c, bundle)).filter((id): id is string => !!id))];
+    if (!ids.length) return;
+    let stale = false;
+    loadingTargets = true;
+    void answerTargets(ids).then(result => {
+      if (!stale) targets = result;
+    }).catch(err => {
+      if (!stale) actionError = message(err);
+    }).finally(() => { if (!stale) loadingTargets = false; });
+    void libraryEntities().then(result => { if (!stale) entities = result; }).catch(() => {});
+    return () => { stale = true; };
+  });
+
+  async function submitAsk(askOnly = false) {
+    const text = draft.trim();
+    if (!text || busy || loadingTargets || preview) return;
+    followupError = "";
+    if (!askOnly && Object.keys(targets).length && !connectorNeedsSettings) {
+      busy = interpreting = true;
+      try {
+        preview = previewChange(await interpretFollowup(targets, text), targets);
+        if (preview) return;
+      } catch (err) {
+        followupError = message(err);
+        return;
+      } finally {
+        busy = interpreting = false;
+      }
+    }
+    saved = null;
+    await runAsk(text, false);
+  }
+
+  async function saveChange(id: string, version: string, edits: Edits) {
+    if (busy) return false;
+    busy = true;
+    actionError = "";
+    try {
+      const { batch } = await correctFact(id, version, edits);
+      saved = { batch, title: targets[id].title };
+      if (preview && active) {
+        active.corrections = [...(active.corrections ?? []), { message: draft.trim(), ...saved }];
+        draft = "";
+      }
+      preview = null;
+      followupError = "";
+    } catch (err) {
+      actionError = message(err);
+      return false;
+    } finally {
+      busy = false;
+    }
+    await reask();
+    return true;
+  }
+
+  async function undoChange() {
+    if (!saved || busy) return;
+    busy = true;
+    try {
+      const batch = saved.batch;
+      await undoBatch(batch);
+      const entry = active?.corrections?.find(c => c.batch === batch);
+      if (entry) entry.undone = true;
+      saved = null;
+    } catch (err) {
+      actionError = message(err);
+      return;
+    } finally {
+      busy = false;
+    }
+    await reask();
   }
 
   async function reask() {
@@ -313,29 +414,6 @@
 </script>
 
 <section class="chat" aria-label="Conversation">
-  <div class="chat-actions">
-    <select class="field" aria-label="Chat history" disabled={busy} value={current}
-      onchange={(e) => selectChat(Number(e.currentTarget.value))}>
-      {#each chats as chat, i}
-        <option value={i}>{chat[0]?.question || "New chat"}</option>
-      {/each}
-    </select>
-    <button class="btn btn-sm" disabled={busy || !session.length} onclick={newChat}>New chat</button>
-    <button class="btn btn-sm" type="button" aria-label="Delete chat" title="Delete chat"
-      disabled={busy || !session.length} onclick={() => (confirmingDelete = true)}>
-      <svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
-        <path d="M2 5h16M7 5V2h6v3M4 5l1 13h10l1-13M8 8v7m4-7v7" />
-      </svg>
-    </button>
-  </div>
-  {#if confirmingDelete}
-    <div class="row">
-      <p>Delete this chat from this device?</p>
-      <button class="btn btn-sm" onclick={deleteChat}>Delete chat</button>
-      <button class="btn btn-sm" onclick={() => (confirmingDelete = false)}>Cancel</button>
-    </div>
-  {/if}
-  {#if storageError}<p class="form-error" role="alert">{storageError}</p>{/if}
   <div class="log">
     {#if session.length === 0}
       <p class="muted">Ask a question about your notes. Answers cite the sources they come from.</p>
@@ -351,6 +429,10 @@
           {/if}
         </p>
       {/if}
+      {#each entry.corrections ?? [] as correction}
+        <div class="you">{correction.message}</div>
+        <p class="muted">{correction.undone ? "Undid changes to" : "Updated"} {correction.title}</p>
+      {/each}
     {/each}
 
     {#each inlineQs as q (q.id)}
@@ -376,29 +458,80 @@
 
   </div>
 
-  <form
-    class="composer"
-    onsubmit={(event) => {
-      event.preventDefault();
-      submitAsk();
-    }}
-  >
-    <label class="sr-only" for="ask-input">Ask your notes</label>
-    <textarea
-      id="ask-input"
-      rows="1"
-      placeholder="Ask about your notes…"
-      bind:value={draft}
-      disabled={busy}
-      onkeydown={(event) => {
-        if (event.key === "Enter" && !event.shiftKey) {
-          event.preventDefault();
-          submitAsk();
-        }
+  {#if preview || followupError || confirmingDelete || storageError}
+    <div class="chat-notices">
+      {#if preview}
+        {@const change = preview}
+        <section class="card edit-preview" aria-label="Review changes">
+          <strong>{change.target.title}</strong>
+          {#each Object.entries(change.edits) as [field, value]}
+            <div><span class="muted">{field === "when" ? "Date" : field}</span>
+              {change.target.values[field] || "—"} → <b>{field === "status" ? value.replaceAll("_", " ") : value}</b>
+            </div>
+          {/each}
+          <div class="row">
+            <button class="btn btn-sm btn-primary" disabled={busy}
+              onclick={() => void saveChange(change.id, change.target.version, change.edits)}>Apply changes</button>
+            <button class="btn btn-sm" disabled={busy} onclick={() => { preview = null; actionError = ""; }}>Cancel</button>
+          </div>
+        </section>
+      {/if}
+      {#if followupError}
+        <div role="alert">{followupError}
+          <button class="btn btn-sm" disabled={busy} onclick={() => void submitAsk(true)}>Ask as a question</button>
+        </div>
+      {/if}
+      {#if confirmingDelete}
+        <div class="row">
+          <p>Delete this chat from this device?</p>
+          <button class="btn btn-sm" onclick={deleteChat}>Delete chat</button>
+          <button class="btn btn-sm" onclick={() => (confirmingDelete = false)}>Cancel</button>
+        </div>
+      {/if}
+      {#if storageError}<p class="form-error" role="alert">{storageError}</p>{/if}
+    </div>
+  {/if}
+  <footer class="chat-footer">
+    <div class="chat-actions">
+      <select class="field" aria-label="Chat history" disabled={busy} value={current}
+        onchange={(e) => selectChat(Number(e.currentTarget.value))}>
+        {#each chats as chat, i}
+          <option value={i}>{chat[0]?.question || "New chat"}</option>
+        {/each}
+      </select>
+      <button class="btn btn-sm" disabled={busy || !session.length} onclick={newChat}>New chat</button>
+      <button class="btn btn-sm" type="button" aria-label="Delete chat" title="Delete chat"
+        disabled={busy || !session.length} onclick={() => (confirmingDelete = true)}>
+        <svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+          <path d="M2 5h16M7 5V2h6v3M4 5l1 13h10l1-13M8 8v7m4-7v7" />
+        </svg>
+      </button>
+    </div>
+    <form
+      class="composer"
+      onsubmit={(event) => {
+        event.preventDefault();
+        submitAsk();
       }}
-    ></textarea>
-    <button class="btn btn-primary" type="submit" disabled={busy || !draft.trim()}>Ask</button>
-  </form>
+    >
+      <label class="sr-only" for="ask-input">Ask your notes</label>
+      <textarea
+        id="ask-input"
+        rows="1"
+        placeholder={Object.keys(targets).length ? "Ask or describe a correction…" : "Ask about your notes…"}
+        oninput={() => { preview = null; followupError = ""; }}
+        bind:value={draft}
+        disabled={busy}
+        onkeydown={(event) => {
+          if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+            event.preventDefault();
+            submitAsk();
+          }
+        }}
+      ></textarea>
+      <button class="btn btn-primary" type="submit" disabled={busy || loadingTargets || !!preview || !draft.trim()}>{interpreting ? "Reading…" : "Ask"}</button>
+    </form>
+  </footer>
 </section>
 
 <main class="answer-pane">
@@ -427,6 +560,12 @@
     </button>
   </div>
 
+  {#if saved}
+    <div class="row" role="status">
+      Updated {saved.title}
+      <button class="btn btn-sm" disabled={busy || !!preview} onclick={() => void undoChange()}>Undo</button>
+    </div>
+  {/if}
   {#if actionError}
     <p class="form-error" role="alert">{actionError}</p>
   {/if}
@@ -461,7 +600,7 @@
   {/if}
 
   {#if view && (paneState === "normal" || (paneState === "error" && active?.answer) || (busy && active?.answer))}
-    {#if busy && active?.answer}
+    {#if busy && !interpreting && active?.answer}
       <p class="muted" aria-live="polite">Updating answer…</p>
     {/if}
     <div class="card answer-card">
@@ -475,6 +614,12 @@
       </p>
 
       {#if view.kind === "table"}
+        <datalist id="edit-owner">
+          {#each entities?.people ?? [] as person}<option value={person.name}></option>{/each}
+        </datalist>
+        <datalist id="edit-project">
+          {#each entities?.projects ?? [] as project}<option value={project.name}></option>{/each}
+        </datalist>
         <div class="table-wrap">
           <table>
             <thead>
@@ -487,11 +632,19 @@
             </thead>
             <tbody>
               {#each view.rows as row, ri (ri)}
+                {@const id = active?.bundle && singleFact(row.citeIds, active.bundle)}
+                {@const target = id ? targets[id] : null}
                 <tr>
                   {#each view.columns as col (col.key)}
                     {@const value = cellDisplay(row.cells[col.key] ?? null)}
+                    {@const field = col.key === "date" ? "when" : col.key}
                     <td class:title-cell={col.key === "title"} class:date-cell={["date", "due", "since"].includes(col.key)}>
-                      {#if col.key === "status" && value}
+                      {#if id && target?.fields.includes(field)}
+                        {#key target.version}
+                          <EditableCell {target} {field} label={col.label} display={value} disabled={busy || !!preview}
+                            save={(next) => saveChange(id, target.version, { [field]: next })} />
+                        {/key}
+                      {:else if col.key === "status" && value}
                         <span class="status-tag" class:done={value === "done"} class:blocked={value === "blocked"}>
                           {value.replaceAll("_", " ")}
                         </span>
@@ -631,3 +784,10 @@
     </div>
   {/if}
 </main>
+
+<style>
+  .chat-notices { display: grid; gap: 10px; overflow: auto; max-height: 50%; overflow-wrap: anywhere; }
+  .edit-preview { display: grid; gap: 10px; }
+  .edit-preview span { display: inline-block; min-width: 66px; text-transform: capitalize; }
+  .edit-preview b { color: var(--accent-ink); }
+</style>

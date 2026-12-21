@@ -313,3 +313,30 @@ export function setCaptureHotkey(shortcut: string): Promise<void> {
 export function restartApp(): Promise<void> {
   return invoke("restart_app");
 }
+
+export type EditTarget = {
+  version: string;
+  fields: string[];
+  kind: string;
+  title: string;
+  values: Edits;
+};
+export type Targets = Record<string, EditTarget>;
+export type Followup =
+  | { action: "ask" }
+  | { action: "clarify"; message: string }
+  | { action: "edit"; id: string; edits: Edits };
+
+export function answerTargets(ids: string[]): Promise<Targets> {
+  return invoke("answer_targets", { ids });
+}
+
+export function interpretFollowup(targets: Targets, instruction: string): Promise<Followup> {
+  const rows = Object.entries(targets).map(([id, { title, kind, fields, values }]) =>
+    ({ id, title, kind, fields, values }));
+  return invoke("interpret_followup", { rows, instruction });
+}
+
+export function correctFact(factId: string, version: string, edits: Edits): Promise<Batch> {
+  return invoke("correct_fact", { factId, version, edits });
+}

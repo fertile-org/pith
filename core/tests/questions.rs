@@ -660,3 +660,48 @@ fn reviewed_changes_are_atomic_and_only_resolve_the_selected_doubt() {
     assert!(changed.facts[0].contains("Pith"));
     assert!(history.iter().all(|b| !b.facts.is_empty()));
 }
+
+#[test]
+fn answer_edit_is_atomic_versioned_and_undoable() {
+    let (_dir, kb) = setup();
+    let body = FactBody::Shipped { what: "Topup voucher UI".into(), to_status: None, project: None, impact: None };
+    write(&kb, "b1", vec![fact("f_ship", "b1", body, "shipped Topup voucher UI", &[], 0)],
+        vec![create("b1", "project/topup", EntityKind::Project, "Topup", true, 0)]);
+    let id = FactId::new("f_ship");
+    let targets = || questions::edit_targets(&kb, std::slice::from_ref(&id)).unwrap();
+    let version = targets()[&id].version.clone();
+    let mut edits = std::collections::BTreeMap::from([
+        ("project".into(), "Topup".into()), ("status".into(), "bogus".into()),
+    ]);
+    assert!(questions::correct_fact(&kb, &id, &version, &edits, now()).is_err());
+    assert!(world(&kb).2.shipped[0].project.is_none());
+    edits.insert("status".into(), "done".into());
+    let batch = questions::correct_fact(&kb, &id, &version, &edits, now()).unwrap();
+    let state = world(&kb).2;
+    assert_eq!(state.shipped[0].status, Some(ItemStatus::Done));
+    assert_eq!(state.shipped[0].project, Some(eid("project/topup")));
+    assert_eq!(targets()[&id].values["status"], "done");
+    assert!(questions::correct_fact(&kb, &id, &version, &edits, now()).is_err());
+    questions::undo_batch(&kb, &batch, ts(30, 1)).unwrap();
+    assert_eq!(targets()[&id].version, version);
+}
+
+#[test]
+fn answer_edit_applies_extra_fields_to_current_item_and_preserves_doubts() {
+    let (_dir, kb) = setup();
+    let mut body = item_body("item/test", None);
+    if let FactBody::Item { op, .. } = &mut body { *op = ItemOp::Create; }
+    write(&kb, "b1", vec![fact("f_task", "b1", body, "test", &[Doubt::NewEntity], 0)],
+        vec![create("b1", "person/alex", EntityKind::Person, "Alex", true, 0)]);
+    let id = FactId::new("f_task");
+    let targets = questions::edit_targets(&kb, std::slice::from_ref(&id)).unwrap();
+    let edits = std::collections::BTreeMap::from([
+        ("owner".into(), "Alex".into()), ("status".into(), "done".into()), ("when".into(), "2026-12-19".into()),
+    ]);
+    questions::correct_fact(&kb, &id, &targets[&id].version, &edits, now()).unwrap();
+    let state = world(&kb).2;
+    assert_eq!(state.items[&eid("item/test")].status, ItemStatus::Done);
+    assert_eq!(state.items[&eid("item/test")].owner, Some(eid("person/alex")));
+    assert_eq!(state.facts[&id].when, Some(questions::parse_when("2026-12-19").unwrap()));
+    assert_eq!(state.facts[&id].doubts, vec![Doubt::NewEntity]);
+}

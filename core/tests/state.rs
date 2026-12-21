@@ -319,7 +319,7 @@ fn merged_entity_rows_combine() {
 fn shipped_meeting_idea_rows() {
     let k = knowledge(
         vec![
-            fact("f1", "n1", "b1", FactBody::Shipped { what: "v1".into(), project: Some(eid("project/web")), impact: Some("big".into()) }, Some(d(2)), 0),
+            fact("f1", "n1", "b1", FactBody::Shipped { to_status: None, what: "v1".into(), project: Some(eid("project/web")), impact: Some("big".into()) }, Some(d(2)), 0),
             fact("f2", "n1", "b1", FactBody::Meeting { meeting_kind: Some("standup".into()), attendees: vec![eid("person/alex")] }, None, 1),
             fact("f3", "n1", "b1", FactBody::Idea { op: IdeaOp::Log, text: "Dark mode".into(), to_status: None }, None, 2),
             fact("f4", "n1", "b1", FactBody::Idea { op: IdeaOp::Status, text: "dark  mode".into(), to_status: Some(IdeaStatus::Parked) }, Some(d(6)), 3),

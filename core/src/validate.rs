@@ -140,6 +140,7 @@ fn convert(reg: &Registry, body: &RawBody, ck: &Checks, p: &mut Pending) -> Fact
             FactBody::Decision { op: *op, project, text: text.clone(), target }
         }
         RawBody::Shipped { what, project, impact } => FactBody::Shipped {
+            to_status: None,
             what: what.clone(),
             project: project.as_ref().map(|n| resolve(reg, EntityKind::Project, n, ck, p)),
             impact: impact.clone(),

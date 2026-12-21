@@ -254,16 +254,22 @@ pub(crate) fn body_text(body: &FactBody, reg: &Registry) -> String {
             let p = project.as_ref().map(|p| format!(" ({})", n(p))).unwrap_or_default();
             format!("decision {}{p}: {text}", tag(op))
         }
-        FactBody::Shipped { what, impact, .. } => match impact {
-            Some(i) => format!("shipped {what}: {i}"),
-            None => format!("shipped {what}"),
-        },
+        FactBody::Shipped { what, impact, project, to_status } => {
+            let mut s = format!("shipped {what}");
+            if let Some(p) = project { s += &format!(" project {}", n(p)); }
+            if let Some(st) = to_status { s += &format!(" status {}", tag(st)); }
+            if let Some(i) = impact { s += &format!(": {i}"); }
+            s
+        }
         FactBody::Metric { name, value, unit } => format!("metric {name}: {}", value_text(*value, unit.as_deref())),
         FactBody::Meeting { meeting_kind, attendees } => {
             let who: Vec<String> = attendees.iter().map(n).collect();
             format!("meeting {} with {}", meeting_kind.as_deref().unwrap_or(""), who.join(", "))
         }
-        FactBody::Idea { op, text, .. } => format!("idea {}: {text}", tag(op)),
+        FactBody::Idea { op, text, to_status } => {
+            let status = to_status.map(|s| format!(" status {}", tag(&s))).unwrap_or_default();
+            format!("idea {}: {text}{status}", tag(op))
+        }
         FactBody::Note { tags } => format!("note {}", tags.join(" ")),
     }
 }
@@ -276,7 +282,7 @@ fn value_text(v: f64, unit: Option<&str>) -> String {
     }
 }
 
-fn fact_item(f: &Fact, reg: &Registry) -> BundleItem {
+pub(crate) fn fact_item(f: &Fact, reg: &Registry) -> BundleItem {
     BundleItem {
         id: f.id.to_string(),
         kind: "fact".into(),
@@ -290,6 +296,14 @@ fn fact_item(f: &Fact, reg: &Registry) -> BundleItem {
                 "title": name_of(reg, item), "owner": to.as_ref().map(|id| name_of(reg, id)),
                 "status": to_status, "project": project.as_ref().map(|id| name_of(reg, id)),
                 "due": due.as_ref().map(when_text), "details": text, "action": op,
+            })),
+            FactBody::Shipped { what, project, impact, to_status } => Some(json!({
+                "title": format!("shipped {what}"), "project": project.as_ref().map(|id| name_of(reg, id)),
+                "status": to_status, "details": impact,
+            })),
+            FactBody::Idea { text, to_status, .. } => Some(json!({"title": text, "status": to_status})),
+            FactBody::Decision { text, project, .. } => Some(json!({
+                "title": text, "project": project.as_ref().map(|id| name_of(reg, id)),
             })),
             _ => None,
         },

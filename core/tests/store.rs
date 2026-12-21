@@ -79,7 +79,7 @@ fn all_bodies_and_corrections_round_trip() {
     let n = NoteId::new("n_20261212101500_aaaaaaaaaaaaa");
     let bodies = vec![
         FactBody::Decision { op: DecisionOp::Make, project: None, text: "x".into(), target: None },
-        FactBody::Shipped { what: "w".into(), project: None, impact: Some("i".into()) },
+        FactBody::Shipped { to_status: None, what: "w".into(), project: None, impact: Some("i".into()) },
         FactBody::Metric { name: "m".into(), value: 1.5, unit: Some("ms".into()) },
         FactBody::Meeting { meeting_kind: Some("sync".into()), attendees: vec![EntityId::new("person/a")] },
         FactBody::Idea { op: IdeaOp::Status, text: "i".into(), to_status: Some(IdeaStatus::Parked) },

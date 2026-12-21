@@ -76,6 +76,8 @@ pith --kb ~/notes ask "What is each person working on right now?"
 
 The desktop Ask view draws the same answer as a table or a board when the answer has rows. Each claim cites the fact it came from. An unconfirmed claim stays visible and is marked. Mark a claim Wrong to retract that fact or replace `owner`, `status`, `when`, `due`, or `project`.
 
+In Ask, click a supported owner, project, status or date cell to edit it. Choose an existing person or project and click **Save**. You can also type a correction in the conversation, such as “Set shipped Topup voucher UI to Done and its project to Topup.” Review the proposed changes and click **Apply changes**. Each correction updates one fact and can be undone in Ask or Changes. Rows without a single identifiable source fact stay read-only.
+
 <img src="website/public/home/ask.png" alt="Ask view: the question about current work, a status board for Alex and Sam, and an unconfirmed claim with the question New person: Sam?" width="720" />
 
 ### 5. Undo a filing

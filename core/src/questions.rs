@@ -509,7 +509,8 @@ pub fn parse_when(s: &str) -> Result<When> {
 fn valid_fields(body: &FactBody) -> &'static [&'static str] {
     match body {
         FactBody::Item { .. } => &["owner", "status", "due", "project", "when"],
-        FactBody::Decision { .. } | FactBody::Shipped { .. } => &["project", "when"],
+        FactBody::Decision { .. } => &["project", "when"],
+        FactBody::Shipped { .. } => &["status", "project", "when"],
         FactBody::Idea { .. } => &["status", "when"],
         FactBody::Metric { .. } | FactBody::Meeting { .. } | FactBody::Note { .. } => &["when"],
     }
@@ -548,7 +549,7 @@ fn edit_field(reg: &Registry, body: &mut FactBody, when: &mut Option<When>, fiel
         ("when", _) => *when = Some(parse_when(value)?),
         ("owner", FactBody::Item { to, .. }) => *to = Some(lookup(reg, EntityKind::Person, value)?),
         ("due", FactBody::Item { due, .. }) => *due = Some(parse_when(value)?),
-        ("status", FactBody::Item { to_status, .. }) => {
+        ("status", FactBody::Item { to_status, .. } | FactBody::Shipped { to_status, .. }) => {
             *to_status = Some(parse_status(value, "open, in_progress, blocked, done, dropped")?)
         }
         ("status", FactBody::Idea { to_status, .. }) => *to_status = Some(parse_status(value, "open, parked, done")?),
@@ -558,6 +559,61 @@ fn edit_field(reg: &Registry, body: &mut FactBody, when: &mut Option<When>, fiel
         _ => unreachable!("field checked against valid_fields"),
     }
     Ok(())
+}
+
+#[derive(serde::Serialize)]
+pub struct EditTarget {
+    pub version: String,
+    pub fields: &'static [&'static str],
+    pub kind: &'static str,
+    pub title: String,
+    pub values: BTreeMap<String, String>,
+}
+
+fn version(f: &Fact) -> Result<String> {
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(f)?)))
+}
+
+/// Resolve saved answer citations against the live knowledge base.
+pub fn edit_targets(kb: &Kb, ids: &[FactId]) -> Result<BTreeMap<FactId, EditTarget>> {
+    let w = world(kb)?;
+    let mut targets = BTreeMap::new();
+    for id in ids {
+        let Some(f) = w.st.facts.get(id) else { continue };
+        let item = crate::ask::fact_item(f, &w.reg);
+        let data = item.fields.unwrap_or_default();
+        let fields = valid_fields(&f.body);
+        let mut values = BTreeMap::new();
+        for &field in fields {
+            if let Some(v) = data[field].as_str() {
+                values.insert(field.into(), v.into());
+            }
+        }
+        if let Some(date) = item.date {
+            values.insert("when".into(), f.when.as_ref().map(fmt_when).unwrap_or_else(|| date.to_string()));
+        }
+        targets.insert(id.clone(), EditTarget {
+            version: version(f)?, fields, kind: f.body.type_name(),
+            title: data["title"].as_str().unwrap_or(&item.text).into(), values,
+        });
+    }
+    Ok(targets)
+}
+
+pub fn correct_fact(kb: &Kb, id: &FactId, expected: &str, edits: &BTreeMap<String, String>, now: DateTime<FixedOffset>) -> Result<BatchId> {
+    let w = world(kb)?;
+    let f = w.st.facts.get(id).context("This fact is gone. Refresh the answer.")?;
+    if version(f)? != expected { bail!("This fact changed. Refresh the answer before editing."); }
+    if edits.is_empty() { bail!("No changes to apply."); }
+    let mut body = f.body.clone();
+    let mut when = None;
+    for (field, value) in edits {
+        edit_field(&w.reg, &mut body, &mut when, field, value.trim())?;
+    }
+    let mut batch = Batch::new(now);
+    // A cell edit does not approve unrelated open questions.
+    batch.correct_resolving(CorrectionOp::Replace { fact: id.clone(), with: body, when }, Some(vec![]));
+    batch.commit(kb, &format!("correct fact {id}"))
 }
 
 /// Apply only reviewed fields to the same single fact shown in the preview.

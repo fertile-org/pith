@@ -103,6 +103,8 @@ pub enum FactBody {
     Shipped {
         what: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_status: Option<ItemStatus>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<EntityId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         impact: Option<String>,

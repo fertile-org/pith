@@ -2,6 +2,7 @@ import type { Answer, Bundle } from "./commands";
 
 export type SessionEntry = {
   question: string;
+  corrections?: { message: string; batch: string; title: string; undone?: boolean }[];
   answer: Answer | null;
   bundle: Bundle | null;
   error: string | null;

@@ -291,7 +291,8 @@ fn render(state: &State, reg: &Registry, notes: &[Note]) -> BTreeMap<String, Str
         for r in rows {
             let project = r.project.as_ref().map(|p| format!("{}: ", cx.name(p))).unwrap_or_default();
             let impact = r.impact.as_deref().map(|i| format!(" — {i}")).unwrap_or_default();
-            let _ = write!(out, "- {} · {project}{}{impact}{}", r.when, r.what, mark(r.confirmed));
+            let status = r.status.map(|s| format!("[{}] ", tag(&s))).unwrap_or_default();
+            let _ = write!(out, "- {} · {status}{project}{}{impact}{}", r.when, r.what, mark(r.confirmed));
             let links = cx.links(&r.facts, "../../");
             if !links.is_empty() {
                 let _ = write!(out, " · {links}");

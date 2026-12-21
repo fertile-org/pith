@@ -74,6 +74,17 @@ function orderKeys(keys: string[]): string[] {
   return [...preferred, ...rest];
 }
 
+function rowCitations(row: Record<string, unknown>): string[] {
+  const ids = new Set<string>();
+  if (typeof row.id === "string" && /^(row:|[fn]_)/.test(row.id)) ids.add(row.id);
+  for (const source of [row.cite, row.cites, row.citeIds]) {
+    for (const id of Array.isArray(source) ? source : [source]) {
+      if (typeof id === "string" && id) ids.add(id);
+    }
+  }
+  return [...ids];
+}
+
 function rowsFromObjectArray(list: unknown[]): { columns: TableColumn[]; rows: TableRow[] } | null {
   const objects = list.filter(isPlainObject);
   if (objects.length === 0) return null;
@@ -91,14 +102,7 @@ function rowsFromObjectArray(list: unknown[]): { columns: TableColumn[]; rows: T
   const rows: TableRow[] = objects.map((obj) => {
     const cells: Record<string, TableCell> = {};
     for (const key of keys) cells[key] = cellString(obj[key]);
-    const citeIds: string[] = [];
-    const id = obj.id;
-    if (typeof id === "string" && id.length > 0) citeIds.push(id);
-    const cites = obj.cites;
-    if (Array.isArray(cites)) {
-      for (const c of cites) if (typeof c === "string") citeIds.push(c);
-    }
-    return { cells, citeIds: [...new Set(citeIds)] };
+    return { cells, citeIds: rowCitations(obj) };
   });
   return { columns, rows };
 }
@@ -142,9 +146,7 @@ function columnsPlusRows(data: Record<string, unknown>): { columns: TableColumn[
     if (!isPlainObject(row)) continue;
     const cells: Record<string, TableCell> = {};
     for (const col of columns) cells[col.key] = cellString(row[col.key]);
-    const citeIds: string[] = [];
-    if (typeof row.id === "string") citeIds.push(row.id);
-    rows.push({ cells, citeIds });
+    rows.push({ cells, citeIds: rowCitations(row) });
   }
   return rows.length ? { columns, rows } : null;
 }
@@ -178,7 +180,9 @@ function synthesizeFromBundle(answer: Answer, bundle: Bundle): { columns: TableC
   const keys = ["title", "owner", "project", "status", "date", "due", "details", "action", "confirmed"]
     .filter((key) => {
       if (key === "action") return new Set(items.map((item) => item.fields?.action)).size > 1;
-      return ["title", "date", "status", "confirmed"].includes(key) || items.some((item) => item.fields?.[key]);
+      if (["title", "date", "status", "confirmed"].includes(key)) return true;
+      if (["owner", "project"].includes(key)) return items.some(item => item.fields && key in item.fields);
+      return items.some(item => item.fields?.[key]);
     });
   const columns = keys.map((key) => ({ key, label: labelFor(key) }));
   const rows: TableRow[] = items.map((item) => ({

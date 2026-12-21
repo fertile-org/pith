@@ -50,7 +50,8 @@ h1 { font-size: 20px; font-weight: 600; }
   .startup-track::before { width: 40%; animation: startup-slide 1.2s ease-in-out infinite alternate; }
 }
 @keyframes startup-slide { to { transform: translateX(150%); } }
-.topbar { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; padding: 12px 20px; border-bottom: 1px solid var(--line); background: var(--surface); }
+.app:has(.body-ask) { height: 100dvh; min-height: 0; }
+.topbar { position: sticky; top: 0; z-index: 10; flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 16px; padding: 12px 20px; border-bottom: 1px solid var(--line); background: var(--surface); }
 .brand { display: flex; align-items: center; gap: 10px; text-decoration: none; color: var(--ink); }
 .brand img { flex: none; }
 .brand b { font-size: 16px; }
@@ -158,8 +159,14 @@ html.capture-window body {
 
 .chip-danger { color: var(--danger); background: var(--danger-soft); }
 
-.body-ask { display: grid; grid-template-columns: 200px minmax(280px, 380px) 1fr; flex: 1; min-height: 0; }
-.body-ask .sidenav { flex: none; }
+/* Keep both scroll areas within the space left by the wrapping header. */
+.body-ask {
+  display: grid;
+  grid-template-columns: 200px minmax(280px, 380px) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  min-height: 0;
+}
+.body-ask .sidenav { overflow-y: auto; }
 
 .chat {
   border-right: 1px solid var(--line);
@@ -180,9 +187,19 @@ html.capture-window body {
   border-radius: 14px 14px 4px 14px;
   max-width: 90%;
 }
+.chat-footer {
+  flex: none;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
 .composer { display: flex; gap: 8px; align-items: flex-end; }
 .composer textarea {
   flex: 1;
+  min-width: 0;
+  max-height: 25dvh;
   min-height: 44px;
   padding: 10px 12px;
   border: 1px solid var(--line);
@@ -222,6 +239,7 @@ html.capture-window body {
   gap: 14px;
   overflow-y: auto;
 }
+.answer-pane > *, .log > * { flex-shrink: 0; }
 .answer-toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .answer-card { display: flex; flex-direction: column; gap: 16px; }
 .ask-state { padding: 18px; }
@@ -349,9 +367,15 @@ html.capture-window body {
 .dialog h2 { font-size: 16px; font-weight: 600; }
 
 @media (max-width: 900px) {
-  .body-ask { grid-template-columns: 1fr; }
+  .body-ask {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr) minmax(160px, 40%);
+  }
+  .answer-pane { grid-row: 2; }
+  .composer textarea { max-height: 12dvh; }
   .body-ask .sidenav { flex-direction: row; flex-wrap: wrap; border-right: 0; border-bottom: 1px solid var(--line); }
-  .chat { border-right: 0; border-bottom: 1px solid var(--line); max-height: 40vh; }
+  .chat { grid-row: 3; border-right: 0; border-top: 1px solid var(--line); padding: 10px 14px; gap: 6px; }
+  .chat-footer { padding-top: 6px; gap: 6px; }
 }
 
 @media (max-width: 720px) {
