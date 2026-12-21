@@ -447,3 +447,13 @@ fn owner_confirm_with_resolves_clears_only_that_doubt() {
     assert_eq!(f.status, Status::Unconfirmed);
     assert_eq!(f.doubts, vec![Doubt::RelativeDate]);
 }
+
+#[test]
+fn new_task_reported_done_keeps_its_owner_and_completion() {
+    let body = item(ItemOp::Create, "item/abc-1", Some("person/alex"), Some(ItemStatus::Done));
+    let k = knowledge(vec![fact("f1", "n1", "b1", body, Some(d(1)), 0)], base_entities());
+    let s = run(&k, &[note("n1", 1)]);
+    let task = &s.items[&eid("item/abc-1")];
+    assert_eq!(task.status, ItemStatus::Done);
+    assert_eq!(task.owner, Some(eid("person/alex")));
+}

@@ -370,7 +370,7 @@
         </nav>
         {#key kbPath}
           <div style:display={route === "ask" ? "contents" : "none"}>
-            <Ask connector={chip.connector} {kbPath} {revision} />
+            <Ask connector={chip.connector} {kbPath} {revision} visible={route === "ask"} />
           </div>
         {/key}
         {#if route === "questions"}

@@ -2,7 +2,9 @@
   import {
     ask,
     answerTargets,
-    correctFact,
+    correctFacts,
+    mergeWork,
+    type WorkMerge,
     interpretFollowup,
     libraryEntities,
     undoBatch,
@@ -34,13 +36,16 @@
   } from "./answerView";
   import { clientNoteIdFromCite, linkedFactsForCite } from "./libraryHelpers";
 
+  import MergeWork from "./MergeWork.svelte";
+  import { groupWork } from "./workGroups";
+  import { conversationTargets, liveWorkView, mergeCandidates, routeEdits } from "./workEditing";
   import EditableCell from "./EditableCell.svelte";
-  import { singleFact, previewChange } from "./answerEdits";
+  import { singleFact, previewChange, withChanges, mergeChanges, countChanges, type CellChanges } from "./answerEdits";
   import Correction from "./Correction.svelte";
   import { untrack } from "svelte";
   import { chatContext, restoreHistory } from "./chatHistory";
-  type Props = { connector: Connector; kbPath: string; revision: number };
-  let { connector, kbPath, revision }: Props = $props();
+  type Props = { connector: Connector; kbPath: string; revision: number; visible?: boolean };
+  let { connector, kbPath, revision, visible = true }: Props = $props();
 
   const key = untrack(() => "pith.chats.v1:" + kbPath);
   const history = restoreHistory(key);
@@ -51,7 +56,16 @@
   const active = $derived(session[selected] ?? null);
   let storageError = $state(history.error);
   let draft = $state("");
-  let busy = $state(false);
+  let working = $state(false);
+  let writing = $state<CellChanges>({});
+  let queued = $state<CellChanges>({});
+  const pending = $derived(mergeChanges(writing, queued));
+  const pendingCount = $derived(countChanges(pending));
+  const busy = $derived(working || pendingCount > 0);
+  let undoing = $state(false);
+  let merging = $state(false);
+  let recentMerge = $state<WorkMerge | null>(null);
+  let saveError = $state("");
 
   $effect(() => {
     if (history.error) return;
@@ -68,6 +82,8 @@
     confirmingDelete = false;
     preview = null;
     saved = null;
+    recentMerge = null;
+    saveError = "";
     followupError = "";
     current = index;
     selected = turn;
@@ -106,10 +122,19 @@
   let replaceValue = $state("");
   let actionError = $state("");
 
-  const view = $derived.by((): AnswerView | null => {
+  let targets = $state<Targets>({});
+  const original = $derived.by((): AnswerView | null => {
     if (!active?.answer || !active.bundle) return null;
     return buildAnswerView(active.answer, active.bundle);
   });
+
+  const view = $derived.by((): ReturnType<typeof groupWork> | null => {
+    if (!original || !active?.bundle) return null;
+    const base = liveWorkView(original, active.bundle, targets, active.changes ?? {});
+    return groupWork(withChanges(base, active.bundle, pending), active.bundle, targets);
+  });
+  const choices = $derived(view && active?.bundle ? mergeCandidates(view.rows, active.bundle, targets) : []);
+  const chatTargets = $derived(conversationTargets(view?.rows ?? [], targets));
 
   const paneState = $derived.by(() => {
     if (busy && !active?.answer) return "loading" as const;
@@ -167,39 +192,59 @@
     if (!q || busy) return;
     preview = null;
     followupError = "";
+    saveError = "";
+    recentMerge = null;
     const index = keepPrior ? selected : session.length;
     const prior = keepPrior ? active : null;
     const context = chatContext(session.slice(0, index));
-    busy = true;
+    working = true;
     confirmingDelete = false;
     actionError = "";
     wrongFor = null;
     sourceItem = null;
     if (!keepPrior) draft = "";
-    session[index] = { question: q, corrections: prior?.corrections, answer: prior?.answer ?? null, bundle: prior?.bundle ?? null, error: null };
+    session[index] = { question: q, changes: prior?.changes, corrections: prior?.corrections, answer: prior?.answer ?? null, bundle: prior?.bundle ?? null, error: null };
     selected = index;
     try {
       if (connectorNeedsSettings) throw new Error(connectorErrorMessage());
       const result = await ask(context + q);
+      saved = null;
       session[index] = { question: q, corrections: prior?.corrections, ...result, error: null };
     } catch (err) {
       session[index]!.error = message(err);
     } finally {
-      busy = false;
+      working = false;
     }
   }
 
-  let targets = $state<Targets>({});
   let entities = $state<EntityLists | null>(null);
   let preview = $state<ReturnType<typeof previewChange>>(null);
-  let saved = $state<{batch: string; title: string} | null>(null);
+  let saved = $state<{
+    batch: string;
+    fields: CellChanges;
+    previous?: CellChanges;
+    before: Targets;
+  } | null>(null);
+  let showSaved = $state(false);
+  $effect(() => {
+    showSaved = !!saved;
+    if (!saved) return;
+    const timer = setTimeout(() => showSaved = false, 6000);
+    return () => clearTimeout(timer);
+  });
+
   let followupError = $state("");
   let interpreting = $state(false);
   let loadingTargets = $state(false);
 
   $effect(() => {
     const bundle = active?.bundle;
-    const answer = view;
+    const answer = original;
+    if (!visible) return;
+    if (untrack(() => pendingCount > 0 || merging || undoing)) return;
+    recentMerge = null;
+    preview = null;
+    saved = null;
     targets = {};
     loadingTargets = false;
     if (!bundle || !answer) return;
@@ -223,60 +268,123 @@
     if (!text || busy || loadingTargets || preview) return;
     followupError = "";
     if (!askOnly && Object.keys(targets).length && !connectorNeedsSettings) {
-      busy = interpreting = true;
+      working = interpreting = true;
       try {
-        preview = previewChange(await interpretFollowup(targets, text), targets);
+        preview = previewChange(await interpretFollowup(chatTargets, text), chatTargets);
         if (preview) return;
       } catch (err) {
         followupError = message(err);
         return;
       } finally {
-        busy = interpreting = false;
+        working = interpreting = false;
       }
     }
     saved = null;
     await runAsk(text, false);
   }
 
-  async function saveChange(id: string, version: string, edits: Edits) {
-    if (busy) return false;
-    busy = true;
-    actionError = "";
+  async function applyMerge(primary: string, secondary: string) {
+    if (busy || preview) return;
+    working = merging = true;
+    saveError = "";
     try {
-      const { batch } = await correctFact(id, version, edits);
-      saved = { batch, title: targets[id].title };
-      if (preview && active) {
-        active.corrections = [...(active.corrections ?? []), { message: draft.trim(), ...saved }];
-        draft = "";
-      }
-      preview = null;
-      followupError = "";
-    } catch (err) {
-      actionError = message(err);
-      return false;
+      const { batch } = await mergeWork(kbPath, primary, secondary, targets);
+      const merge = { batch, primary, secondary };
+      targets[primary].merge = merge;
+      targets[secondary].merge = merge;
+      saved = null;
+      recentMerge = merge;
     } finally {
-      busy = false;
+      working = merging = false;
     }
-    await reask();
-    return true;
+  }
+
+  async function undoMerge(merge: WorkMerge) {
+    if (busy || preview) return;
+    working = undoing = true;
+    saveError = "";
+    try {
+      await undoBatch(merge.batch);
+      saved = null;
+      recentMerge = null;
+      // A previously superseded pair may become active again.
+      const ids = Object.keys(targets);
+      targets = {};
+      targets = await answerTargets(ids);
+    } catch (err) {
+      saveError = message(err);
+    } finally {
+      working = undoing = false;
+    }
+  }
+
+  function saveChange(id: string, edits: Edits) {
+    if (working || !active || !targets[id]) return;
+    actionError = "";
+    if (!pendingCount) saveError = "";
+    recentMerge = null;
+    queued = mergeChanges(queued, preview ? routeEdits(view?.rows ?? [], id, edits) : { [id]: edits });
+    if (!countChanges(writing)) void flushChanges();
+  }
+
+  // One writer per answer. Edits made during a write share the next batch,
+  // using the versions returned by the preceding successful write.
+  async function flushChanges() {
+    while (active && countChanges(queued)) {
+      const entry = active;
+      writing = queued;
+      queued = {};
+      const before: Targets = {};
+      const changes: Record<string, { version: string; edits: Edits }> = {};
+      for (const [id, edits] of Object.entries(writing)) {
+        before[id] = targets[id];
+        changes[id] = { version: targets[id].version, edits };
+      }
+      try {
+        const result = await correctFacts(kbPath, changes);
+        const accepted: CellChanges = {};
+        for (const [id, edits] of Object.entries(writing)) {
+          accepted[id] = {};
+          for (const field of Object.keys(edits)) {
+            accepted[id][field] = result.targets[id].values[field] ?? edits[field];
+          }
+        }
+        saved = { batch: result.batch, fields: accepted, before, previous: entry.changes };
+        targets = { ...targets, ...result.targets };
+        entry.changes = mergeChanges(entry.changes, accepted);
+        if (preview) {
+          const correction = { message: draft.trim(), title: preview.target.title, batch: result.batch };
+          entry.corrections = [...(entry.corrections ?? []), correction];
+          draft = "";
+          preview = null;
+        }
+        followupError = "";
+      } catch (err) {
+        const count = countChanges(writing);
+        saveError = `Couldn't save ${count} ${count === 1 ? "change" : "changes"}. ${message(err)}`;
+      } finally {
+        writing = {};
+      }
+    }
   }
 
   async function undoChange() {
-    if (!saved || busy) return;
-    busy = true;
+    if (!active || !saved || busy) return;
+    working = undoing = true;
+    saveError = "";
     try {
-      const batch = saved.batch;
+      const { batch, previous, before } = saved;
       await undoBatch(batch);
-      const entry = active?.corrections?.find(c => c.batch === batch);
+      active.changes = previous;
+      targets = { ...targets, ...before };
+      const entry = active.corrections?.find(c => c.batch === batch);
       if (entry) entry.undone = true;
       saved = null;
     } catch (err) {
-      actionError = message(err);
-      return;
+      saveError = message(err);
     } finally {
-      busy = false;
+      working = undoing = false;
     }
-    await reask();
   }
 
   async function reask() {
@@ -397,12 +505,12 @@
     return value;
   }
 
-  function boardGroups(v: AnswerView): { status: string; rows: AnswerView["rows"] }[] {
+  function boardGroups(v: ReturnType<typeof groupWork>) {
     const key =
       v.columns.find((c) => /^status$/i.test(c.key))?.key ??
       v.columns.find((c) => /status/i.test(c.key))?.key ??
       "status";
-    const map = new Map<string, AnswerView["rows"]>();
+    const map = new Map<string, typeof v.rows>();
     for (const row of v.rows) {
       const status = cellDisplay(row.cells[key] ?? null) || "Other";
       const list = map.get(status) ?? [];
@@ -471,7 +579,7 @@
           {/each}
           <div class="row">
             <button class="btn btn-sm btn-primary" disabled={busy}
-              onclick={() => void saveChange(change.id, change.target.version, change.edits)}>Apply changes</button>
+              onclick={() => void saveChange(change.id, change.edits)}>Apply changes</button>
             <button class="btn btn-sm" disabled={busy} onclick={() => { preview = null; actionError = ""; }}>Cancel</button>
           </div>
         </section>
@@ -521,7 +629,7 @@
         placeholder={Object.keys(targets).length ? "Ask or describe a correction…" : "Ask about your notes…"}
         oninput={() => { preview = null; followupError = ""; }}
         bind:value={draft}
-        disabled={busy}
+        disabled={working || (!!preview && pendingCount > 0)}
         onkeydown={(event) => {
           if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
             event.preventDefault();
@@ -544,28 +652,25 @@
       {/if}
     </h1>
     <span class="spacer"></span>
-    <button class="btn btn-sm" type="button" disabled={!view || busy} onclick={() => void copyMarkdown()}>
+    {#if view && choices.length >= 2}
+      <MergeWork {choices} {targets} columns={view.columns} disabled={busy || !!preview} apply={applyMerge} />
+    {/if}
+    <button class="btn btn-sm" type="button" disabled={!view || loadingTargets || busy} onclick={() => void copyMarkdown()}>
       Copy Markdown
     </button>
     <button
       class="btn btn-sm"
       type="button"
-      disabled={!view || view.kind === "text" || busy}
+      disabled={!view || loadingTargets || view.kind === "text" || busy}
       onclick={exportCsv}
     >
       Export CSV
     </button>
-    <button class="btn btn-sm" type="button" disabled={!view || busy} onclick={saveHtml}>
+    <button class="btn btn-sm" type="button" disabled={!view || loadingTargets || busy} onclick={saveHtml}>
       Save HTML
     </button>
   </div>
 
-  {#if saved}
-    <div class="row" role="status">
-      Updated {saved.title}
-      <button class="btn btn-sm" disabled={busy || !!preview} onclick={() => void undoChange()}>Undo</button>
-    </div>
-  {/if}
   {#if actionError}
     <p class="form-error" role="alert">{actionError}</p>
   {/if}
@@ -600,8 +705,14 @@
   {/if}
 
   {#if view && (paneState === "normal" || (paneState === "error" && active?.answer) || (busy && active?.answer))}
-    {#if busy && !interpreting && active?.answer}
-      <p class="muted" aria-live="polite">Updating answer…</p>
+    {#if active?.changes}
+      <div class="summary-note">
+        <span>Summary and claims predate your edits.</span>
+        {#if saved && !showSaved}
+          <button class="btn btn-sm" disabled={busy || !!preview} onclick={() => void undoChange()}>Undo last save</button>
+        {/if}
+        <button class="btn btn-sm" disabled={busy || !!preview} onclick={() => void reask()}>Refresh answer</button>
+      </div>
     {/if}
     <div class="card answer-card">
       <p>
@@ -632,17 +743,22 @@
             </thead>
             <tbody>
               {#each view.rows as row, ri (ri)}
-                {@const id = active?.bundle && singleFact(row.citeIds, active.bundle)}
-                {@const target = id ? targets[id] : null}
+                {@const direct = active?.bundle && singleFact(row.citeIds, active.bundle)}
+                {@const link = row.work?.manual && targets[row.work.primary]?.merge}
                 <tr>
                   {#each view.columns as col (col.key)}
                     {@const value = cellDisplay(row.cells[col.key] ?? null)}
-                    {@const field = col.key === "date" ? "when" : col.key}
+                    {@const field: string = col.key === "date" ? "when" : col.key}
+                    {@const id = row.work?.fields[field] ?? direct}
+                    {@const target = id ? targets[id] : null}
                     <td class:title-cell={col.key === "title"} class:date-cell={["date", "due", "since"].includes(col.key)}>
                       {#if id && target?.fields.includes(field)}
-                        {#key target.version}
-                          <EditableCell {target} {field} label={col.label} display={value} disabled={busy || !!preview}
-                            save={(next) => saveChange(id, target.version, { [field]: next })} />
+                        {@const saving = pending[id]?.[field] !== undefined}
+                        {#key id}
+                          <EditableCell {target} {field} label={col.label} display={value}
+                            pending={saving} saved={showSaved && saved?.fields[id]?.[field] !== undefined}
+                            disabled={working || !!preview || saving}
+                            save={(next) => saveChange(id, { [field]: next })} />
                         {/key}
                       {:else if col.key === "status" && value}
                         <span class="status-tag" class:done={value === "done"} class:blocked={value === "blocked"}>
@@ -650,6 +766,16 @@
                         </span>
                       {:else}
                         {value || "—"}
+                      {/if}
+                      {#if row.work && col.key === (view.columns.some(c => c.key === "title") ? "title" : view.columns[0].key)}
+                        <div class="work-label">
+                          {#if link}
+                            Merged
+                            <button disabled={busy || !!preview} onclick={() => void undoMerge(link)}>Undo merge</button>
+                          {:else}
+                            Task &amp; release
+                          {/if}
+                        </div>
                       {/if}
                     </td>
                   {/each}
@@ -680,6 +806,16 @@
                       </div>
                     {/if}
                   {/each}
+                  {#if row.work}
+                    {@const link = row.work.manual && targets[row.work.primary]?.merge}
+                    <div class="work-label">
+                      {#if link}
+                        Merged <button disabled={busy || !!preview} onclick={() => void undoMerge(link)}>Undo merge</button>
+                      {:else}
+                        Task &amp; release
+                      {/if}
+                    </div>
+                  {/if}
                   {#each row.citeIds as cite (cite)}
                     <button class="cite" type="button" onclick={() => void openSource(cite)}>{cite}</button>
                   {/each}
@@ -783,9 +919,58 @@
       </dl>
     </div>
   {/if}
+  {#if saveError || pendingCount || recentMerge || (saved && showSaved) || (working && !merging && !interpreting && active?.answer)}
+    <div class="save-notice" class:failed={!!saveError} role="status" aria-live="polite">
+      {#if saveError}
+        <span>{saveError}</span>
+        <button disabled={busy} onclick={() => { saveError = ""; void reask(); }}>Refresh</button>
+        <button aria-label="Dismiss error" onclick={() => saveError = ""}>×</button>
+      {:else if pendingCount || working}
+        <span class="spinner" aria-hidden="true"></span>
+        {#if pendingCount}
+          Saving {pendingCount} {pendingCount === 1 ? "change" : "changes"}…
+          {#if countChanges(queued)}<span>· {countChanges(queued)} queued</span>{/if}
+        {:else}
+          {undoing ? "Undoing changes…" : interpreting ? "Reading message…" : "Refreshing answer…"}
+        {/if}
+      {:else if recentMerge}
+        {@const link = recentMerge}
+        Rows merged · Both sources kept
+        <button disabled={!!preview} onclick={() => void undoMerge(link)}>Undo</button>
+        <button aria-label="Dismiss merge notice" onclick={() => recentMerge = null}>×</button>
+      {:else if saved}
+        {@const count = countChanges(saved.fields)}
+        <svg width="18" height="18" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <path d="m3 10 4 4 10-10" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        {count} {count === 1 ? "change" : "changes"} saved
+        <button disabled={!!preview} onclick={() => void undoChange()}>Undo</button>
+        <button aria-label="Dismiss saved changes" onclick={() => showSaved = false}>×</button>
+      {/if}
+    </div>
+  {/if}
 </main>
 
 <style>
+  .work-label { margin-top: 4px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; font-weight: 400; }
+  .work-label button { border: 0; background: transparent; padding: 0; font: inherit; color: var(--accent-ink); text-decoration: underline; cursor: pointer; }
+  .work-label button:disabled { cursor: default; opacity: .55; }
+  .summary-note { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; color: var(--muted); font-size: 13px; }
+  .save-notice {
+    position: sticky; bottom: 0; z-index: 2; align-self: center;
+    display: flex; align-items: center; gap: 10px; max-width: 100%; overflow-wrap: anywhere;
+    padding: 8px 14px; min-height: 44px; border-radius: 12px; box-shadow: 0 4px 16px #10251f26;
+    background: var(--accent-ink); color: white; font-size: 13px; font-weight: 500;
+  }
+  .save-notice.failed { background: var(--danger); }
+  .save-notice button { background: transparent; color: inherit; border: 0; border-left: 1px solid #ffffff55; padding: 5px 4px 5px 12px; font-weight: 600; cursor: pointer; }
+  .save-notice button:disabled { opacity: .55; cursor: default; }
+  .save-notice button:enabled:hover { text-decoration: underline; }
+  .spinner { width: 15px; height: 15px; border: 2px solid #ffffff66; border-top-color: white; border-radius: 50%; }
+  @media (prefers-reduced-motion: no-preference) {
+    .spinner { animation: spin .8s linear infinite; }
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
   .chat-notices { display: grid; gap: 10px; overflow: auto; max-height: 50%; overflow-wrap: anywhere; }
   .edit-preview { display: grid; gap: 10px; }
   .edit-preview span { display: inline-block; min-width: 66px; text-transform: capitalize; }

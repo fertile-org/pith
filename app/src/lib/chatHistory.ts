@@ -1,7 +1,9 @@
+import type { CellChanges } from "./answerEdits";
 import type { Answer, Bundle } from "./commands";
 
 export type SessionEntry = {
   question: string;
+  changes?: CellChanges;
   corrections?: { message: string; batch: string; title: string; undone?: boolean }[];
   answer: Answer | null;
   bundle: Bundle | null;

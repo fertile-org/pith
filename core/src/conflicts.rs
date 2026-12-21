@@ -45,15 +45,18 @@ enum Field {
     Project,
 }
 
-fn field_of(body: &FactBody) -> Option<Field> {
+fn fields_of(body: &FactBody) -> &'static [Field] {
     match body {
-        FactBody::Item { op: ItemOp::Create, to: Some(_), .. } | FactBody::Item { op: ItemOp::Assign, .. } => {
-            Some(Field::Owner)
+        FactBody::Item { op: ItemOp::Create, to_status: Some(ItemStatus::Done), to, .. } => {
+            if to.is_some() { &[Field::Owner, Field::Status] } else { &[Field::Status] }
         }
-        FactBody::Item { op: ItemOp::Status, .. } => Some(Field::Status),
-        FactBody::Item { op: ItemOp::Due, .. } => Some(Field::Due),
-        FactBody::Item { op: ItemOp::LinkProject, .. } => Some(Field::Project),
-        _ => None,
+        FactBody::Item { op: ItemOp::Create, to: Some(_), .. } | FactBody::Item { op: ItemOp::Assign, .. } => {
+            &[Field::Owner]
+        }
+        FactBody::Item { op: ItemOp::Status, .. } => &[Field::Status],
+        FactBody::Item { op: ItemOp::Due, .. } => &[Field::Due],
+        FactBody::Item { op: ItemOp::LinkProject, .. } => &[Field::Project],
+        _ => &[],
     }
 }
 
@@ -65,7 +68,7 @@ pub fn check(fact: &Fact, note: &Note, state: &State, same_batch: &[Fact]) -> Ve
         FactBody::Item { op, item, to, to_status, .. } => {
             let st = state.items.get(item);
             // Rule 1: done by someone who is not the owner.
-            if *op == ItemOp::Status && *to_status == Some(ItemStatus::Done) {
+            if matches!(op, ItemOp::Status | ItemOp::Create) && *to_status == Some(ItemStatus::Done) {
                 let me = EntityId::new(ME);
                 let actor = match (to, &fact.speaker) {
                     (Some(t), _) => Some(t),
@@ -113,10 +116,11 @@ pub fn check(fact: &Fact, note: &Note, state: &State, same_batch: &[Fact]) -> Ve
                 }
             }
             // Rule 5: out of order.
-            if let (Some(field), Some(st)) = (field_of(&fact.body), st) {
+            for field in fields_of(&fact.body) {
+                let Some(st) = st else { break };
                 let late = st.facts.iter().filter_map(|id| state.facts.get(id)).any(|e| {
                     e.id != fact.id
-                        && field_of(&e.body) == Some(field)
+                        && fields_of(&e.body).contains(field)
                         && effective_existing(e) > date
                         && note.captured_at > e.at
                 });

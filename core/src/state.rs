@@ -2,7 +2,7 @@
 //! merged, facts folded in effective order. Output is deterministic.
 
 use crate::entities::Registry;
-use crate::ids::{EntityId, FactId, NoteId};
+use crate::ids::{BatchId, EntityId, FactId, NoteId};
 use crate::inbox::Note;
 use crate::records::*;
 use crate::store::Knowledge;
@@ -68,6 +68,13 @@ pub struct IdeaRow {
     pub confirmed: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct WorkMerge {
+    pub primary: FactId,
+    pub secondary: FactId,
+    pub batch: BatchId,
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct State {
     pub items: BTreeMap<EntityId, ItemState>,
@@ -78,6 +85,8 @@ pub struct State {
     pub ideas: Vec<IdeaRow>,
     /// Effective facts after corrections.
     pub facts: BTreeMap<FactId, Fact>,
+    /// Live owner pairs indexed by either source. Both facts remain independent.
+    pub work_merges: BTreeMap<FactId, WorkMerge>,
 }
 
 /// Drop the doubts an owner correction settles; model corrections settle none.
@@ -93,7 +102,8 @@ fn settle(f: &mut Fact, c: &Correction) {
 
 /// Apply corrections (in `at` order, then id) to the facts of `k`.
 /// Facts retracted by an unconfirmed (model-made) correction are also returned.
-fn effective_facts(k: &Knowledge) -> (BTreeMap<FactId, Fact>, Vec<Fact>) {
+fn effective_facts(k: &Knowledge) -> (BTreeMap<FactId, Fact>, Vec<Fact>, BTreeMap<FactId, WorkMerge>) {
+    let mut pairs = Vec::new();
     let mut facts: BTreeMap<FactId, Fact> = BTreeMap::new();
     let mut corrections: Vec<Correction> = Vec::new();
     let mut model_retracted = Vec::new();
@@ -139,13 +149,33 @@ fn effective_facts(k: &Knowledge) -> (BTreeMap<FactId, Fact>, Vec<Fact>) {
                     };
                 }
             }
+            CorrectionOp::MergeWork { primary, secondary } => {
+                if c.source == CorrectionSource::Owner && owner_confirmed && primary != secondary {
+                    pairs.push(WorkMerge { primary: primary.clone(), secondary: secondary.clone(), batch: c.batch });
+                }
+            }
             CorrectionOp::MergeEntity { .. }
             | CorrectionOp::ConfirmEntity { .. }
             | CorrectionOp::RetractEntity { .. }
             | CorrectionOp::RetractAlias { .. } => {}
         }
     }
-    (facts, model_retracted)
+    // Undoing a retraction can revive an older pair. Keep the newest live
+    // choice for each source, and never expose half a pair.
+    let mut merges = BTreeMap::new();
+    for pair in pairs.into_iter().rev() {
+        if [&pair.primary, &pair.secondary].into_iter().all(|id| {
+            !merges.contains_key(id) && facts.get(id).is_some_and(|f| is_work(&f.body))
+        }) {
+            merges.insert(pair.primary.clone(), pair.clone());
+            merges.insert(pair.secondary.clone(), pair);
+        }
+    }
+    (facts, model_retracted, merges)
+}
+
+pub(crate) fn is_work(body: &FactBody) -> bool {
+    matches!(body, FactBody::Item { .. } | FactBody::Shipped { .. })
 }
 
 struct Ctx<'a> {
@@ -224,7 +254,7 @@ struct MetricAcc {
 
 pub fn compute(k: &Knowledge, notes: &[Note], reg: &Registry) -> State {
     let ctx = Ctx { reg };
-    let (facts, retracted) = effective_facts(k);
+    let (facts, retracted, work_merges) = effective_facts(k);
     let originals: HashMap<_, _> = k.records.iter().filter_map(|record| match record {
         Record::Fact(f) => Some((&f.id, &f.body)),
         _ => None,
@@ -288,7 +318,9 @@ pub fn compute(k: &Knowledge, notes: &[Note], reg: &Registry) -> State {
                         st.status = ItemStatus::InProgress;
                     }
                 }
-                if let Some(status) = to_status.as_ref().filter(|_| *op == ItemOp::Status || to_status != old_status) {
+                // A completion report may be the first mention of this task.
+                let created_done = *op == ItemOp::Create && *to_status == Some(ItemStatus::Done);
+                if let Some(status) = to_status.as_ref().filter(|_| *op == ItemOp::Status || created_done || to_status != old_status) {
                     st.status = *status;
                     st.since = Some(date);
                 }
@@ -476,6 +508,7 @@ pub fn compute(k: &Knowledge, notes: &[Note], reg: &Registry) -> State {
             })
             .collect(),
         facts,
+        work_merges,
     }
 }
 

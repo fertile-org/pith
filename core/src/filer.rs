@@ -163,7 +163,7 @@ fn first_line(text: &str) -> String {
 
 /// Exclusive, blocking lock serialising everything that writes facts or
 /// derived files. Held until the returned file is dropped.
-fn write_lock(kb: &Kb) -> Result<File> {
+pub(crate) fn write_lock(kb: &Kb) -> Result<File> {
     std::fs::create_dir_all(kb.pith_dir())?;
     let path = kb.pith_dir().join("write.lock");
     let f = OpenOptions::new().create(true).truncate(false).write(true).open(&path)
@@ -333,7 +333,7 @@ pub fn after_write(kb: &Kb, message: &str) -> Result<CommitOutcome> {
     after_write_locked(kb, message)
 }
 
-fn after_write_locked(kb: &Kb, message: &str) -> Result<CommitOutcome> {
+pub(crate) fn after_write_locked(kb: &Kb, message: &str) -> Result<CommitOutcome> {
     rebuild_locked(kb)?;
     Ok(git::commit(&kb.root, message).unwrap_or_else(|e| CommitOutcome::Skipped(format!("{e:#}"))))
 }

@@ -314,7 +314,12 @@ export function restartApp(): Promise<void> {
   return invoke("restart_app");
 }
 
+export type WorkMerge = { primary: string; secondary: string; batch: string };
+
 export type EditTarget = {
+  note?: string;
+  quote?: string;
+  merge?: WorkMerge | null;
   version: string;
   fields: string[];
   kind: string;
@@ -337,6 +342,17 @@ export function interpretFollowup(targets: Targets, instruction: string): Promis
   return invoke("interpret_followup", { rows, instruction });
 }
 
-export function correctFact(factId: string, version: string, edits: Edits): Promise<Batch> {
-  return invoke("correct_fact", { factId, version, edits });
+export function correctFacts(
+  kbPath: string,
+  changes: Record<string, { version: string; edits: Edits }>,
+): Promise<Batch & { targets: Targets }> {
+  return invoke("correct_facts", { kbPath, changes });
+}
+
+export function mergeWork(kbPath: string, primary: string, secondary: string, targets: Targets): Promise<Batch> {
+  return invoke("merge_work", {
+    kbPath, primary, secondary,
+    primaryVersion: targets[primary].version,
+    secondaryVersion: targets[secondary].version,
+  });
 }

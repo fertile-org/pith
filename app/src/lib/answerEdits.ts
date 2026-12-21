@@ -1,3 +1,4 @@
+import type { AnswerView } from "./answerView";
 import type { Bundle, EditTarget, Followup, Targets } from "./commands";
 
 export function singleFact(cites: string[], bundle: Bundle): string | null {
@@ -28,4 +29,36 @@ export function previewChange(result: Followup, targets: Targets) {
       throw new Error("I couldn't match all changes to editable fields. Please rephrase.");
   }
   return { id: result.id, target, edits: result.edits };
+}
+
+export type CellChanges = Record<string, Record<string, string>>;
+
+export function mergeChanges(...groups: (CellChanges | undefined)[]): CellChanges {
+  const merged: CellChanges = {};
+  for (const group of groups) {
+    for (const [id, fields] of Object.entries(group ?? {})) {
+      merged[id] = { ...merged[id], ...fields };
+    }
+  }
+  return merged;
+}
+
+export function countChanges(changes: CellChanges) {
+  return Object.values(changes).reduce((total, fields) => total + Object.keys(fields).length, 0);
+}
+
+// Keep the cited snapshot intact. The table, board and exports share this view.
+export function withChanges(view: AnswerView, bundle: Bundle, changes: CellChanges) {
+  if (!Object.keys(changes).length) return view;
+  const rows = view.rows.map(row => {
+    const id = singleFact(row.citeIds, bundle);
+    if (!id || !changes[id]) return row;
+    const cells = { ...row.cells };
+    for (const [field, value] of Object.entries(changes[id])) {
+      if (field in cells) cells[field] = value;
+      if (field === "when" && "date" in cells) cells.date = value;
+    }
+    return { ...row, cells };
+  });
+  return { ...view, rows };
 }

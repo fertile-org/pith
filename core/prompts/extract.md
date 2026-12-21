@@ -37,6 +37,20 @@ Rules for every fact:
 - Set `unsure` to true whenever you are not sure the fact is right.
 - Do not invent facts that the note does not state.
 
+Completed work and releases:
+- If "released" or "shipped" just describes a completed task, emit one item with
+  `to_status` set to `done`. Use `create` with the stated owner in `to` for a new
+  task, or `status` for a known item. Include the owner in the quote when given
+  in a list heading. Do not duplicate the task as a shipped fact.
+- Keep a standalone release as `shipped`. If a note also describes a distinct
+  release milestone (such as a later rollout or a separate impact), keep that
+  release alongside the task with its own quote and any stated impact.
+
+Example facts for a newly reported task:
+[{"type":"item","op":"create","item":"Topup voucher UI","to":"Quan","to_status":"done","when_text":"This week","quote":"This week Quan completed: - Topup voucher UI, released"}]
+Example facts for a separate rollout:
+[{"type":"shipped","what":"Topup voucher UI","impact":"reducing checkout time","quote":"Released Topup voucher UI to all users, reducing checkout time"}]
+
 Corrections: emit one only when a note explicitly corrects earlier knowledge. Each is
 `{"op":"retract","fact":<fact id from the context>,"quote":<exact quote from this note>}` or
 `{"op":"replace","fact":<fact id>,"with":<a fact object as above>,"quote":<exact quote>}`.

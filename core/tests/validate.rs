@@ -703,3 +703,31 @@ fn capture_date_is_not_trusted_when_the_note_names_another_date() {
     assert!(f.doubts.contains(&Doubt::RelativeDate), "{:?}", f.doubts);
     assert_eq!(f.status, Status::Unconfirmed);
 }
+
+#[test]
+fn extraction_examples_keep_completed_work_and_release_impact_distinct() {
+    // Check the actual example facts supplied to the model against the validator.
+    let notes = [
+        note("n1", "This week Quan completed: - Topup voucher UI, released"),
+        note("n2", "Released Topup voucher UI to all users, reducing checkout time"),
+    ];
+    let req = extract::request(&ctx(&notes));
+    let examples = notes.each_ref().map(|note| {
+        let line = req.system.lines().find(|line| line.contains(&note.text)).expect("missing example");
+        let example: Vec<serde_json::Value> = serde_json::from_str(line).unwrap();
+        assert_eq!(example.len(), 1);
+        example
+    });
+    let v = run(&notes, json!({"notes":[
+        {"note":"n1","facts":examples[0]},
+        {"note":"n2","facts":examples[1]}
+    ]}));
+    assert!(v.rejected.is_empty(), "{:?}", v.rejected);
+    let fs = facts(&v);
+    assert_eq!(fs.len(), 2);
+    assert!(matches!(&fs[0].body, FactBody::Item {
+        op: ItemOp::Create, to: Some(owner), to_status: Some(ItemStatus::Done), ..
+    } if owner == &eid("person/quan")));
+    assert!(matches!(&fs[1].body, FactBody::Shipped { what, impact: Some(impact), .. }
+        if what == "Topup voucher UI" && impact == "reducing checkout time"));
+}

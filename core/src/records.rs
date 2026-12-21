@@ -165,6 +165,7 @@ pub enum CorrectionOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         when: Option<When>,
     },
+    MergeWork { primary: FactId, secondary: FactId },
     MergeEntity { from: EntityId, into: EntityId },
     ConfirmEntity { entity: EntityId },
     /// Remove an entity: it no longer exists in the registry.
@@ -255,6 +256,12 @@ impl FactBody {
 /// retracted retraction does nothing. Only owner corrections can target
 /// corrections; the targeting ones are consumed here and not returned.
 pub fn effective_corrections(all: &[Correction]) -> Vec<Correction> {
+    resolve_corrections(all, false)
+}
+
+/// Changes also needs active corrections that target other corrections, so
+/// that reversing an undo remains available in the history.
+pub(crate) fn resolve_corrections(all: &[Correction], include_targeting: bool) -> Vec<Correction> {
     let mut sorted: Vec<&Correction> = all.iter().collect();
     sorted.sort_by(|a, b| (a.at, &a.id).cmp(&(b.at, &b.id)));
     let ids: std::collections::HashSet<&FactId> = sorted.iter().map(|c| &c.id).collect();
@@ -282,7 +289,7 @@ pub fn effective_corrections(all: &[Correction]) -> Vec<Correction> {
     }
     sorted
         .into_iter()
-        .filter(|c| target(c).is_none() && !voided.contains(&c.id))
+        .filter(|c| (include_targeting || target(c).is_none()) && !voided.contains(&c.id))
         .map(|c| {
             let mut c = c.clone();
             if confirmed.contains(&c.id) {

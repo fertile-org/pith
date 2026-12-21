@@ -343,11 +343,15 @@ impl Batch {
         self.entities.push(EntityRecord { batch: self.id.clone(), op, status: Status::Confirmed, at: self.now });
     }
     fn commit(self, kb: &Kb, message: &str) -> Result<BatchId> {
+        let _lock = filer::write_lock(kb)?;
+        self.commit_locked(kb, message)
+    }
+    fn commit_locked(self, kb: &Kb, message: &str) -> Result<BatchId> {
         if self.records.is_empty() && self.entities.is_empty() {
             bail!("nothing to write");
         }
         store::append_batch(kb, &self.id, &self.records, &self.entities, &[], self.now)?;
-        filer::after_write(kb, message)?;
+        filer::after_write_locked(kb, message)?;
         Ok(self.id)
     }
 }
@@ -563,6 +567,10 @@ fn edit_field(reg: &Registry, body: &mut FactBody, when: &mut Option<When>, fiel
 
 #[derive(serde::Serialize)]
 pub struct EditTarget {
+    pub note: NoteId,
+    pub quote: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge: Option<state::WorkMerge>,
     pub version: String,
     pub fields: &'static [&'static str],
     pub kind: &'static str,
@@ -570,13 +578,18 @@ pub struct EditTarget {
     pub values: BTreeMap<String, String>,
 }
 
-fn version(f: &Fact) -> Result<String> {
-    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(f)?)))
+fn version(f: &Fact, reg: &Registry) -> Result<String> {
+    // The review also shows registry-resolved names, which can change independently.
+    let fields = crate::ask::fact_item(f, reg).fields;
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&(f, fields))?)))
 }
 
 /// Resolve saved answer citations against the live knowledge base.
 pub fn edit_targets(kb: &Kb, ids: &[FactId]) -> Result<BTreeMap<FactId, EditTarget>> {
-    let w = world(kb)?;
+    targets_for(&world(kb)?, ids)
+}
+
+fn targets_for(w: &World, ids: &[FactId]) -> Result<BTreeMap<FactId, EditTarget>> {
     let mut targets = BTreeMap::new();
     for id in ids {
         let Some(f) = w.st.facts.get(id) else { continue };
@@ -593,27 +606,77 @@ pub fn edit_targets(kb: &Kb, ids: &[FactId]) -> Result<BTreeMap<FactId, EditTarg
             values.insert("when".into(), f.when.as_ref().map(fmt_when).unwrap_or_else(|| date.to_string()));
         }
         targets.insert(id.clone(), EditTarget {
-            version: version(f)?, fields, kind: f.body.type_name(),
+            note: f.note.clone(), quote: f.quote.clone(), merge: w.st.work_merges.get(id).cloned(),
+            version: version(f, &w.reg)?, fields, kind: f.body.type_name(),
             title: data["title"].as_str().unwrap_or(&item.text).into(), values,
         });
     }
     Ok(targets)
 }
 
-pub fn correct_fact(kb: &Kb, id: &FactId, expected: &str, edits: &BTreeMap<String, String>, now: DateTime<FixedOffset>) -> Result<BatchId> {
+/// Link two reviewed sources without replacing either fact or settling its doubts.
+pub fn merge_work(
+    kb: &Kb, primary: &FactId, secondary: &FactId, primary_version: &str, secondary_version: &str,
+    now: DateTime<FixedOffset>,
+) -> Result<BatchId> {
+    if primary == secondary { bail!("Choose two different facts."); }
+    let _lock = filer::write_lock(kb)?;
     let w = world(kb)?;
-    let f = w.st.facts.get(id).context("This fact is gone. Refresh the answer.")?;
-    if version(f)? != expected { bail!("This fact changed. Refresh the answer before editing."); }
-    if edits.is_empty() { bail!("No changes to apply."); }
-    let mut body = f.body.clone();
-    let mut when = None;
-    for (field, value) in edits {
-        edit_field(&w.reg, &mut body, &mut when, field, value.trim())?;
+    for (id, expected) in [(primary, primary_version), (secondary, secondary_version)] {
+        let f = w.st.facts.get(id).context("This fact is gone. Refresh the answer.")?;
+        if version(f, &w.reg)? != expected { bail!("This fact changed. Refresh the answer before merging."); }
+        if !state::is_work(&f.body) { bail!("Only tasks and releases can be merged."); }
+        if w.st.work_merges.contains_key(id) { bail!("This fact is already merged. Refresh the answer."); }
     }
     let mut batch = Batch::new(now);
-    // A cell edit does not approve unrelated open questions.
-    batch.correct_resolving(CorrectionOp::Replace { fact: id.clone(), with: body, when }, Some(vec![]));
-    batch.commit(kb, &format!("correct fact {id}"))
+    batch.correct(CorrectionOp::MergeWork { primary: primary.clone(), secondary: secondary.clone() });
+    batch.commit_locked(kb, "merge duplicate work")
+}
+
+#[derive(serde::Deserialize)]
+pub struct FactEdit {
+    pub version: String,
+    pub edits: BTreeMap<String, String>,
+}
+
+#[derive(serde::Serialize)]
+pub struct SavedEdits {
+    pub batch: BatchId,
+    pub targets: BTreeMap<FactId, EditTarget>,
+}
+
+/// Validate all rows under the write lock and rebuild only once for the batch.
+pub fn correct_facts(kb: &Kb, changes: BTreeMap<FactId, FactEdit>, now: DateTime<FixedOffset>) -> Result<SavedEdits> {
+    if changes.is_empty() { bail!("No changes to apply."); }
+    let _lock = filer::write_lock(kb)?;
+    let mut w = world(kb)?;
+    let mut batch = Batch::new(now);
+    let ids: Vec<_> = changes.keys().cloned().collect();
+    for (fact, change) in changes {
+        let f = w.st.facts.get(&fact).context("This fact is gone. Refresh the answer.")?;
+        if version(f, &w.reg)? != change.version { bail!("This fact changed. Refresh the answer before editing."); }
+        if change.edits.is_empty() { bail!("No changes to apply."); }
+        let mut body = f.body.clone();
+        let mut when = None;
+        for (field, value) in change.edits {
+            edit_field(&w.reg, &mut body, &mut when, &field, value.trim())
+                .with_context(|| format!("{} · {field}", crate::ask::body_text(&f.body, &w.reg)))?;
+        }
+        // A cell edit does not approve unrelated open questions.
+        batch.correct_resolving(CorrectionOp::Replace { fact, with: body, when }, Some(vec![]));
+    }
+    // Derive the next versions from these exact records so queued edits never
+    // adopt a concurrent writer's version or need another disk read.
+    w.k.records.extend(batch.records.iter().cloned());
+    w.st = state::compute(&w.k, &w.notes, &w.reg);
+    let targets = targets_for(&w, &ids)?;
+    let batch = batch.commit_locked(kb, "correct answer fields")?;
+    Ok(SavedEdits { batch, targets })
+}
+
+pub fn correct_fact(kb: &Kb, id: &FactId, expected: &str, edits: &BTreeMap<String, String>, now: DateTime<FixedOffset>) -> Result<BatchId> {
+    let change = FactEdit { version: expected.into(), edits: edits.clone() };
+    Ok(correct_facts(kb, BTreeMap::from([(id.clone(), change)]), now)?.batch)
 }
 
 /// Apply only reviewed fields to the same single fact shown in the preview.
@@ -649,7 +712,7 @@ pub struct BatchSummary {
     pub notes: Vec<NotePreview>,
     /// Plain-language lines via [`describe`] for every fact written in the batch.
     pub facts: Vec<String>,
-    /// True when the batch wrote facts/entity-creates that are all gone from live state.
+    /// True when the batch’s facts, entity creations and corrections are all gone.
     pub undone: bool,
     /// True when Undo would still retract live facts, entities, aliases, or corrections.
     pub can_undo: bool,
@@ -690,10 +753,12 @@ fn batch_at(k: &Knowledge, batch: &BatchId) -> DateTime<FixedOffset> {
     at.unwrap_or_else(|| DateTime::parse_from_rfc3339("1970-01-01T00:00:00+00:00").unwrap())
 }
 
-fn batch_undone(k: &Knowledge, reg: &Registry, state: &State, batch: &BatchId) -> bool {
+fn batch_undone(k: &Knowledge, reg: &Registry, state: &State, batch: &BatchId, live_correction: bool) -> bool {
+    if live_correction { return false; }
     let mut had = false;
     let mut all_gone = true;
     for r in &k.records {
+        if matches!(r, Record::Correction(c) if c.batch == *batch) { had = true; }
         if let Record::Fact(f) = r {
             if f.batch == *batch {
                 had = true;
@@ -715,9 +780,6 @@ fn batch_undone(k: &Knowledge, reg: &Registry, state: &State, batch: &BatchId) -
 }
 
 fn batch_can_undo(k: &Knowledge, reg: &Registry, state: &State, batch: &BatchId) -> bool {
-    if batch_undone(k, reg, state, batch) {
-        return false;
-    }
     for r in &k.records {
         if let Record::Fact(f) = r {
             if f.batch == *batch && state.facts.contains_key(&f.id) {
@@ -737,23 +799,6 @@ fn batch_can_undo(k: &Knowledge, reg: &Registry, state: &State, batch: &BatchId)
                 }
             }
             _ => {}
-        }
-    }
-    let corrections: Vec<Correction> = k
-        .records
-        .iter()
-        .filter_map(|r| match r {
-            Record::Correction(c) => Some(c.clone()),
-            _ => None,
-        })
-        .collect();
-    let live = effective_corrections(&corrections);
-    let live_ids: BTreeSet<&FactId> = live.iter().map(|c| &c.id).collect();
-    for r in &k.records {
-        if let Record::Correction(c) = r {
-            if c.batch == *batch && live_ids.contains(&c.id) {
-                return true;
-            }
         }
     }
     false
@@ -787,6 +832,11 @@ pub fn list_batches(k: &Knowledge, notes: &[Note], reg: &Registry, state: &State
         _ => None,
     }).collect();
     let target = |id: &FactId| originals.get(id).map_or_else(|| format!("change {id}"), |f| describe(f, reg));
+    let corrections: Vec<_> = k.records.iter().filter_map(|r| match r {
+        Record::Correction(c) => Some(c.clone()),
+        _ => None,
+    }).collect();
+    let live_batches: BTreeSet<_> = resolve_corrections(&corrections, true).into_iter().map(|c| c.batch).collect();
     let mut out: Vec<BatchSummary> = ids
         .into_iter()
         .map(|batch| {
@@ -814,6 +864,14 @@ pub fn list_batches(k: &Knowledge, notes: &[Note], reg: &Registry, state: &State
                         let date = when.as_ref().map(|w| format!(", {}", fmt_when(w))).unwrap_or_default();
                         format!("Updated {}{date}", crate::ask::body_text(with, reg))
                     }
+                    CorrectionOp::MergeWork { primary, secondary } => {
+                        for id in [primary, secondary] {
+                            if let Some(f) = originals.get(id) {
+                                note_ids.insert(f.note.clone());
+                            }
+                        }
+                        format!("Merged {} into {}", target(secondary), target(primary))
+                    }
                     CorrectionOp::ConfirmEntity { entity } => format!("Confirmed {}", name(entity)),
                     CorrectionOp::MergeEntity { from, into } => format!("Merged {} into {}", name(from), name(into)),
                     CorrectionOp::RetractEntity { entity } => format!("Removed {}", name(entity)),
@@ -839,8 +897,9 @@ pub fn list_batches(k: &Knowledge, notes: &[Note], reg: &Registry, state: &State
                     NotePreview { id, preview }
                 })
                 .collect();
-            let undone = batch_undone(k, reg, state, &batch);
-            let can_undo = batch_can_undo(k, reg, state, &batch);
+            let live_correction = live_batches.contains(&batch);
+            let undone = batch_undone(k, reg, state, &batch, live_correction);
+            let can_undo = live_correction || (!undone && batch_can_undo(k, reg, state, &batch));
             BatchSummary { batch, at, notes, facts, undone, can_undo }
         })
         .collect();

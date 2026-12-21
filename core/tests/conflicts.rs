@@ -219,3 +219,14 @@ fn rule2_same_batch_conflict_without_an_existing_owner() {
     let same = fact("f3", item(ItemOp::Assign, Some("person/lan"), None), Some(10), None, ts(10, 9));
     assert!(check(&same, &note(10), &st, &[first]).is_empty());
 }
+
+#[test]
+fn completed_create_checks_owner_and_status_history() {
+    let later = fact("later", item(ItemOp::Status, None, Some(ItemStatus::Blocked)), Some(12), None, ts(12, 8));
+    let st = state_with(Some(item_state(Some("person/lan"), &[&later])), &[&later]);
+    let first = item(ItemOp::Create, Some("person/bao"), Some(ItemStatus::Done));
+    let f = fact("earlier", first, Some(10), None, ts(13, 9));
+    let reasons = check(&f, &note(13), &st, &[]);
+    assert!(reasons.iter().any(|r| r.contains("bao marked it done")));
+    assert!(reasons.iter().any(|r| r.contains("later status")));
+}

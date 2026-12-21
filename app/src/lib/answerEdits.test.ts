@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
-import { singleFact, previewChange } from "./answerEdits";
-import { buildAnswerView } from "./answerView";
+import { singleFact, previewChange, mergeChanges, withChanges, countChanges } from "./answerEdits";
+import { buildAnswerView, answerToCsv } from "./answerView";
 import type { Bundle } from "./commands";
 
 const targets = { f_1: { title: "shipped Topup voucher UI", kind: "shipped",
@@ -41,4 +41,19 @@ it("retains all citations in explicit column tables so mixed rows stay read-only
   } }, bundle);
   expect(singleFact(view.rows[0].citeIds, bundle)).toBe("f_1");
   expect(singleFact(view.rows[1].citeIds, bundle)).toBeNull();
+});
+
+it("combines pending fields without mutating a saved answer and exports the latest cells", () => {
+  const original = buildAnswerView({ summary: "", claims: [{ text: "", cites: ["f_1", "row:many"] }] }, bundle);
+  const saved = { f_1: { status: "open" } };
+  const pending = mergeChanges(saved, { f_1: { status: "done" } }, {
+    f_1: { project: "Topup", when: "2026-12-19" }, f_2: { status: "blocked" },
+  });
+  expect(countChanges(pending)).toBe(4);
+  const view = withChanges(original, bundle, pending);
+  expect(view.rows[0].cells).toMatchObject({ project: "Topup", status: "done", date: "2026-12-19" });
+  expect(view.rows[1]).toBe(original.rows[1]);
+  expect(answerToCsv(view)).toContain("2026-12-19");
+  expect(original.rows[0].cells.status).toBeNull();
+  expect(withChanges(original, bundle, saved).rows[0].cells.status).toBe("open");
 });

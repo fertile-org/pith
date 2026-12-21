@@ -670,10 +670,35 @@ async fn answer_targets(state: State<'_, AppState>, ids: Vec<FactId>) -> Result<
 }
 
 #[tauri::command]
-async fn correct_fact(state: State<'_, AppState>, fact_id: FactId, version: String, edits: Edits) -> Result<BatchOut, String> {
+async fn correct_facts(
+    state: State<'_, AppState>,
+    kb_path: String,
+    changes: std::collections::BTreeMap<FactId, questions::FactEdit>,
+) -> Result<questions::SavedEdits, String> {
     let kb = open_kb(&state)?;
+    if kb.root != Path::new(&kb_path) {
+        return Err("The knowledge base changed. Reopen the answer.".into());
+    }
+    block(move || questions::correct_facts(&kb, changes, chrono::Local::now().fixed_offset())).await
+}
+
+#[tauri::command]
+async fn merge_work(
+    state: State<'_, AppState>,
+    kb_path: String,
+    primary: FactId,
+    secondary: FactId,
+    primary_version: String,
+    secondary_version: String,
+) -> Result<BatchOut, String> {
+    let kb = open_kb(&state)?;
+    if kb.root != Path::new(&kb_path) {
+        return Err("The knowledge base changed. Reopen the answer.".into());
+    }
     block(move || {
-        let batch = questions::correct_fact(&kb, &fact_id, &version, &edits, chrono::Local::now().fixed_offset())?;
+        let batch = questions::merge_work(
+            &kb, &primary, &secondary, &primary_version, &secondary_version, chrono::Local::now().fixed_offset(),
+        )?;
         Ok(BatchOut { batch: batch.to_string() })
     }).await
 }
@@ -1098,7 +1123,8 @@ pub fn run() {
             questions_answer,
             answer_targets,
             interpret_followup,
-            correct_fact,
+            correct_facts,
+            merge_work,
             suggest_edits,
             approve_edits,
             fact_retract,

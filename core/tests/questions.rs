@@ -705,3 +705,123 @@ fn answer_edit_applies_extra_fields_to_current_item_and_preserves_doubts() {
     assert_eq!(state.facts[&id].when, Some(questions::parse_when("2026-12-19").unwrap()));
     assert_eq!(state.facts[&id].doubts, vec![Doubt::NewEntity]);
 }
+
+#[test]
+fn queued_rows_validate_together_return_live_versions_and_undo_together() {
+    let (_dir, kb) = setup();
+    let one = FactId::new("f_one");
+    let two = FactId::new("f_two");
+    let ids = [one.clone(), two.clone()];
+    write(&kb, "b1", vec![
+        fact("f_one", "b1", item_body("item/a", None), "A", &[], 0),
+        fact("f_two", "b1", item_body("item/b", None), "B", &[], 1),
+    ], vec![]);
+    let original = questions::edit_targets(&kb, &ids).unwrap();
+    let mut changes = std::collections::BTreeMap::new();
+    for id in &ids {
+        changes.insert(id.clone(), questions::FactEdit {
+            version: original[id].version.clone(),
+            edits: [("status".into(), "done".into())].into(),
+        });
+    }
+    changes.get_mut(&two).unwrap().version = "stale".into();
+    assert!(questions::correct_facts(&kb, changes, now()).is_err());
+    assert_eq!(world(&kb).0.records.len(), 2);
+    let result = questions::correct_facts(&kb, ids.iter().map(|id| (id.clone(), questions::FactEdit {
+        version: original[id].version.clone(),
+        edits: [("status".into(), "done".into()), ("when".into(), "2026-12-19".into())].into(),
+    })).collect(), now()).unwrap();
+    let live = questions::edit_targets(&kb, &ids).unwrap();
+    for id in &ids {
+        assert_eq!(live[id].version, result.targets[id].version);
+        assert_eq!(live[id].values["status"], "done");
+        assert_eq!(live[id].values["when"], "2026-12-19");
+    }
+    questions::undo_batch(&kb, &result.batch, ts(30, 1)).unwrap();
+    let restored = questions::edit_targets(&kb, &ids).unwrap();
+    for id in &ids {
+        assert_eq!(restored[id].version, original[id].version);
+    }
+}
+
+#[test]
+fn reviewed_merge_validates_both_sources_and_survives_edits_undo_and_redo() {
+    let (_dir, kb) = setup();
+    let ship = FactBody::Shipped { what: "Voucher".into(), to_status: None, project: None, impact: None };
+    write(&kb, "b1", vec![
+        fact("a", "b1", item_body("item/a", None), "task", &[Doubt::NewEntity], 0),
+        fact("b", "b1", ship, "release", &[], 1),
+        fact("c", "b1", item_body("item/c", None), "other", &[], 2),
+        fact("d", "b1", FactBody::Note { tags: vec![] }, "note", &[], 3),
+    ], vec![]);
+    let ids = ["a", "b", "c", "d"].map(FactId::new);
+    let [a, b, c, d] = &ids;
+    let targets = || questions::edit_targets(&kb, &ids).unwrap();
+    let before = targets();
+    let merge = |p: &FactId, s: &FactId| questions::merge_work(&kb, p, s, &before[p].version, &before[s].version, now());
+    assert!(merge(a, a).is_err());
+    assert!(merge(a, d).is_err());
+    assert!(questions::merge_work(&kb, a, b, "stale", &before[b].version, now()).is_err());
+    assert!(questions::merge_work(&kb, a, b, &before[a].version, "stale", now()).is_err());
+    assert_eq!(world(&kb).0.records.len(), 4);
+    let batch = merge(a, b).unwrap();
+    assert!(merge(b, a).is_err());
+    assert!(merge(a, c).is_err());
+    assert!(merge(c, b).is_err());
+    let live = targets();
+    assert_eq!(live[a].note, NoteId::new("n_a"));
+    assert_eq!(live[b].quote, "release");
+    let pair = live[a].merge.as_ref().unwrap();
+    assert_eq!((&pair.primary, &pair.secondary, &pair.batch), (a, b, &batch));
+    assert_eq!(live[b].merge.as_ref(), Some(pair));
+    let (k, reg, st) = world(&kb);
+    assert_eq!(st.facts[a].doubts, vec![Doubt::NewEntity]);
+    let history = questions::list_batches(&k, &[], &reg, &st);
+    let row = history.iter().find(|row| row.batch == batch).unwrap();
+    assert!(row.can_undo && row.facts[0].contains("Voucher"));
+    assert_eq!(row.notes.len(), 2);
+
+    let change = questions::FactEdit {
+        version: live[b].version.clone(), edits: [("status".into(), "done".into())].into(),
+    };
+    let saved = questions::correct_facts(&kb, [(b.clone(), change)].into(), ts(30, 1)).unwrap();
+    assert_eq!(saved.targets[b].merge.as_ref(), Some(pair));
+    let undo = questions::undo_batch(&kb, &batch, ts(30, 2)).unwrap();
+    let (k, reg, st) = world(&kb);
+    let history = questions::list_batches(&k, &[], &reg, &st);
+    assert!(history.iter().any(|row| row.batch == batch && row.undone && !row.can_undo));
+    assert!(history.iter().any(|row| row.batch == undo && row.can_undo));
+    let split = targets();
+    assert!(split[a].merge.is_none() && split[b].merge.is_none());
+    assert_eq!(split[b].values["status"], "done");
+    questions::undo_batch(&kb, &undo, ts(30, 3)).unwrap();
+    assert_eq!(targets()[a].merge.as_ref(), Some(pair));
+    let retract = questions::retract(&kb, b, ts(30, 4)).unwrap();
+    assert!(targets()[a].merge.is_none());
+    assert!(merge(c, b).is_err());
+    let newer = questions::merge_work(&kb, a, c, &before[a].version, &before[c].version, ts(30, 5)).unwrap();
+    questions::undo_batch(&kb, &retract, ts(30, 6)).unwrap();
+    let restored = targets();
+    assert_eq!(restored[a].merge.as_ref().unwrap().batch, newer);
+    assert_eq!(restored[c].merge, restored[a].merge);
+    assert!(restored[b].merge.is_none());
+}
+
+#[test]
+fn paired_releases_expose_both_sources_when_only_one_is_requested() {
+    let (_dir, kb) = setup();
+    let shipped = FactBody::Shipped { what: "Voucher".into(), to_status: None, project: None, impact: None };
+    write(&kb, "b1", vec![
+        fact("a", "b1", shipped.clone(), "first report", &[], 0),
+        fact("b", "b1", shipped, "second report", &[], 1),
+    ], vec![]);
+    let ids = ["a", "b"].map(FactId::new);
+    let [a, b] = &ids;
+    let before = questions::edit_targets(&kb, &ids).unwrap();
+    let batch = questions::merge_work(&kb, b, a, &before[b].version, &before[a].version, now()).unwrap();
+    let single = questions::edit_targets(&kb, std::slice::from_ref(a)).unwrap();
+    let target = serde_json::to_value(&single[a]).unwrap();
+    assert_eq!(target["merge"], serde_json::json!({"primary": "b", "secondary": "a", "batch": batch}));
+    assert_eq!(target["quote"], "first report");
+    assert_eq!(target["note"], "n_a");
+}

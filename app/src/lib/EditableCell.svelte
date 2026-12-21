@@ -3,13 +3,15 @@
   import { statuses } from "./answerEdits";
   import { tick } from "svelte";
 
-  let { target, field, label, display, disabled, save }: {
+  let { target, field, label, display, disabled, pending, saved, save }: {
     target: EditTarget;
     field: string;
     label: string;
     display: string;
     disabled: boolean;
-    save: (value: string) => Promise<boolean>;
+    pending: boolean;
+    saved: boolean;
+    save: (value: string) => void;
   } = $props();
   let editing = $state(false);
   let value = $state("");
@@ -28,8 +30,10 @@
   function onkeydown(event: KeyboardEvent) {
     if (event.key === "Escape" && !disabled) editing = false;
   }
-  async function submit() {
-    if (!disabled && value.trim() && value.trim() !== current && await save(value.trim())) editing = false;
+  function submit() {
+    if (disabled || !value.trim() || value.trim() === current) return;
+    editing = false;
+    save(value.trim());
   }
 </script>
 
@@ -56,7 +60,7 @@
     </div>
   </form>
 {:else}
-  <button class="cell" title={accessible} aria-label={accessible + ", " + (display || "empty")} {disabled} onclick={start}>
+  <button class="cell" class:pending class:saved={saved && !pending} aria-busy={pending} title={pending ? "Saving…" : accessible} aria-label={accessible + ", " + (display || "empty")} {disabled} onclick={start}>
     {#if field === "status" && display}
       <span class="status-tag" class:done={display === "done"} class:blocked={display === "blocked"}>{display.replaceAll("_", " ")}</span>
     {:else}
@@ -67,7 +71,15 @@
 
 <style>
   .cell { width: 100%; text-align: left; padding: 4px; margin: -4px; border-radius: 5px; color: inherit; font: inherit; background: transparent; border: 0; cursor: pointer; }
-  .cell:hover, .cell:focus-visible { background: var(--accent-soft); outline: 1px solid var(--accent); }
+  .cell:disabled { cursor: default; }
+  .cell.pending { background: var(--accent-soft); color: var(--accent-ink); cursor: progress; }
+  .cell.pending::after { content: ""; display: inline-block; width: 8px; height: 8px; border: 2px solid var(--accent); border-right-color: transparent; border-radius: 50%; margin-left: 5px; }
+  .cell.saved { box-shadow: inset 3px 0 var(--accent); padding-left: 8px; }
+  @media (prefers-reduced-motion: no-preference) {
+    .cell.pending::after { animation: spin .8s linear infinite; }
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .cell:enabled:hover, .cell:focus-visible { background: var(--accent-soft); outline: 1px solid var(--accent); }
   form { display: grid; gap: 6px; min-width: 134px; }
   select { text-transform: capitalize; }
 </style>
