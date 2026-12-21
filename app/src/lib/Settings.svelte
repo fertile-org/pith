@@ -3,6 +3,7 @@
   import { open } from "@tauri-apps/plugin-dialog";
   import {
     configGet,
+    restartApp,
     configSave,
     connectorsList,
     connectorModels,
@@ -16,6 +17,7 @@
     type OwnerInfo,
     type Provider,
   } from "./commands";
+  import Hotkey from "./Hotkey.svelte";
   import ConnectorHelp from "./ConnectorHelp.svelte";
   import {
     READINESS_LABEL,
@@ -64,7 +66,7 @@
   let batchMax = $state(10);
   let dayFirst = $state(true);
   let bundleBudget = $state(30_000);
-  let captureHotkey = $state("Ctrl+Alt+Space");
+  let captureHotkey = $state("");
   let kbPath = $state("");
 
   let connectors = $state<ConnectorInfo[]>([]);
@@ -284,6 +286,13 @@
       <div class="help" role="status">{kbRestartNote}</div>
     {/if}
 
+    {#if restartNote || kbRestartNote}
+      <div class="row">
+        <button class="btn btn-sm" type="button" disabled={saving}
+          onclick={() => void restartApp().catch((err) => (error = message(err)))}>Restart Pith</button>
+      </div>
+    {/if}
+
     <div class="tabs" role="tablist" aria-label="Settings sections">
       {#each TABS as [id, label] (id)}
         <button
@@ -470,23 +479,7 @@
         </div>
       </section>
 
-      <section id="hotkey" class="settings-section">
-        <h2>Capture hotkey</h2>
-        <p class="muted">
-          Accelerator form for the global shortcut (for example <span class="mono">Ctrl+Alt+Space</span>).
-          Tray Capture still works if registration fails.
-        </p>
-        <label>
-          Hotkey
-          <input class="field" bind:value={captureHotkey} />
-          <span class="hint">Opens Capture even when another app has focus.</span>
-        </label>
-        <div class="row">
-          <button class="btn btn-primary" type="button" disabled={saving} onclick={() => void saveSettings()}>
-            Save hotkey
-          </button>
-        </div>
-      </section>
+      <Hotkey disabled={saving} onSaved={(value) => { captureHotkey = value; notice = ""; }} />
     {/if}
   {/if}
 </main>

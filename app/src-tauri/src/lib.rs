@@ -1,3 +1,4 @@
+mod hotkey;
 mod worker;
 
 use crate::worker::launch_worker;
@@ -24,7 +25,6 @@ use tauri::tray::TrayIconBuilder;
 use tauri::{
     AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 #[derive(Clone)]
 struct AppState {
@@ -42,8 +42,6 @@ struct Inner {
     /// Another kick arrived while a probe was running; run again when it finishes.
     probe_queued: bool,
     last: StatusPayload,
-    /// Currently registered capture accelerator (plugin form), if any.
-    registered_hotkey: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
@@ -286,7 +284,6 @@ impl AppState {
                 probe_inflight: false,
                 probe_queued: false,
                 last,
-                registered_hotkey: None,
             })),
         }
     }
@@ -301,9 +298,16 @@ fn show_main(app: &AppHandle) {
 
 fn show_capture(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("capture") {
-        let _ = window.show();
-        let _ = window.set_focus();
-        let _ = window.emit("capture-shown", ());
+        #[cfg(target_os = "macos")]
+        let _ = app.show();
+        let _ = window.unminimize();
+        if let Err(err) = window
+            .show()
+            .and_then(|_| window.set_focus())
+            .and_then(|_| window.emit("capture-shown", ()))
+        {
+            let _ = app.emit("hotkey-error", format!("Could not open Capture. {err}"));
+        }
     }
 }
 
@@ -311,63 +315,6 @@ fn hide_capture(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("capture") {
         let _ = window.hide();
     }
-}
-
-fn hotkey_failure_message(hotkey: &str, err: &str) -> String {
-    format!(
-        "Could not register the global capture shortcut ({hotkey}). Use the tray Capture item instead. ({err})"
-    )
-}
-
-fn register_capture_shortcut(app: &AppHandle, hotkey: &str) -> Result<(), String> {
-    app.global_shortcut()
-        .on_shortcut(hotkey, |app, _shortcut, event| {
-            if event.state == ShortcutState::Pressed {
-                show_capture(app);
-            }
-        })
-        .map_err(|err| err.to_string())
-}
-
-fn apply_capture_hotkey(app: &AppHandle, state: &AppState, hotkey: &str) -> Result<(), String> {
-    let previous = state
-        .inner
-        .lock()
-        .map_err(|_| "state lock poisoned".to_string())?
-        .registered_hotkey
-        .clone();
-    if previous.as_deref() == Some(hotkey) && app.global_shortcut().is_registered(hotkey) {
-        return Ok(());
-    }
-    if let Some(old) = &previous {
-        let _ = app.global_shortcut().unregister(old.as_str());
-    }
-    {
-        let mut guard = state
-            .inner
-            .lock()
-            .map_err(|_| "state lock poisoned".to_string())?;
-        guard.registered_hotkey = None;
-    }
-    if let Err(err) = register_capture_shortcut(app, hotkey) {
-        // Restore the previous accelerator so a bad UI 6 edit does not leave capture dead.
-        if let Some(old) = previous {
-            if register_capture_shortcut(app, &old).is_ok() {
-                state
-                    .inner
-                    .lock()
-                    .map_err(|_| "state lock poisoned".to_string())?
-                    .registered_hotkey = Some(old);
-            }
-        }
-        return Err(err);
-    }
-    state
-        .inner
-        .lock()
-        .map_err(|_| "state lock poisoned".to_string())?
-        .registered_hotkey = Some(hotkey.to_string());
-    Ok(())
 }
 
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
@@ -394,7 +341,9 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 fn setup_capture_window(app: &AppHandle) -> tauri::Result<()> {
     let _ = WebviewWindowBuilder::new(app, "capture", WebviewUrl::App("index.html".into()))
         .title("Quick capture")
+        .visible_on_all_workspaces(cfg!(target_os = "macos"))
         .inner_size(600.0, 220.0)
+        .center()
         .resizable(false)
         .always_on_top(true)
         .skip_taskbar(true)
@@ -967,17 +916,24 @@ async fn config_get() -> Result<Config, String> {
 
 #[tauri::command]
 async fn config_save(app: AppHandle, state: State<'_, AppState>, config: Config) -> Result<(), String> {
-    let hotkey = config.capture_hotkey.clone();
-    block(move || config.save_to(&Config::path())).await?;
-    if let Err(err) = apply_capture_hotkey(&app, state.inner(), &hotkey) {
-        let _ = app.emit("hotkey-error", hotkey_failure_message(&hotkey, &err));
-    }
+    hotkey::save(&app, config, false)?;
     // The probe finishes, then emits (do not emit stale pre-probe status).
     kick_probe(app.clone(), Arc::clone(&state.inner));
     Ok(())
 }
 
-/// Status for every connector, with the configured one marked `selected`.
+#[tauri::command]
+async fn set_capture_hotkey(app: AppHandle, shortcut: String) -> Result<(), String> {
+    let mut config = Config::load_from(&Config::path()).map_err(|e| e.to_string())?;
+    config.capture_hotkey = shortcut;
+    hotkey::save(&app, config, true)
+}
+
+#[tauri::command]
+fn restart_app(app: AppHandle) {
+    app.request_restart();
+}
+
 #[tauri::command]
 async fn connector_models(id: String) -> Result<Vec<String>, String> {
     block(move || {
@@ -1067,20 +1023,7 @@ pub fn run() {
             setup_capture_window(app.handle())?;
             setup_tray(app.handle())?;
 
-            let hotkey = Config::load_from(&Config::path())
-                .map(|cfg| cfg.capture_hotkey)
-                .unwrap_or_else(|_| Config::default().capture_hotkey);
-            if let Err(err) = apply_capture_hotkey(app.handle(), app.state::<AppState>().inner(), &hotkey)
-            {
-                let message = hotkey_failure_message(&hotkey, &err);
-                eprintln!("pith hotkey: {message}");
-                let handle = app.handle().clone();
-                // Main webview may not be ready yet; emit shortly after.
-                std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_millis(800));
-                    let _ = handle.emit("hotkey-error", message);
-                });
-            }
+            hotkey::setup(app.handle());
 
             let handle = app.handle().clone();
             let inner = tick_state;
@@ -1133,6 +1076,9 @@ pub fn run() {
             library_entity_facts,
             config_get,
             config_save,
+            hotkey::hotkey_status,
+            set_capture_hotkey,
+            restart_app,
             connectors_list,
             connector_models,
             connector_test,

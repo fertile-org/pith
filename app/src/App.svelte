@@ -12,6 +12,7 @@
   import ConnectorHelp from "./lib/ConnectorHelp.svelte";
   import {
     captureShow,
+    hotkeyStatus,
     configGet,
     configSave,
     connectorsList,
@@ -208,6 +209,9 @@
       if (!gate) applyHash();
     };
     window.addEventListener("hashchange", onHash);
+    void hotkeyStatus().then(status => {
+      if (status.issue) hotkeyError = status.issue;
+    }).catch((err) => (hotkeyError = message(err)));
     void boot();
     return () => {
       dead = true;

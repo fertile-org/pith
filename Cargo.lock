@@ -2502,6 +2502,7 @@ dependencies = [
  "chrono",
  "coppice-connectors",
  "pith-core",
+ "plist",
  "serde",
  "serde_json",
  "tauri",

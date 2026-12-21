@@ -49,7 +49,8 @@ impl Default for Provider {
 
 fn default_capture_hotkey() -> String {
     // Accelerator form accepted by tauri-plugin-global-shortcut / global-hotkey (e.g. Ctrl+Alt+Space).
-    "Ctrl+Alt+Space".into()
+    // Control-Option-Space often switches input sources on macOS.
+    if cfg!(target_os = "macos") { "Ctrl+Alt+P" } else { "Ctrl+Alt+Space" }.into()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

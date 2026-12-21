@@ -50,7 +50,7 @@ fn config_defaults_when_missing() {
     assert_eq!(c.batch_max, 10);
     assert!(c.day_first);
     assert_eq!(c.bundle_budget_tokens, 30_000);
-    assert_eq!(c.capture_hotkey, "Ctrl+Alt+Space");
+    assert_eq!(c.capture_hotkey, if cfg!(target_os = "macos") { "Ctrl+Alt+P" } else { "Ctrl+Alt+Space" });
     assert_eq!(c.provider, Provider::Connector { id: "claude-code".into(), model: None });
 }
 

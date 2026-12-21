@@ -87,6 +87,8 @@ export function open() {
 
 export function invoke(cmd, args) {
   switch (cmd) {
+    case "hotkey_status":
+      return Promise.resolve({ active: "Ctrl+Alt+Space", default: "Ctrl+Alt+Space", issue: null });
     case "config_get":
       return Promise.resolve({
         kb_path: kb,

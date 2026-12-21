@@ -302,3 +302,14 @@ export function suggestEdits(prompt: string, instruction: string): Promise<Edits
 export function approveEdits(q: Question, edits: Edits): Promise<Batch> {
   return invoke("approve_edits", { questionId: q.id, prompt: q.prompt, edits });
 }
+
+export type HotkeyStatus = { active: string | null; default: string; issue: string | null };
+export function hotkeyStatus(): Promise<HotkeyStatus> {
+  return invoke("hotkey_status");
+}
+export function setCaptureHotkey(shortcut: string): Promise<void> {
+  return invoke("set_capture_hotkey", { shortcut });
+}
+export function restartApp(): Promise<void> {
+  return invoke("restart_app");
+}
