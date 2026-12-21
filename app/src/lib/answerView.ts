@@ -81,6 +81,7 @@ function rowsFromObjectArray(list: unknown[]): { columns: TableColumn[]; rows: T
   for (const obj of objects) {
     for (const key of Object.keys(obj)) {
       if (key === "cites" || key === "cite" || key === "citeIds") continue;
+      if (key === "id" && typeof obj.id === "string" && /^(row:|[fn]_)/.test(obj.id)) continue;
       keySet.add(key);
     }
   }
@@ -97,7 +98,7 @@ function rowsFromObjectArray(list: unknown[]): { columns: TableColumn[]; rows: T
     if (Array.isArray(cites)) {
       for (const c of cites) if (typeof c === "string") citeIds.push(c);
     }
-    return { cells, citeIds };
+    return { cells, citeIds: [...new Set(citeIds)] };
   });
   return { columns, rows };
 }
@@ -174,18 +175,19 @@ function synthesizeFromBundle(answer: Answer, bundle: Bundle): { columns: TableC
   }
   if (items.length === 0) return null;
 
-  const columns: TableColumn[] = [
-    { key: "title", label: "Title" },
-    { key: "date", label: "Date" },
-    { key: "status", label: "Status" },
-    { key: "confirmed", label: "Confirmed" },
-  ];
+  const keys = ["title", "owner", "project", "status", "date", "due", "details", "action", "confirmed"]
+    .filter((key) => {
+      if (key === "action") return new Set(items.map((item) => item.fields?.action)).size > 1;
+      return ["title", "date", "status", "confirmed"].includes(key) || items.some((item) => item.fields?.[key]);
+    });
+  const columns = keys.map((key) => ({ key, label: labelFor(key) }));
   const rows: TableRow[] = items.map((item) => ({
     cells: {
       title: item.text || item.id,
       date: item.date,
-      status: statusFromText(item.text),
+      status: item.fields ? null : statusFromText(item.text),
       confirmed: item.confirmed,
+      ...item.fields,
     },
     citeIds: [item.id],
   }));

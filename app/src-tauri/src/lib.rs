@@ -4,7 +4,7 @@ use crate::worker::launch_worker;
 use anyhow::{Context, Result};
 use coppice_connectors::probe::{self, ProbeEnv};
 use coppice_connectors::sign_in::{self, Readiness};
-use pith_core::ask::{Answer, Bundle};
+use pith_core::ask::Answer;
 use pith_core::config::{Config, Provider};
 use pith_core::entities::Registry;
 use pith_core::ids::{BatchId, EntityId, FactId, NoteId};
@@ -86,7 +86,7 @@ struct BatchOut {
 #[derive(Serialize)]
 struct AskOut {
     answer: Answer,
-    bundle: Bundle,
+    bundle: serde_json::Value,
 }
 
 #[derive(Serialize)]
@@ -102,6 +102,7 @@ struct QuestionOut {
     entity: Option<EntityId>,
     name: Option<String>,
     facts: Vec<FactId>,
+    editable: bool,
     options: Vec<OptionOut>,
 }
 
@@ -668,7 +669,13 @@ async fn ask(state: State<'_, AppState>, question: String) -> Result<AskOut, Str
             &question,
             chrono::Local::now().fixed_offset(),
         )?;
-        Ok(AskOut { answer, bundle })
+        let mut payload = serde_json::to_value(&bundle)?;
+        for (index, item) in bundle.items.into_iter().enumerate() {
+            if let Some(fields) = item.fields {
+                payload["items"][index]["fields"] = fields;
+            }
+        }
+        Ok(AskOut { answer, bundle: payload })
     })
     .await
 }
@@ -685,6 +692,8 @@ async fn questions_list(state: State<'_, AppState>) -> Result<Vec<QuestionOut>, 
         let out = listed
             .into_iter()
             .map(|question| QuestionOut {
+                editable: question.entity.is_none() && question.facts.len() == 1
+                    && computed.facts.contains_key(&question.facts[0]),
                 id: question.id,
                 kind: question.kind,
                 prompt: question.prompt,
@@ -701,6 +710,36 @@ async fn questions_list(state: State<'_, AppState>) -> Result<Vec<QuestionOut>, 
         Ok(out)
     })
     .await
+}
+
+type Edits = std::collections::BTreeMap<String, String>;
+
+#[tauri::command]
+async fn suggest_edits(prompt: String, instruction: String) -> Result<Edits, String> {
+    block(move || {
+        let cfg = Config::load_from(&Config::path())?;
+        let model = pith_core::llm::model_from_config(&cfg)?;
+        let request = pith_core::llm::JsonRequest {
+            system: "Interpret the correction to the proposed fact. Return only explicitly requested changes as a flat JSON object of strings. Allowed keys: owner, project (exact names), status (open, in_progress, blocked, done, dropped or parked), due and when (YYYY-MM-DD). Use when for the event date. If any part cannot be represented, return {}.".into(),
+            user: serde_json::json!({"proposal": prompt, "correction": instruction,
+                "today": chrono::Local::now().date_naive()}).to_string(),
+            schema: serde_json::json!({"type":"object","additionalProperties":{"type":"string"}}),
+        };
+        let edits: Edits = serde_json::from_value(model.complete_json(&request)?)?;
+        if edits.is_empty() {
+            anyhow::bail!("Specify a new owner, status, project, due date or event date.");
+        }
+        Ok(edits)
+    }).await
+}
+
+#[tauri::command]
+async fn approve_edits(state: State<'_, AppState>, question_id: String, prompt: String, edits: Edits) -> Result<BatchOut, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        let batch = questions::approve_edits(&kb, &question_id, &prompt, &edits, chrono::Local::now().fixed_offset())?;
+        Ok(BatchOut { batch: batch.to_string() })
+    }).await
 }
 
 #[tauri::command]
@@ -940,6 +979,14 @@ async fn config_save(app: AppHandle, state: State<'_, AppState>, config: Config)
 
 /// Status for every connector, with the configured one marked `selected`.
 #[tauri::command]
+async fn connector_models(id: String) -> Result<Vec<String>, String> {
+    block(move || {
+        let connector = coppice_connectors::ConnectorModel::new(&id, None, Duration::from_secs(15))?;
+        Ok(connector.models()?)
+    }).await
+}
+
+#[tauri::command]
 async fn connectors_list() -> Result<Vec<ConnectorOut>, String> {
     block(|| {
         let cfg = Config::load_from(&Config::path())?;
@@ -1070,6 +1117,8 @@ pub fn run() {
             ask,
             questions_list,
             questions_answer,
+            suggest_edits,
+            approve_edits,
             fact_retract,
             fact_replace,
             undo_batch,
@@ -1085,6 +1134,7 @@ pub fn run() {
             config_get,
             config_save,
             connectors_list,
+            connector_models,
             connector_test,
             owner_get,
             owner_add_aliases,

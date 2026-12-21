@@ -46,6 +46,7 @@ export type Answer = {
 };
 
 export type BundleItem = {
+  fields?: Record<string, string | null>;
   id: string;
   kind: string;
   text: string;
@@ -68,6 +69,7 @@ export type DoubtKind =
   | "model_unsure";
 
 export type Question = {
+  editable?: boolean;
   id: string;
   kind: DoubtKind;
   prompt: string;
@@ -287,4 +289,16 @@ export function ownerGet(): Promise<OwnerInfo> {
 
 export function ownerAddAliases(aliases: string[]): Promise<OwnerInfo> {
   return invoke("owner_add_aliases", { aliases });
+}
+
+export function connectorModels(id: string): Promise<string[]> {
+  return invoke("connector_models", { id });
+}
+
+export type Edits = Record<string, string>;
+export function suggestEdits(prompt: string, instruction: string): Promise<Edits> {
+  return invoke("suggest_edits", { prompt, instruction });
+}
+export function approveEdits(q: Question, edits: Edits): Promise<Batch> {
+  return invoke("approve_edits", { questionId: q.id, prompt: q.prompt, edits });
 }

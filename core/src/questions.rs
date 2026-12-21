@@ -531,28 +531,51 @@ fn parse_status<T: serde::de::DeserializeOwned>(value: &str, valid: &str) -> Res
 pub fn replace_field(kb: &Kb, fact: &FactId, field: &str, value: &str, now: DateTime<FixedOffset>) -> Result<BatchId> {
     let w = world(kb)?;
     let f = w.st.facts.get(fact).with_context(|| format!("no such fact: {fact}"))?;
-    let valid = valid_fields(&f.body);
-    if !valid.contains(&field) {
-        bail!("cannot set `{field}` on a {} fact; valid fields: {}", f.body.type_name(), valid.join(", "));
-    }
     let mut body = f.body.clone();
     let mut when = None;
-    match (field, &mut body) {
-        ("when", _) => when = Some(parse_when(value)?),
-        ("owner", FactBody::Item { to, .. }) => *to = Some(lookup(&w.reg, EntityKind::Person, value)?),
+    edit_field(&w.reg, &mut body, &mut when, field, value)?;
+    let mut b = Batch::new(now);
+    b.correct(CorrectionOp::Replace { fact: fact.clone(), with: body, when });
+    b.commit(kb, &format!("fix {field} of fact {fact}"))
+}
+
+fn edit_field(reg: &Registry, body: &mut FactBody, when: &mut Option<When>, field: &str, value: &str) -> Result<()> {
+    let valid = valid_fields(body);
+    if !valid.contains(&field) {
+        bail!("cannot set `{field}` on a {} fact; valid fields: {}", body.type_name(), valid.join(", "));
+    }
+    match (field, body) {
+        ("when", _) => *when = Some(parse_when(value)?),
+        ("owner", FactBody::Item { to, .. }) => *to = Some(lookup(reg, EntityKind::Person, value)?),
         ("due", FactBody::Item { due, .. }) => *due = Some(parse_when(value)?),
         ("status", FactBody::Item { to_status, .. }) => {
             *to_status = Some(parse_status(value, "open, in_progress, blocked, done, dropped")?)
         }
         ("status", FactBody::Idea { to_status, .. }) => *to_status = Some(parse_status(value, "open, parked, done")?),
         ("project", FactBody::Item { project, .. } | FactBody::Decision { project, .. } | FactBody::Shipped { project, .. }) => {
-            *project = Some(lookup(&w.reg, EntityKind::Project, value)?)
+            *project = Some(lookup(reg, EntityKind::Project, value)?)
         }
         _ => unreachable!("field checked against valid_fields"),
     }
-    let mut b = Batch::new(now);
-    b.correct(CorrectionOp::Replace { fact: fact.clone(), with: body, when });
-    b.commit(kb, &format!("fix {field} of fact {fact}"))
+    Ok(())
+}
+
+/// Apply only reviewed fields to the same single fact shown in the preview.
+pub fn approve_edits(kb: &Kb, id: &str, prompt: &str, edits: &BTreeMap<String, String>, now: DateTime<FixedOffset>) -> Result<BatchId> {
+    let w = world(kb)?;
+    let q = derive(&w.k, &w.reg, &w.st).into_iter()
+        .find(|q| q.id == id && q.prompt == prompt && q.entity.is_none() && q.facts.len() == 1)
+        .context("This question changed. Please reload.")?;
+    let f = w.st.facts.get(&q.facts[0]).context("This fact is gone. Please reload.")?;
+    if edits.is_empty() { bail!("No changes to approve."); }
+    let mut body = f.body.clone();
+    let mut when = None;
+    for (field, value) in edits {
+        edit_field(&w.reg, &mut body, &mut when, field, value)?;
+    }
+    let mut batch = Batch::new(now);
+    batch.correct_resolving(CorrectionOp::Replace { fact: f.id.clone(), with: body, when }, Some(vec![q.kind]));
+    batch.commit(kb, "approve corrected answer")
 }
 
 /// One note that contributed to a batch, with a short plain-text preview.
@@ -702,6 +725,12 @@ pub fn list_batches(k: &Knowledge, notes: &[Note], reg: &Registry, state: &State
 
     let by_id: HashMap<&NoteId, &Note> = notes.iter().map(|n| (&n.id, n)).collect();
 
+    let name = |id: &EntityId| reg.get(id).map_or_else(|| id.to_string(), |e| e.name.clone());
+    let originals: HashMap<_, _> = k.records.iter().filter_map(|r| match r {
+        Record::Fact(f) => Some((&f.id, f)),
+        _ => None,
+    }).collect();
+    let target = |id: &FactId| originals.get(id).map_or_else(|| format!("change {id}"), |f| describe(f, reg));
     let mut out: Vec<BatchSummary> = ids
         .into_iter()
         .map(|batch| {
@@ -717,6 +746,31 @@ pub fn list_batches(k: &Knowledge, notes: &[Note], reg: &Registry, state: &State
                         note_ids.insert(f.note.clone());
                         facts.push(describe(f, reg));
                     }
+                }
+            }
+            for r in &k.records {
+                let Record::Correction(c) = r else { continue };
+                if c.batch != batch { continue; }
+                facts.push(match &c.op {
+                    CorrectionOp::Confirm { fact } => format!("Confirmed {}", target(fact)),
+                    CorrectionOp::Retract { fact } => format!("Reversed {}", target(fact)),
+                    CorrectionOp::Replace { with, when, .. } => {
+                        let date = when.as_ref().map(|w| format!(", {}", fmt_when(w))).unwrap_or_default();
+                        format!("Updated {}{date}", crate::ask::body_text(with, reg))
+                    }
+                    CorrectionOp::ConfirmEntity { entity } => format!("Confirmed {}", name(entity)),
+                    CorrectionOp::MergeEntity { from, into } => format!("Merged {} into {}", name(from), name(into)),
+                    CorrectionOp::RetractEntity { entity } => format!("Removed {}", name(entity)),
+                    CorrectionOp::RetractAlias { entity, alias } => format!("Removed alias {alias} from {}", name(entity)),
+                });
+            }
+            if facts.is_empty() {
+                for e in k.entities.iter().filter(|e| e.batch == batch) {
+                    facts.push(match &e.op {
+                        EntityOp::Merge { from, into } => format!("Merged {} into {}", name(from), name(into)),
+                        EntityOp::Create { name, kind, .. } => format!("Added {} {name}", kind_word(*kind)),
+                        EntityOp::Alias { id, alias } => format!("Added {alias} as an alias for {}", name(id)),
+                    });
                 }
             }
             let notes: Vec<NotePreview> = note_ids
@@ -735,6 +789,7 @@ pub fn list_batches(k: &Knowledge, notes: &[Note], reg: &Registry, state: &State
         })
         .collect();
 
+    out.retain(|b| !b.facts.is_empty() || !b.notes.is_empty());
     out.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| b.batch.cmp(&a.batch)));
     out
 }

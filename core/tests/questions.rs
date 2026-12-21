@@ -634,3 +634,29 @@ fn answer_then_derive_empty_for_that_case() {
     questions::answer(&kb, &qs[0], &AnswerOption::Yes, now()).unwrap();
     assert!(ask(&kb).is_empty());
 }
+
+#[test]
+fn reviewed_changes_are_atomic_and_only_resolve_the_selected_doubt() {
+    let (_dir, kb) = assigned_kb();
+    let body = item_body("item/abc-1506", Some("person/lan"));
+    write(&kb, "b2", vec![fact("f2", "b2", body, "Lan started ABC-1506",
+        &[Doubt::ModelUnsure, Doubt::RelativeDate], 2)], vec![]);
+    let q = ask(&kb).into_iter().find(|q| q.kind == Doubt::ModelUnsure).unwrap();
+    let mut edits = std::collections::BTreeMap::from([
+        ("project".into(), "Pith".into()), ("status".into(), "invalid".into()),
+    ]);
+    let approve = |edits: &std::collections::BTreeMap<String, String>| questions::approve_edits(&kb, &q.id, &q.prompt, edits, ts(30, 1));
+    assert!(approve(&edits).is_err());
+    assert_eq!(ask(&kb).len(), 2);
+    edits.insert("status".into(), "blocked".into());
+    let batch = approve(&edits).unwrap();
+    assert!(approve(&edits).is_err());
+    assert_eq!(ask(&kb).len(), 1);
+    assert_eq!(ask(&kb)[0].kind, Doubt::RelativeDate);
+    let (k, reg, st) = world(&kb);
+    let history = questions::list_batches(&k, &[], &reg, &st);
+    let changed = history.iter().find(|b| b.batch == batch).unwrap();
+    assert!(changed.facts[0].contains("blocked"));
+    assert!(changed.facts[0].contains("Pith"));
+    assert!(history.iter().all(|b| !b.facts.is_empty()));
+}

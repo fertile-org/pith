@@ -1,5 +1,7 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onDestroy } from "svelte";
+  import Correction from "./Correction.svelte";
+  let { revision, reportCount }: { revision: number; reportCount: (count: number) => void } = $props();
   import { questionsAnswer, questionsList, type Question } from "./commands";
   import { groupQuestions } from "./questionGroups";
 
@@ -16,15 +18,25 @@
     return "Something went wrong";
   }
 
+  let request = 0;
+  let fetching = false;
+  onDestroy(() => { request++; });
   async function load() {
-    loading = true;
-    error = "";
+    fetching = true;
+    const current = ++request;
     try {
-      items = await questionsList();
+      const result = await questionsList();
+      if (current !== request) return;
+      items = result;
+      reportCount(items.length);
+      error = "";
     } catch (err) {
-      error = message(err);
+      if (current === request) error = message(err);
     } finally {
-      loading = false;
+      if (current === request) {
+        fetching = false;
+        loading = false;
+      }
     }
   }
 
@@ -34,7 +46,7 @@
     error = "";
     try {
       await questionsAnswer(q.id, optionIndex);
-      items = items.filter((item) => item.id !== q.id);
+      await load();
     } catch (err) {
       const text = message(err);
       if (text.includes("gone") || text.includes("reload")) {
@@ -47,8 +59,9 @@
     }
   }
 
-  onMount(() => {
-    void load();
+  $effect(() => {
+    void revision;
+    if (!fetching) void load();
   });
 </script>
 
@@ -97,6 +110,11 @@
                   {opt.label}
                 </button>
               {/each}
+              {#if q.editable}
+                {#key q.prompt}
+                  <Correction question={q} disabled={answering !== null} onApproved={() => void load()} />
+                {/key}
+              {/if}
             </div>
           </div>
         {/each}

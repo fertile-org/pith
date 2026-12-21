@@ -29,6 +29,7 @@ fn item(id: &str, text: &str, quote: Option<&str>, date: Option<&str>, confirmed
         date: date.map(d),
         confirmed,
         facts: vec![],
+        fields: None,
     }
 }
 

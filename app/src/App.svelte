@@ -37,6 +37,7 @@
 
   type Route = (typeof NAV)[number][0];
 
+  let booting = $state(true);
   let gate = $state(true);
   let folder = $state("");
   let owner = $state("");
@@ -48,6 +49,8 @@
   let connectorId = $state("");
   let checking = $state(false);
   const picked = $derived(connectors.find((c) => c.id === connectorId) ?? null);
+  let revision = $state(0);
+  let listCount = $state<number | null>(null);
   let kbPath = $state("");
   let route = $state<Route>("ask");
   let libraryNoteId = $state<string | null>(null);
@@ -62,12 +65,15 @@
     worker_error: null,
   });
 
+  const questionCount = $derived(route === "questions" && listCount !== null ? listCount : chip.open_questions);
+
   function applyHash() {
     const raw = location.hash.replace(/^#/, "");
     const q = raw.indexOf("?");
     const path = (q >= 0 ? raw.slice(0, q) : raw) || "ask";
     const params = new URLSearchParams(q >= 0 ? raw.slice(q + 1) : "");
     route = NAV.some((item) => item[0] === path) ? (path as Route) : "ask";
+    listCount = null;
     libraryNoteId = route === "library" ? params.get("note") : null;
   }
 
@@ -93,6 +99,8 @@
       await enter(info.root);
     } catch (err) {
       error = message(err);
+    } finally {
+      booting = false;
     }
   }
 
@@ -185,6 +193,7 @@
     let dead = false;
     void listen<Status>("status", (event) => {
       chip = event.payload;
+      revision++;
     }).then((unlisten) => {
       if (dead) unlisten();
       else stop = unlisten;
@@ -211,6 +220,13 @@
 
 {#if isCapture}
   <Capture />
+{:else if booting}
+  <main class="splash">
+    <img src="/logo.png" alt="" width="64" height="64" />
+    <h1>Pith</h1>
+    <p class="muted" role="status">Opening your knowledge base…</p>
+    <div class="startup-track" aria-hidden="true"></div>
+  </main>
 {:else}
   <div class="app">
     {#if hotkeyError}
@@ -342,21 +358,24 @@
           {#each NAV as [id, label] (id)}
             <a href={"#" + id} aria-current={route === id ? "page" : undefined}>
               {label}
-              {#if id === "questions" && chip.open_questions > 0}
-                <span class="chip chip-warn">{chip.open_questions}</span>
+              {#if id === "questions" && questionCount > 0}
+                <span class="chip chip-warn">{questionCount}</span>
               {/if}
             </a>
           {/each}
         </nav>
-        {#if route === "ask"}
-          <Ask connector={chip.connector} />
-        {:else if route === "questions"}
-          <Questions />
+        {#key kbPath}
+          <div style:display={route === "ask" ? "contents" : "none"}>
+            <Ask connector={chip.connector} {kbPath} {revision} />
+          </div>
+        {/key}
+        {#if route === "questions"}
+          <Questions {revision} reportCount={(count) => { listCount = count; chip.open_questions = count; }} />
         {:else if route === "changes"}
           <Changes />
         {:else if route === "library"}
           <Library focusNoteId={libraryNoteId} />
-        {:else}
+        {:else if route === "settings"}
           <Settings onKbPath={(path) => (kbPath = path)} />
         {/if}
       </div>

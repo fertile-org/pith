@@ -137,6 +137,8 @@
             {#each batch.notes as note (note.id)}
               {#if note.preview}
                 <p class="note-preview">{note.preview}</p>
+              {:else if !batch.facts.length}
+                <p class="note-preview">Filed note {note.id}</p>
               {/if}
             {/each}
             {#if batch.facts.length > 0}

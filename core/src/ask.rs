@@ -86,6 +86,9 @@ pub struct BundleItem {
     pub date: Option<NaiveDate>,
     pub confirmed: bool,
     pub facts: Vec<FactId>,
+    // Desktop presentation only. Keep retrieval budgets and model requests unchanged.
+    #[serde(skip)]
+    pub fields: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
@@ -282,6 +285,14 @@ fn fact_item(f: &Fact, reg: &Registry) -> BundleItem {
         date: Some(f.when.as_ref().map(when_start).unwrap_or_else(|| f.at.date_naive())),
         confirmed: f.status == crate::records::Status::Confirmed,
         facts: vec![f.id.clone()],
+        fields: match &f.body {
+            FactBody::Item { item, to, to_status, due, project, text, op } => Some(json!({
+                "title": name_of(reg, item), "owner": to.as_ref().map(|id| name_of(reg, id)),
+                "status": to_status, "project": project.as_ref().map(|id| name_of(reg, id)),
+                "due": due.as_ref().map(when_text), "details": text, "action": op,
+            })),
+            _ => None,
+        },
     }
 }
 
@@ -325,6 +336,11 @@ fn current_rows(state: &State, reg: &Registry, plan: &QueryPlan, ents: &BTreeSet
                 date: it.since,
                 confirmed: it.confirmed,
                 facts: it.facts.clone(),
+                fields: Some(json!({
+                    "title": name_of(reg, id), "owner": it.owner.as_ref().map(|id| name_of(reg, id)),
+                    "status": it.status, "project": it.project.as_ref().map(|id| name_of(reg, id)),
+                    "due": it.due.as_ref().map(when_text),
+                })),
             });
         }
     }
@@ -344,6 +360,7 @@ fn current_rows(state: &State, reg: &Registry, plan: &QueryPlan, ents: &BTreeSet
                 date: Some(dec.when),
                 confirmed: dec.confirmed,
                 facts: dec.facts.clone(),
+                fields: None,
             });
         }
     }
@@ -362,6 +379,7 @@ fn current_rows(state: &State, reg: &Registry, plan: &QueryPlan, ents: &BTreeSet
                 date: Some(*when),
                 confirmed: m.confirmed,
                 facts: m.facts.clone(),
+                fields: None,
             });
         }
     }
@@ -467,6 +485,7 @@ pub fn try_retrieve(
                                 quote: None,
                                 confirmed: false,
                                 facts: vec![],
+                                fields: None,
                             },
                             None,
                         ));
@@ -492,6 +511,7 @@ pub fn try_retrieve(
                 date: Some(n.captured_at.date_naive()),
                 confirmed: false,
                 facts: vec![],
+                fields: None,
             });
         }
     }

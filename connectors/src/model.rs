@@ -12,6 +12,9 @@
 //! (`spawn_blocking`, or a plain sync thread). Tauri commands do (`block()`),
 //! and the CLI and tests are plain sync.
 
+#[path = "catalog.rs"]
+mod catalog;
+
 use crate::cli_runner::{self, CliSpec};
 use crate::error::ConnectorError;
 use crate::{acp_cli, check_min_version, claude_code, codex, cursor, kilo_code, opencode, probe};

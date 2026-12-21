@@ -26,21 +26,67 @@
   } from "./answerView";
   import { clientNoteIdFromCite, linkedFactsForCite } from "./libraryHelpers";
 
-  type Props = { connector: Connector };
-  let { connector }: Props = $props();
+  import Correction from "./Correction.svelte";
+  import { untrack } from "svelte";
+  import { chatContext, restoreHistory, type SessionEntry } from "./chatHistory";
+  type Props = { connector: Connector; kbPath: string; revision: number };
+  let { connector, kbPath, revision }: Props = $props();
 
-  type SessionEntry = {
-    question: string;
-    answer: Answer | null;
-    bundle: Bundle | null;
-    error: string | null;
-  };
-
+  const key = untrack(() => "pith.chats.v1:" + kbPath);
+  const history = restoreHistory(key);
+  let chats = $state(history.chats);
+  let current = $state(history.current);
+  let selected = $state(history.selected);
+  const session = $derived(chats[current]!);
+  const active = $derived(session[selected] ?? null);
+  let storageError = $state(history.error);
   let draft = $state("");
   let busy = $state(false);
-  let session = $state<SessionEntry[]>([]);
-  let active = $state<SessionEntry | null>(null);
-  let inlineQs = $state<Question[]>([]);
+
+  $effect(() => {
+    if (history.error) return;
+    try {
+      localStorage.setItem(key, JSON.stringify({ chats, current, selected }));
+      storageError = "";
+    } catch {
+      storageError = "Chat history could not be saved. Storage may be full.";
+    }
+  });
+
+  function selectChat(index: number, turn = chats[index]!.length - 1) {
+    if (busy) return;
+    confirmingDelete = false;
+    current = index;
+    selected = turn;
+    draft = "";
+    actionError = "";
+    wrongFor = null;
+    sourceItem = null;
+    replaceValue = "";
+  }
+
+  let confirmingDelete = $state(false);
+
+  function deleteChat() {
+    if (busy) return;
+    chats.splice(current, 1);
+    if (!chats.length) chats.push([]);
+    selectChat(0);
+  }
+
+  function newChat() {
+    if (!session.length) return;
+    const empty = chats.findIndex(chat => !chat.length);
+    if (empty < 0) chats.unshift([]);
+    selectChat(Math.max(0, empty));
+  }
+
+  let openQuestions = $state<Question[]>([]);
+  const inlineQs = $derived.by(() => {
+    if (!active?.answer || !active.bundle) return [];
+    const cited = citedFactIds(active.answer, active.bundle);
+    return openQuestions.filter(q => q.facts.some(f => cited.has(f)));
+  });
   let sourceItem = $state<BundleItem | null>(null);
   let wrongFor = $state<number | null>(null);
   let replaceField = $state<(typeof REPLACE_FIELDS)[number]>("owner");
@@ -84,93 +130,45 @@
     return "Couldn't complete that ask.";
   }
 
-  async function loadInlineQuestions(answer: Answer, bundle: Bundle) {
-    const hasUnconfirmed =
-      answer.summary_flag === "unconfirmed" ||
-      answer.claims.some((c) => c.flag === "unconfirmed");
-    if (!hasUnconfirmed) {
-      inlineQs = [];
+  $effect(() => {
+    void revision;
+    const entry = active;
+    if (!entry?.answer || !entry.bundle) {
+      openQuestions = [];
       return;
     }
-    try {
-      const all = await questionsList();
-      const cited = citedFactIds(answer, bundle);
-      inlineQs = all.filter((q) => q.facts.some((f) => cited.has(f)));
-    } catch {
-      inlineQs = [];
+    const { answer } = entry;
+    if (answer.summary_flag !== "unconfirmed" && !answer.claims.some(c => c.flag === "unconfirmed")) {
+      openQuestions = [];
+      return;
     }
-  }
+    let stale = false;
+    void questionsList().then(all => {
+      if (!stale) openQuestions = all;
+    }).catch(() => {});
+    return () => { stale = true; };
+  });
 
   async function runAsk(question: string, keepPrior: boolean) {
     const q = question.trim();
     if (!q || busy) return;
+    const index = keepPrior ? selected : session.length;
+    const prior = keepPrior ? active : null;
+    const context = chatContext(session.slice(0, index));
     busy = true;
+    confirmingDelete = false;
     actionError = "";
     wrongFor = null;
     sourceItem = null;
-
-    if (connectorNeedsSettings) {
-      const entry: SessionEntry = {
-        question: q,
-        answer: keepPrior ? (active?.answer ?? null) : null,
-        bundle: keepPrior ? (active?.bundle ?? null) : null,
-        error: connectorErrorMessage(),
-      };
-      if (!keepPrior) {
-        session = [...session, entry];
-        active = entry;
-      } else if (active) {
-        active = { ...active, error: entry.error };
-      }
-      busy = false;
-      return;
-    }
-
-    const prior = keepPrior ? active : null;
-    const placeholder: SessionEntry = {
-      question: q,
-      answer: prior?.answer ?? null,
-      bundle: prior?.bundle ?? null,
-      error: null,
-    };
-    if (!keepPrior) {
-      session = [...session, { question: q, answer: null, bundle: null, error: null }];
-      active = session[session.length - 1] ?? placeholder;
-      draft = "";
-    } else if (active) {
-      active = { ...active, error: null };
-    }
-
+    if (!keepPrior) draft = "";
+    session[index] = { question: q, answer: prior?.answer ?? null, bundle: prior?.bundle ?? null, error: null };
+    selected = index;
     try {
-      const result = await ask(q);
-      const entry: SessionEntry = {
-        question: q,
-        answer: result.answer,
-        bundle: result.bundle,
-        error: null,
-      };
-      if (keepPrior && active) {
-        active = entry;
-        session = session.map((s, i) => (i === session.length - 1 ? entry : s));
-      } else {
-        session = [...session.slice(0, -1), entry];
-        active = entry;
-      }
-      await loadInlineQuestions(result.answer, result.bundle);
+      if (connectorNeedsSettings) throw new Error(connectorErrorMessage());
+      const result = await ask(context + q);
+      session[index] = { question: q, ...result, error: null };
     } catch (err) {
-      const errText = connectorNeedsSettings ? connectorErrorMessage() : message(err);
-      const entry: SessionEntry = {
-        question: q,
-        answer: prior?.answer ?? null,
-        bundle: prior?.bundle ?? null,
-        error: errText,
-      };
-      if (keepPrior && active) {
-        active = { ...active, error: errText };
-      } else {
-        session = [...session.slice(0, -1), entry];
-        active = entry;
-      }
+      session[index]!.error = message(err);
     } finally {
       busy = false;
     }
@@ -189,7 +187,7 @@
     actionError = "";
     try {
       await questionsAnswer(q.id, optionIndex);
-      inlineQs = inlineQs.filter((x) => x.id !== q.id);
+      openQuestions = openQuestions.filter((x) => x.id !== q.id);
       await reask();
     } catch (err) {
       actionError = message(err);
@@ -315,22 +313,45 @@
 </script>
 
 <section class="chat" aria-label="Conversation">
+  <div class="chat-actions">
+    <select class="field" aria-label="Chat history" disabled={busy} value={current}
+      onchange={(e) => selectChat(Number(e.currentTarget.value))}>
+      {#each chats as chat, i}
+        <option value={i}>{chat[0]?.question || "New chat"}</option>
+      {/each}
+    </select>
+    <button class="btn btn-sm" disabled={busy || !session.length} onclick={newChat}>New chat</button>
+    <button class="btn btn-sm" type="button" aria-label="Delete chat" title="Delete chat"
+      disabled={busy || !session.length} onclick={() => (confirmingDelete = true)}>
+      <svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+        <path d="M2 5h16M7 5V2h6v3M4 5l1 13h10l1-13M8 8v7m4-7v7" />
+      </svg>
+    </button>
+  </div>
+  {#if confirmingDelete}
+    <div class="row">
+      <p>Delete this chat from this device?</p>
+      <button class="btn btn-sm" onclick={deleteChat}>Delete chat</button>
+      <button class="btn btn-sm" onclick={() => (confirmingDelete = false)}>Cancel</button>
+    </div>
+  {/if}
+  {#if storageError}<p class="form-error" role="alert">{storageError}</p>{/if}
   <div class="log">
     {#if session.length === 0}
       <p class="muted">Ask a question about your notes. Answers cite the sources they come from.</p>
     {/if}
-    {#each session as entry, i (i + entry.question)}
-      <div class="you">{entry.question}</div>
+    {#each session as entry, i}
+      <button class="you" aria-pressed={selected === i} disabled={busy} onclick={() => selectChat(current, i)}>
+        {entry.question}
+      </button>
+      {#if entry.answer}
+        <p>{entry.answer.summary}
+          {#if entry.answer.summary_flag === "unconfirmed"}
+            <span class="chip chip-warn">unconfirmed</span>
+          {/if}
+        </p>
+      {/if}
     {/each}
-
-    {#if active?.answer}
-      <p>
-        {active.answer.summary}
-        {#if active.answer.summary_flag === "unconfirmed"}
-          <span class="chip chip-warn">unconfirmed</span>
-        {/if}
-      </p>
-    {/if}
 
     {#each inlineQs as q (q.id)}
       <div class="q">
@@ -344,28 +365,15 @@
               {opt.label}
             </button>
           {/each}
+          {#if q.editable}
+            {#key q.prompt}
+              <Correction question={q} disabled={busy} onApproved={() => void reask()} />
+            {/key}
+          {/if}
         </div>
       </div>
     {/each}
 
-    {#if session.length > 1}
-      <div class="recent">
-        <span class="muted" style="font-size:12px;font-weight:600">Recent</span>
-        {#each session as entry, i (i + "r" + entry.question)}
-          <button
-            class="recent-item"
-            type="button"
-            onclick={() => {
-              active = entry;
-              if (entry.answer && entry.bundle) void loadInlineQuestions(entry.answer, entry.bundle);
-              else inlineQs = [];
-            }}
-          >
-            {entry.question}
-          </button>
-        {/each}
-      </div>
-    {/if}
   </div>
 
   <form
@@ -439,6 +447,7 @@
     </div>
   {:else if paneState === "error"}
     <div class="err" role="alert">
+      <button class="btn btn-sm" onclick={() => void reask()}>Retry</button>
       <b>{active?.error ?? "Couldn't complete that ask."}</b>
       {#if connectorNeedsSettings}
         {" "}
@@ -471,23 +480,33 @@
             <thead>
               <tr>
                 {#each view.columns as col (col.key)}
-                  <th>{col.label}</th>
+                  <th scope="col">{col.label}</th>
                 {/each}
+                <th scope="col">Source</th>
               </tr>
             </thead>
             <tbody>
               {#each view.rows as row, ri (ri)}
                 <tr>
                   {#each view.columns as col (col.key)}
-                    <td>
-                      {cellDisplay(row.cells[col.key] ?? null)}
-                      {#if col === view.columns[0]}
-                        {#each row.citeIds as cite (cite)}
-                          <button class="cite" type="button" onclick={() => void openSource(cite)}>{cite}</button>
-                        {/each}
+                    {@const value = cellDisplay(row.cells[col.key] ?? null)}
+                    <td class:title-cell={col.key === "title"} class:date-cell={["date", "due", "since"].includes(col.key)}>
+                      {#if col.key === "status" && value}
+                        <span class="status-tag" class:done={value === "done"} class:blocked={value === "blocked"}>
+                          {value.replaceAll("_", " ")}
+                        </span>
+                      {:else}
+                        {value || "—"}
                       {/if}
                     </td>
                   {/each}
+                  <td>
+                    {#each row.citeIds as cite, ci (ci)}
+                      <button class="cite" type="button" title={cite} onclick={() => void openSource(cite)}>
+                        View{row.citeIds.length > 1 ? " " + (ci + 1) : ""}
+                      </button>
+                    {:else}—{/each}
+                  </td>
                 </tr>
               {/each}
             </tbody>

@@ -5,6 +5,7 @@
     configGet,
     configSave,
     connectorsList,
+    connectorModels,
     connectorTest,
     kbOpen,
     ownerAddAliases,
@@ -67,6 +68,24 @@
   let kbPath = $state("");
 
   let connectors = $state<ConnectorInfo[]>([]);
+  let models = $state<string[]>([]);
+  let fetchingModels = $state(false);
+  $effect(() => {
+    const id = connectorId;
+    if (loading || checking || tab !== "connectors") return;
+    let stale = false;
+    models = [];
+    fetchingModels = true;
+    void connectorModels(id).then((list) => {
+      if (!stale) models = [...new Set(list)];
+    }).catch(() => {
+      if (!stale) models = [];
+    }).finally(() => {
+      if (!stale) fetchingModels = false;
+    });
+    return () => { stale = true; };
+  });
+
   const selected = $derived(connectors.find((c) => c.id === connectorId) ?? null);
   const opened = $derived(connectors.find((c) => c.id === openId) ?? null);
   const counts = $derived(filterCounts(connectors));
@@ -282,7 +301,7 @@
       <section id="provider" class="settings-section">
         <div class="card settings-card conn-use">
           <label class="conn-pick">
-            Pith uses
+            Connector
             <select
               class="field"
               value={connectorId}
@@ -295,10 +314,22 @@
                 <option value={connectorId}>{connectorId}</option>
               {/each}
             </select>
+            <span class="hint">Choose the CLI for Ask and filing. Switching saves immediately.</span>
           </label>
           <label class="conn-model">
-            Model <span class="muted">(optional)</span>
-            <input class="field" bind:value={connectorModel} placeholder="Connector default" />
+            Model
+            <select class="field" bind:value={connectorModel} disabled={fetchingModels || saving}>
+              <option value="">Connector default</option>
+              {#if connectorModel && !models.includes(connectorModel)}
+                <option value={connectorModel}>{connectorModel} (saved)</option>
+              {/if}
+              {#each models as model (model)}
+                <option value={model}>{model}</option>
+              {/each}
+            </select>
+            <span class="hint" aria-live="polite">
+              {fetchingModels ? "Loading models…" : models.length ? "Use the CLI default or select a model and save." : "No models found. Use the default or try Check again."}
+            </span>
           </label>
           <button
             class="btn btn-primary"
@@ -376,6 +407,7 @@
         <div class="card settings-card">
           <div>
             <b>Folder</b>
+            <p class="hint">Switch to another knowledge base to see its notes and chats.</p>
             <div class="mono muted">{kbPath || "—"}</div>
           </div>
           <button class="btn" type="button" onclick={() => void changeKb()}>Change</button>
@@ -386,14 +418,16 @@
         <label>
           Batch window (seconds)
           <input class="field" type="number" min="1" max="86400" bind:value={batchWindow} />
+          <span class="hint">How long the oldest note waits before filing starts. A full batch starts sooner.</span>
         </label>
         <label>
           Batch max notes
           <input class="field" type="number" min="1" bind:value={batchMax} />
+          <span class="hint">The most notes to file together. Set this to 1 to file each note as it arrives.</span>
         </label>
         <label class="check">
           <input type="checkbox" bind:checked={dayFirst} />
-          Day-first dates (DD/MM vs MM/DD)
+          <span>Read dates day first<br /><span class="hint">With this on, 03/04 means 3 April. With it off, it means March 4.</span></span>
         </label>
         <div class="row">
           <button
@@ -427,6 +461,7 @@
         <label>
           Add aliases
           <textarea class="field" rows="2" bind:value={aliasDraft} placeholder="Comma or newline separated"></textarea>
+          <span class="hint">Add nicknames or spellings that refer to you in notes. Separate them with commas or new lines.</span>
         </label>
         <div class="row">
           <button class="btn" type="button" disabled={ownerBusy || !aliasDraft.trim()} onclick={() => void addAliases()}>
@@ -444,6 +479,7 @@
         <label>
           Hotkey
           <input class="field" bind:value={captureHotkey} />
+          <span class="hint">Opens Capture even when another app has focus.</span>
         </label>
         <div class="row">
           <button class="btn btn-primary" type="button" disabled={saving} onclick={() => void saveSettings()}>
