@@ -5,6 +5,7 @@
   "windows": ["main", "capture"],
   "permissions": [
     "core:default",
+    "core:app:allow-set-app-theme",
     "dialog:allow-open",
     "core:window:allow-show",
     "core:window:allow-hide",

@@ -325,7 +325,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     // Thicker-stroke variant: the window icon's thin rings blur at tray size.
     let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))?;
     TrayIconBuilder::new()
-        .icon(icon)
+        .icon_templated(icon)
         .menu(&menu)
         .tooltip("Pith")
         .on_menu_event(|app, event| match event.id.as_ref() {

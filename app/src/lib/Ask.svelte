@@ -36,13 +36,14 @@
   } from "./answerView";
   import { clientNoteIdFromCite, linkedFactsForCite } from "./libraryHelpers";
 
+  import ChatHistory from "./ChatHistory.svelte";
   import MergeWork from "./MergeWork.svelte";
   import { groupWork } from "./workGroups";
   import { conversationTargets, liveWorkView, mergeCandidates, routeEdits } from "./workEditing";
   import EditableCell from "./EditableCell.svelte";
   import { singleFact, previewChange, withChanges, mergeChanges, countChanges, type CellChanges } from "./answerEdits";
   import Correction from "./Correction.svelte";
-  import { untrack } from "svelte";
+  import { tick, untrack } from "svelte";
   import { chatContext, restoreHistory } from "./chatHistory";
   type Props = { connector: Connector; kbPath: string; revision: number; visible?: boolean };
   let { connector, kbPath, revision, visible = true }: Props = $props();
@@ -92,6 +93,15 @@
     wrongFor = null;
     sourceItem = null;
     replaceValue = "";
+  }
+
+  let log: HTMLDivElement;
+  let answerPane: HTMLElement;
+  async function openChatResult(index: number, turn: number) {
+    if (index !== current || turn !== selected) selectChat(index, turn);
+    await tick();
+    log.querySelector('[aria-pressed="true"]')?.scrollIntoView({ block: "nearest" });
+    answerPane.scrollTop = 0;
   }
 
   let confirmingDelete = $state(false);
@@ -522,7 +532,7 @@
 </script>
 
 <section class="chat" aria-label="Conversation">
-  <div class="log">
+  <div class="log" bind:this={log}>
     {#if session.length === 0}
       <p class="muted">Ask a question about your notes. Answers cite the sources they come from.</p>
     {/if}
@@ -601,12 +611,7 @@
   {/if}
   <footer class="chat-footer">
     <div class="chat-actions">
-      <select class="field" aria-label="Chat history" disabled={busy} value={current}
-        onchange={(e) => selectChat(Number(e.currentTarget.value))}>
-        {#each chats as chat, i}
-          <option value={i}>{chat[0]?.question || "New chat"}</option>
-        {/each}
-      </select>
+      <ChatHistory {chats} {current} disabled={busy || !visible} select={openChatResult} />
       <button class="btn btn-sm" disabled={busy || !session.length} onclick={newChat}>New chat</button>
       <button class="btn btn-sm" type="button" aria-label="Delete chat" title="Delete chat"
         disabled={busy || !session.length} onclick={() => (confirmingDelete = true)}>
@@ -642,7 +647,7 @@
   </footer>
 </section>
 
-<main class="answer-pane">
+<main class="answer-pane" bind:this={answerPane}>
   <div class="answer-toolbar">
     <h1 style="font-size:20px">
       {#if active?.question}
@@ -960,9 +965,9 @@
     position: sticky; bottom: 0; z-index: 2; align-self: center;
     display: flex; align-items: center; gap: 10px; max-width: 100%; overflow-wrap: anywhere;
     padding: 8px 14px; min-height: 44px; border-radius: 12px; box-shadow: 0 4px 16px #10251f26;
-    background: var(--accent-ink); color: white; font-size: 13px; font-weight: 500;
+    background: var(--primary); color: white; font-size: 13px; font-weight: 500;
   }
-  .save-notice.failed { background: var(--danger); }
+  .save-notice.failed { background: var(--danger-fill); }
   .save-notice button { background: transparent; color: inherit; border: 0; border-left: 1px solid #ffffff55; padding: 5px 4px 5px 12px; font-weight: 600; cursor: pointer; }
   .save-notice button:disabled { opacity: .55; cursor: default; }
   .save-notice button:enabled:hover { text-decoration: underline; }

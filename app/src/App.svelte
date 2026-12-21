@@ -29,14 +29,14 @@
   const isCapture = getCurrentWindow().label === "capture";
 
   const NAV = [
-    ["ask", "Ask"],
-    ["questions", "Questions"],
-    ["changes", "Changes"],
-    ["library", "Library"],
-    ["settings", "Settings"],
+    { id: "ask", label: "Ask", icon: "M5 3.5h10A2.5 2.5 0 0 1 17.5 6v6a2.5 2.5 0 0 1-2.5 2.5H9L4 18v-3.7A2.5 2.5 0 0 1 2.5 12V6A2.5 2.5 0 0 1 5 3.5ZM6 8h8m-8 3h5" },
+    { id: "questions", label: "Questions", icon: "M17.75 10a7.75 7.75 0 1 1-15.5 0 7.75 7.75 0 1 1 15.5 0ZM7.8 7.7a2.25 2.25 0 1 1 3.7 1.75c-.9.7-1.5 1-1.5 2.05m0 2.5v.1" },
+    { id: "changes", label: "Changes", icon: "M2.5 3.5v4h4M2.8 7.4a7.5 7.5 0 1 1 .2 5.6M10 6v4l3 2" },
+    { id: "library", label: "Library", icon: "M3 3v14M7 3v14M10.5 4l3.8-1 3.4 13-3.8 1z" },
+    { id: "settings", label: "Settings", icon: "M2.5 6h3m4 0h8m-15 8h8m4 0h3M9.5 6a2 2 0 1 1-4 0 2 2 0 1 1 4 0Zm5 8a2 2 0 1 1-4 0 2 2 0 1 1 4 0Z" },
   ] as const;
 
-  type Route = (typeof NAV)[number][0];
+  type Route = (typeof NAV)[number]["id"];
 
   let booting = $state(true);
   let gate = $state(true);
@@ -73,7 +73,7 @@
     const q = raw.indexOf("?");
     const path = (q >= 0 ? raw.slice(0, q) : raw) || "ask";
     const params = new URLSearchParams(q >= 0 ? raw.slice(q + 1) : "");
-    route = NAV.some((item) => item[0] === path) ? (path as Route) : "ask";
+    route = NAV.some((item) => item.id === path) ? (path as Route) : "ask";
     listCount = null;
     libraryNoteId = route === "library" ? params.get("note") : null;
   }
@@ -359,11 +359,17 @@
       </header>
       <div class="body {route === 'ask' ? 'body-ask' : ''}">
         <nav class="sidenav" aria-label="Main">
-          {#each NAV as [id, label] (id)}
-            <a href={"#" + id} aria-current={route === id ? "page" : undefined}>
-              {label}
+          {#each NAV as { id, label, icon } (id)}
+            <a href={"#" + id} title={label} aria-current={route === id ? "page" : undefined}>
+              <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor"
+                stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d={icon} />
+              </svg>
+              <span class="nav-label">{label}</span>
               {#if id === "questions" && questionCount > 0}
-                <span class="chip chip-warn">{questionCount}</span>
+                <span class="chip chip-warn" title={String(questionCount)}>
+                  {questionCount > 99 ? "99+" : questionCount}
+                </span>
               {/if}
             </a>
           {/each}

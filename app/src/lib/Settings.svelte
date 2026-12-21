@@ -17,6 +17,7 @@
     type OwnerInfo,
     type Provider,
   } from "./commands";
+  import Appearance from "./Appearance.svelte";
   import Hotkey from "./Hotkey.svelte";
   import ConnectorHelp from "./ConnectorHelp.svelte";
   import {
@@ -33,12 +34,13 @@
   };
   let { onKbPath }: Props = $props();
 
-  type Tab = "connectors" | "kb" | "filing" | "you";
+  type Tab = "connectors" | "kb" | "filing" | "you" | "appearance";
   const TABS: [Tab, string][] = [
     ["connectors", "Connectors"],
     ["kb", "Knowledge base"],
     ["filing", "Filing"],
     ["you", "You & hotkey"],
+    ["appearance", "Appearance"],
   ];
   const FILTERS: [ConnectorFilter, string][] = [
     ["all", "All"],
@@ -411,6 +413,8 @@
           </p>
         {/if}
       </section>
+    {:else if tab === "appearance"}
+      <Appearance />
     {:else if tab === "kb"}
       <section id="kb" class="settings-section">
         <div class="card settings-card">

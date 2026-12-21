@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+  import { reloadTheme } from "./theme";
   import { captureHide, noteAdd } from "./commands";
 
   let text = $state("");
@@ -67,6 +68,7 @@
     const stops: UnlistenFn[] = [];
     let dead = false;
     void listen("capture-shown", () => {
+      reloadTheme();
       void focusInput();
     }).then((unlisten) => {
       if (dead) unlisten();
@@ -90,7 +92,7 @@
   }}
 >
   <label for="cap">
-    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#0E6E64" stroke-width="2.4" aria-hidden="true"
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2.4" aria-hidden="true"
       ><path d="M12 5v14M5 12h14" /></svg
     >
     Quick note · goes to inbox, filed by the agent

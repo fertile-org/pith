@@ -76,6 +76,8 @@ pith --kb ~/notes ask "What is each person working on right now?"
 
 The desktop Ask view draws the same answer as a table or a board when the answer has rows. Each claim cites the fact it came from. An unconfirmed claim stays visible and is marked. Mark a claim Wrong to retract that fact or replace `owner`, `status`, `when`, `due`, or `project`.
 
+In Ask, click the current chat title or press **⌘K** on Mac or **Ctrl+K** on Windows and Linux. Search saved questions, answer summaries and corrections in the current knowledge base. Use the arrow keys and Enter to open a result. Press Esc to close.
+
 In Ask, click a supported owner, project, status or date cell to edit it. Choose an existing person or project and click **Save**. You can also type a correction in the conversation, such as “Set shipped Topup voucher UI to Done and its project to Topup.” Review the proposed changes and click **Apply changes**. The table updates immediately. You can keep editing other cells while Pith saves. Changes queued during a save go into the next batch and can be undone together in Ask or Changes. Use **Refresh answer** to regenerate the summary and claims. When a completed task and its release share the same note, quote and normalized title, Ask shows one **Task & release** row if the match is unique and the fields agree. Both citations remain available. This also works on saved chats. New captures use a single completed task when “released” describes the same completion. Standalone releases and distinct milestones can still have their own facts.
 
 For other duplicates, choose **Merge rows**, select two tasks or releases, then click **Review merge**. The primary row wins conflicts. The other row fills missing values. Use **Swap primary** to see the alternative before choosing **Merge as same work**. Undo from the merged row or Changes.
@@ -102,6 +104,7 @@ Changes lists each batch: the note, the facts it produced, and Undo this batch. 
 ## What else is inside
 
 - **Library.** The inbox ledger by day, search over notes and facts, and the generated state pages. Open a citation from an answer and it jumps to the note.
+- **Appearance.** In Settings → Appearance, choose System (the default), Light or Dark. The choice is stored on this device and applies to the main window and Quick Capture.
 - **Dates in the wording.** Code resolves a fixed list of English and Vietnamese relative dates, including "yesterday" and "hôm qua". Day-first dates (DD/MM) are the default. Settings can switch that.
 - **One git commit per batch.** The commit includes the new notes and the facts. If git cannot commit, the files are still written and the commit is skipped.
 - **Questions and fixes from the CLI.** `pith questions` walks open questions. `pith fix <fact> --retract` or `--set field=value` writes a correction. `pith undo <batch>` retracts one batch.
