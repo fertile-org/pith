@@ -46,6 +46,10 @@ fn stable_history() {
 }
 
 fn history(size: usize) -> (Vec<Note>, Knowledge) {
+    history_with_sorting(size, "Topup voucher sorting")
+}
+
+fn history_with_sorting(size: usize, sorting: &str) -> (Vec<Note>, Knowledge) {
     assert!(size >= 30);
     let mut notes = Vec::with_capacity(size);
     let mut k = Knowledge::default();
@@ -53,7 +57,7 @@ fn history(size: usize) -> (Vec<Note>, Knowledge) {
     for i in 0..size {
         let (project, title) = match i {
             0 => ("Topup", "Topup voucher UI".to_owned()),
-            1 => ("Topup", "Topup voucher sorting".to_owned()),
+            1 => ("Topup", sorting.to_owned()),
             2 => ("Gift", "Gift voucher UI".to_owned()),
             3 => ("Topup", "Topup login".to_owned()),
             4 => ("Travel", "Duyệt chi phí công tác".to_owned()),
@@ -330,4 +334,92 @@ fn planner_limits_encoded_bytes() {
     let v: serde_json::Value = serde_json::from_str(&first).unwrap();
     assert!(!v["entities"].as_array().unwrap().is_empty());
     assert!(serde_json::to_vec(&v["entities"]).unwrap().len() <= 8192);
+}
+
+#[test]
+fn older_project_items() {
+    let (notes, k) = history(30);
+    let reg = Registry::from_knowledge(&k);
+    let st = state::compute(&k, &notes, &reg);
+    let mut n = notes[29].clone();
+    n.id = NoteId::new("n_update");
+    n.text = "Topup voucher feature stopped by compliance".into();
+    let c = extract::gather(&k, &notes, &[n], &reg, &st, &Config::default());
+    let has = |i: usize| c.entities.iter().any(|e| e.name == notes[i].text);
+    assert!(has(0) && has(1));
+    assert!(!has(2) && !has(3));
+    assert!(c.open_items.is_empty());
+}
+
+#[test]
+fn older_project_items_plural_requires_project_and_topic_in_one_note() {
+    let title = "Sorting vouchers on miniapp Topup";
+    let (notes, k) = history_with_sorting(30, title);
+    let reg = Registry::from_knowledge(&k);
+    let st = state::compute(&k, &notes, &reg);
+    let includes = |texts: &[&str]| {
+        let batch: Vec<_> = texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| Note {
+                id: NoteId::new(format!("n_update_{i}")),
+                text: (*text).into(),
+                ..notes[29].clone()
+            })
+            .collect();
+        extract::gather(&k, &notes, &batch, &reg, &st, &Config::default())
+            .entities
+            .iter()
+            .any(|e| e.name == title)
+    };
+    assert!(includes(&["Topup voucher feature stopped by compliance"]));
+    assert!(!includes(&["Topup", "Gift voucher"]));
+}
+
+#[test]
+fn older_project_items_limit_preserves_explicit_mentions() {
+    let (notes, k) = history(60);
+    let reg = Registry::from_knowledge(&k);
+    let st = state::compute(&k, &notes, &reg);
+    let batch = [
+        Note {
+            id: NoteId::new("n_ops"),
+            text: "Ops inventory".into(),
+            ..notes[58].clone()
+        },
+        Note {
+            id: NoteId::new("n_topup"),
+            text: "Topup voucher UI".into(),
+            ..notes[59].clone()
+        },
+    ];
+    let ctx = extract::gather(&k, &notes, &batch, &reg, &st, &Config::default());
+    let items: Vec<_> = ctx
+        .entities
+        .iter()
+        .filter(|e| e.kind == EntityKind::Item)
+        .collect();
+    assert_eq!(items.len(), 9);
+    assert!(items.iter().any(|e| e.name == notes[0].text));
+}
+
+#[test]
+fn older_project_items_rank_within_project_even_without_project_in_title() {
+    let (notes, k) = history_with_sorting(180, "Sorting vouchers");
+    let reg = Registry::from_knowledge(&k);
+    let st = state::compute(&k, &notes, &reg);
+    let input = Note {
+        id: NoteId::new("n_crowded"),
+        text: "Topup voucher feature stopped by compliance, review inventory".into(),
+        ..notes[179].clone()
+    };
+    // More than 64 Ops titles match both "review" and "inventory".
+    let ctx = extract::gather(&k, &notes, &[input], &reg, &st, &Config::default());
+    let items: Vec<_> = ctx
+        .entities
+        .iter()
+        .filter(|e| e.kind == EntityKind::Item)
+        .collect();
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().any(|e| e.name == notes[1].text));
 }

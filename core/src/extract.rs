@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 const RECENT_NOTES: usize = 20;
+const EXTRA_ITEMS: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct EntitySummary {
@@ -198,6 +199,48 @@ pub fn gather(
             if let Some(e) = reg.get(&id) {
                 matched.insert(e.id.clone(), summary(e));
                 key_items.insert(e.id.clone());
+            }
+        }
+    }
+
+    // Discovery only. Both the project and a separate topic must occur in one note.
+    if k.filed.len() > RECENT_NOTES {
+        let mut remaining = EXTRA_ITEMS;
+        for p in &notes {
+            let q = fold(&p.note.text);
+            let projects: BTreeMap<_, _> = matched.values()
+                .filter(|e| e.kind == EntityKind::Project)
+                .filter_map(|e| {
+                    let names: Vec<_> = std::iter::once(&e.name).chain(&e.aliases)
+                        .map(|name| fold(name)).collect();
+                    names.iter().any(|name| appears(&q, name)).then_some((e.id.clone(), names))
+                })
+                .collect();
+            if projects.is_empty() {
+                continue;
+            }
+            let candidates = crate::memory::ranked_by(reg, remaining, |e| {
+                if e.kind != EntityKind::Item || matched.contains_key(&e.id) {
+                    return None;
+                }
+                let project = state.items.get(&e.id)?.project.as_ref()?;
+                let names = projects.get(project)?;
+                let shared = |word: &str| {
+                    word.chars().count() >= 3 && appears(&q, word)
+                        && !names.iter().any(|name| appears(name, word))
+                };
+                let title = fold(&e.name);
+                let topics = title.split(|c: char| !c.is_alphanumeric())
+                    .filter(|word| shared(word) || word.strip_suffix('s').is_some_and(shared))
+                    .collect::<BTreeSet<_>>();
+                (!topics.is_empty()).then_some(topics.len())
+            });
+            remaining -= candidates.len();
+            for e in candidates {
+                matched.insert(e.id.clone(), summary(e));
+            }
+            if remaining == 0 {
+                break;
             }
         }
     }

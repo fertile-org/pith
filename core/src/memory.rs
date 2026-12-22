@@ -59,8 +59,7 @@ pub(crate) fn ranked<'a>(reg: &'a Registry, text: &str) -> Vec<&'a Entity> {
     let q = fold(text);
     let split = |c: char| !c.is_alphanumeric();
     let words: BTreeSet<_> = q.split(split).filter(|s| s.chars().count() >= 2).collect();
-    let mut best = BTreeSet::new();
-    for e in reg.all() {
+    ranked_by(reg, 64, |e| {
         let score = std::iter::once(&e.name)
             .chain(&e.aliases)
             .map(|name| {
@@ -75,11 +74,21 @@ pub(crate) fn ranked<'a>(reg: &'a Registry, text: &str) -> Vec<&'a Entity> {
             })
             .max()
             .unwrap_or_default();
-        if score == (false, 0) {
-            continue;
-        }
+        (score != (false, 0)).then_some(score)
+    })
+}
+
+/// Score only eligible candidates before applying the bound. Break ties by stable id.
+pub(crate) fn ranked_by<S: Ord>(
+    reg: &Registry,
+    limit: usize,
+    score: impl Fn(&Entity) -> Option<S>,
+) -> Vec<&Entity> {
+    let mut best = BTreeSet::new();
+    for e in reg.all() {
+        let Some(score) = score(e) else { continue };
         best.insert((Reverse(score), &e.id));
-        if best.len() > 64 {
+        if best.len() > limit {
             best.pop_last();
         }
     }
