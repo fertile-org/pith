@@ -4,8 +4,13 @@ use pith_core::{
     ask::{self, Mode, QueryPlan},
     config::Config,
     entities::{entity_id, EntityKind, EntityOp, EntityRecord, Registry},
-    extract, ids::{BatchId, FactId, NoteId}, inbox::Note,
-    index::{self, Index}, records::*, state, store::Knowledge,
+    extract,
+    ids::{BatchId, FactId, NoteId},
+    inbox::Note,
+    index::{self, Index},
+    records::*,
+    state,
+    store::Knowledge,
 };
 use serde_json::json;
 use std::{collections::BTreeSet, time::Instant};
@@ -18,7 +23,12 @@ fn score_distinct_five() {
 }
 fn score(got: &[&str], want: &[&str], exclude: &[&str]) -> (usize, usize, usize) {
     let mut seen = BTreeSet::new();
-    let top: BTreeSet<_> = got.iter().copied().filter(|id| seen.insert(*id)).take(5).collect();
+    let top: BTreeSet<_> = got
+        .iter()
+        .copied()
+        .filter(|id| seen.insert(*id))
+        .take(5)
+        .collect();
     let count = |xs: &[&str]| xs.iter().filter(|x| top.contains(**x)).count();
     (count(want), want.len(), count(exclude))
 }
@@ -57,24 +67,51 @@ fn history(size: usize) -> (Vec<Note>, Knowledge) {
         let pid = entity_id(EntityKind::Project, project);
         let item = entity_id(EntityKind::Item, &title);
         let create = |kind, id, name| EntityRecord {
-            batch: batch.clone(), op: EntityOp::Create { id, kind, name },
-            status: Status::Confirmed, at,
+            batch: batch.clone(),
+            op: EntityOp::Create { id, kind, name },
+            status: Status::Confirmed,
+            at,
         };
         if projects.insert(project) {
-            k.entities.push(create(EntityKind::Project, pid.clone(), project.into()));
+            k.entities
+                .push(create(EntityKind::Project, pid.clone(), project.into()));
         }
-        k.entities.push(create(EntityKind::Item, item.clone(), title.clone()));
-        notes.push(Note { id: note.clone(), device: "d_eval".into(), captured_at: at, text: title.clone() });
+        k.entities
+            .push(create(EntityKind::Item, item.clone(), title.clone()));
+        notes.push(Note {
+            id: note.clone(),
+            device: "d_eval".into(),
+            captured_at: at,
+            text: title.clone(),
+        });
         k.records.push(Record::Fact(Fact {
-            id: FactId::new(format!("f_{i:08}")), note: note.clone(), batch: batch.clone(),
+            id: FactId::new(format!("f_{i:08}")),
+            note: note.clone(),
+            batch: batch.clone(),
             body: FactBody::Item {
-                op: ItemOp::Create, item, project: Some(pid), to_status: Some(ItemStatus::Done),
-                to: None, due: None, text: None,
+                op: ItemOp::Create,
+                item,
+                project: Some(pid),
+                to_status: Some(ItemStatus::Done),
+                to: None,
+                due: None,
+                text: None,
             },
-            when: Some(When::Day(at.date_naive())), when_text: None, quote: title,
-            speaker: None, status: Status::Confirmed, doubts: vec![], by: "fixture".into(), at,
+            when: Some(When::Day(at.date_naive())),
+            when_text: None,
+            quote: title,
+            speaker: None,
+            status: Status::Confirmed,
+            doubts: vec![],
+            by: "fixture".into(),
+            at,
         }));
-        k.filed.push(FiledLine { note, batch: batch.clone(), outcome: Outcome::Filed, at });
+        k.filed.push(FiledLine {
+            note,
+            batch: batch.clone(),
+            outcome: Outcome::Filed,
+            at,
+        });
         k.batch_ends.insert(batch, at);
     }
     (notes, k)
@@ -96,9 +133,16 @@ fn bilingual_probe() {
         input.text = query.into();
         let ctx = extract::gather(&k, &notes, &[input], &reg, &st, &Config::default());
         let payload = extract::request(&ctx).user;
-        let visible = want.iter().filter(|&&i| payload.contains(&notes[i].text)).count();
+        let visible = want
+            .iter()
+            .filter(|&&i| payload.contains(&notes[i].text))
+            .count();
         let hits = lookup(&idx, &st, &reg, query);
-        let ids = |rows: &[usize]| rows.iter().map(|&i| notes[i].id.as_str()).collect::<Vec<_>>();
+        let ids = |rows: &[usize]| {
+            rows.iter()
+                .map(|&i| notes[i].id.as_str())
+                .collect::<Vec<_>>()
+        };
         let ranked = hits.iter().map(String::as_str).collect::<Vec<_>>();
         let (found, targets, distractors) = score(&ranked, &ids(&want), &ids(&avoid));
         if name == "literal" {
@@ -108,8 +152,11 @@ fn bilingual_probe() {
         }
         total.0 += found;
         total.1 += targets;
-        println!("{}", json!({"case":name,"filing_visible":visible,"filing_bytes":payload.len(),
-            "ask_found":found,"targets":targets,"distractors":distractors,"ranking":hits}));
+        println!(
+            "{}",
+            json!({"case":name,"filing_visible":visible,"filing_bytes":payload.len(),
+            "ask_found":found,"targets":targets,"distractors":distractors,"ranking":hits})
+        );
     }
     assert_eq!(total.1, 8);
     println!("{}", json!({"ask_hits":total.0,"ask_targets":total.1}));
@@ -121,24 +168,114 @@ fn cases() -> Vec<(&'static str, &'static str, Vec<usize>, Vec<usize>)> {
     vec![
         ("literal", "Topup voucher UI", vec![0], vec![2]),
         ("topic", "Topup voucher", vec![0, 1], vec![2, 3]),
-        ("filing", "Topup voucher feature stopped by compliance", vec![0, 1], vec![2]),
+        (
+            "filing",
+            "Topup voucher feature stopped by compliance",
+            vec![0, 1],
+            vec![2],
+        ),
         ("mixed", "Voucher Topup bị chặn", vec![0, 1], vec![2]),
-        ("cross_language", "business trip expense approval", vec![4], vec![5]),
+        (
+            "cross_language",
+            "business trip expense approval",
+            vec![4],
+            vec![5],
+        ),
     ]
 }
 
 fn lookup(idx: &Index, st: &state::State, reg: &Registry, query: &str) -> Vec<String> {
     let plan = QueryPlan {
-        entities: vec![], types: vec![], from: None, to: None,
-        mode: Mode::Search, terms: vec![query.to_owned()],
+        entities: vec![],
+        types: vec![],
+        from: None,
+        to: None,
+        mode: Mode::Search,
+        terms: vec![query.to_owned()],
     };
     let bundle = ask::try_retrieve(idx, st, reg, &plan, &[], 6000).unwrap();
-    bundle.items.into_iter().map(|row| {
-        if row.kind == "fact" {
-            st.facts[&FactId::new(row.id)].note.to_string()
-        } else {
-            assert_eq!(row.kind, "note");
-            row.id
-        }
-    }).collect()
+    bundle
+        .items
+        .into_iter()
+        .map(|row| {
+            if row.kind == "fact" {
+                st.facts[&FactId::new(row.id)].note.to_string()
+            } else {
+                assert_eq!(row.kind, "note");
+                row.id
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn nearest_rank_p95() {
+    assert_eq!(p95((1..=100).rev().collect()), 95);
+    assert_eq!(p95(vec![3]), 3);
+}
+
+#[test]
+#[ignore = "local performance baseline"]
+fn scale_memory() {
+    for size in [1_000, 10_000, 100_000] {
+        measure(size);
+    }
+}
+
+fn p95(mut samples: Vec<u128>) -> u128 {
+    samples.sort_unstable();
+    samples[(samples.len() * 95).div_ceil(100) - 1]
+}
+
+fn measure(size: usize) {
+    let (_dir, kb) = setup();
+    let (notes, k) = history(size);
+    let start = Instant::now();
+    let reg = Registry::from_knowledge(&k);
+    let st = state::compute(&k, &notes, &reg);
+    let replay_ms = start.elapsed().as_millis();
+    let start = Instant::now();
+    index::rebuild(&kb, &k, &notes, &st).unwrap();
+    let rebuild_ms = start.elapsed().as_millis();
+    let bytes = std::fs::metadata(kb.pith_dir().join("index.sqlite"))
+        .unwrap()
+        .len();
+    let planner_bytes = ask::plan_request("Topup voucher", &reg, t0().date_naive())
+        .user
+        .len();
+    let idx = Index::open(&kb).unwrap();
+    let start = Instant::now();
+    assert!(!lookup(&idx, &st, &reg, "Topup voucher").is_empty());
+    let first_us = start.elapsed().as_micros();
+    let mut times = Vec::new();
+    for term in [
+        "Topup voucher",
+        "inventory",
+        "báo cáo",
+        "chi phí",
+        "missingterm",
+    ] {
+        let samples = (0..100)
+            .map(|_| {
+                let start = Instant::now();
+                std::hint::black_box(lookup(&idx, &st, &reg, term));
+                start.elapsed().as_micros()
+            })
+            .collect();
+        times.push(json!({"term":term,"p95_us":p95(samples)}));
+    }
+    let capture = (0..100)
+        .map(|i| {
+            let at = t0() + secs(i);
+            let start = Instant::now();
+            add(&kb, "Synthetic capture", at);
+            start.elapsed().as_micros()
+        })
+        .collect();
+    println!(
+        "{}",
+        json!({"notes":size,"capture_p95_us":p95(capture),
+        "registry_and_state_ms":replay_ms,"rebuild_ms":rebuild_ms,"index_bytes":bytes,
+        "first_lookup_us":first_us,"warm":times,"planner_user_bytes":planner_bytes})
+    );
 }
