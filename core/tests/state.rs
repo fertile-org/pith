@@ -457,3 +457,57 @@ fn new_task_reported_done_keeps_its_owner_and_completion() {
     assert_eq!(task.status, ItemStatus::Done);
     assert_eq!(task.owner, Some(eid("person/alex")));
 }
+
+#[test]
+fn partitioned_item() {
+    let event = |id, n, i, day, status| {
+        fact(id, n, "b", item(ItemOp::Status, i, None, Some(status)), Some(d(day)), 0)
+    };
+    let mut k = knowledge(
+        vec![
+            event("a", "n1", "item/abc-1", 5, ItemStatus::Done),
+            event("b", "n2", "item/xyz-2", 1, ItemStatus::Open),
+        ],
+        base_entities(),
+    );
+    let notes = vec![note("n1", 5), note("n2", 1), note("n3", 6)];
+    let old = pith_core::memory::Memory::from_parts(notes.clone(), k.clone());
+    k.records.push(event("c", "n3", "item/abc-1", 2, ItemStatus::Blocked));
+    let reg = Registry::from_knowledge(&k);
+    let (next, folded) = pith_core::state::advance(&old, &k, &notes, &reg);
+    assert_eq!(next, compute(&k, &notes, &reg));
+    assert_eq!(folded, 2);
+    assert_eq!(next.items[&eid("item/abc-1")].status, ItemStatus::Done);
+}
+
+#[test]
+fn partitioned_item_replays_changed_fallback_offset() {
+    let mut k = knowledge(
+        vec![
+            fact(
+                "a",
+                "missing",
+                "b",
+                item(ItemOp::Status, "item/abc-1", None, Some(ItemStatus::Done)),
+                None,
+                0,
+            ),
+            fact(
+                "b",
+                "missing",
+                "b",
+                item(ItemOp::Status, "item/xyz-2", None, Some(ItemStatus::Open)),
+                None,
+                0,
+            ),
+        ],
+        base_entities(),
+    );
+    let old = pith_core::memory::Memory::from_parts(vec![], k.clone());
+    let Record::Fact(f) = &mut k.records[0] else { unreachable!() };
+    f.at = f.at.with_timezone(&FixedOffset::west_opt(5 * 3600).unwrap());
+    let reg = Registry::from_knowledge(&k);
+    let (next, folded) = pith_core::state::advance(&old, &k, &[], &reg);
+    assert_eq!(next, compute(&k, &[], &reg));
+    assert_eq!(folded, k.records.len());
+}

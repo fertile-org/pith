@@ -252,9 +252,143 @@ struct MetricAcc {
     trace: Trace,
 }
 
+/// Recompute affected histories and return the number of facts replayed.
+pub fn advance(
+    old: &crate::memory::Memory,
+    k: &Knowledge,
+    notes: &[Note],
+    reg: &Registry,
+) -> (State, usize) {
+    use std::collections::BTreeSet;
+    let full = || (compute(k, notes, reg), k.records.len());
+    let stamps = |ns: &[Note]| {
+        ns.iter()
+            .map(|n| {
+                (
+                    n.id.clone(),
+                    (
+                        n.captured_at.timestamp(),
+                        n.captured_at.timestamp_subsec_nanos(),
+                        n.captured_at.offset().local_minus_utc(),
+                    ),
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let now = stamps(notes);
+    let previous = stamps(&old.notes);
+    if old.k.records.iter().any(|r| {
+        matches!(r, Record::Fact(f)
+            if !previous.contains_key(&f.note) && now.contains_key(&f.note))
+    }) {
+        return full();
+    }
+    if previous.iter().any(|(id, t)| now.get(id) != Some(t)) {
+        return full();
+    }
+
+    let old_originals: BTreeMap<_, _> = old
+        .k
+        .records
+        .iter()
+        .filter_map(|r| match r {
+            Record::Fact(f) => Some((&f.id, f)),
+            _ => None,
+        })
+        .collect();
+    let mut overwritten = BTreeSet::new();
+    for r in &k.records {
+        if let Record::Fact(f) = r {
+            if let Some(prior) = old_originals.get(&f.id) {
+                // Chrono compares instants, but the fallback date uses local time.
+                if prior.at.offset() != f.at.offset() {
+                    return full();
+                }
+                if prior.body != f.body {
+                    overwritten.insert(f.id.clone());
+                }
+            }
+        }
+    }
+    let (facts, removed, pairs) = effective_facts(k);
+    let key = |f: &Fact, registry: &Registry| match &f.body {
+        FactBody::Item { item, .. } => {
+            Some(registry.get(item).map_or_else(|| item.clone(), |e| e.id.clone()))
+        }
+        _ => None,
+    };
+    let mut dirty = BTreeSet::new();
+    for (id, f) in &old.st.facts {
+        let changed_entity = f
+            .body
+            .entities()
+            .into_iter()
+            .chain(f.speaker.clone())
+            .any(|e| old.reg.get(&e) != reg.get(&e));
+        if facts.get(id) != Some(f) || changed_entity || overwritten.contains(id) {
+            dirty.insert(key(f, &old.reg));
+            if let Some(new) = facts.get(id) {
+                dirty.insert(key(new, reg));
+            }
+        }
+    }
+    for (id, f) in &facts {
+        if !old.st.facts.contains_key(id) {
+            dirty.insert(key(f, reg));
+        }
+    }
+    // A model-retracted fact is absent from State::facts but can mark a row
+    // unconfirmed. Revisit the old partition when the trace disappears.
+    let old_has_retractions = old.k.records.iter().any(|r| {
+        matches!(r,
+            Record::Correction(c) if matches!(c.op, CorrectionOp::Retract { .. })
+                && c.status == Status::Unconfirmed)
+    });
+    if old_has_retractions {
+        for f in effective_facts(&old.k).1 {
+            dirty.insert(key(&f, &old.reg));
+        }
+    }
+    for f in &removed {
+        dirty.insert(key(f, reg));
+    }
+    let selected = facts
+        .iter()
+        .filter(|(_, f)| dirty.contains(&key(f, reg)))
+        .map(|(id, f)| (id.clone(), f.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let folded = selected.len() + removed.len();
+    let mut next = fold_effective(k, notes, reg, selected, removed, pairs);
+    for (id, it) in &old.st.items {
+        if !dirty.contains(&Some(id.clone())) {
+            next.items.insert(id.clone(), it.clone());
+        }
+    }
+    if !dirty.contains(&None) {
+        next.decisions = old.st.decisions.clone();
+        next.shipped = old.st.shipped.clone();
+        next.metrics = old.st.metrics.clone();
+        next.meetings = old.st.meetings.clone();
+        next.ideas = old.st.ideas.clone();
+    }
+    next.facts = facts;
+    (next, folded)
+}
+
 pub fn compute(k: &Knowledge, notes: &[Note], reg: &Registry) -> State {
-    let ctx = Ctx { reg };
     let (facts, retracted, work_merges) = effective_facts(k);
+    fold_effective(k, notes, reg, facts, retracted, work_merges)
+}
+
+fn fold_effective(
+    k: &Knowledge,
+    notes: &[Note],
+    reg: &Registry,
+    facts: BTreeMap<FactId, Fact>,
+    retracted: Vec<Fact>,
+    work_merges: BTreeMap<FactId, WorkMerge>,
+) -> State {
+    let ctx = Ctx { reg };
     let originals: HashMap<_, _> = k.records.iter().filter_map(|record| match record {
         Record::Fact(f) => Some((&f.id, &f.body)),
         _ => None,
