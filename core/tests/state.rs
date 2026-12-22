@@ -483,10 +483,69 @@ fn partitioned_item() {
     let old = pith_core::memory::Memory::from_parts(notes.clone(), k.clone());
     k.records.push(event("c", "n3", "item/abc-1", 2, ItemStatus::Blocked));
     let reg = Registry::from_knowledge(&k);
+    let fast = pith_core::state::append_item(&old, &k, &notes, &reg).unwrap();
+    assert_eq!(fast, (compute(&k, &notes, &reg), 2));
+    let mut rewritten = k.clone();
+    rewritten.records.swap(0, 1);
+    assert!(pith_core::state::append_item(&old, &rewritten, &notes, &reg).is_none());
+    let mut rewritten = k.clone();
+    let Record::Fact(f) = &mut rewritten.records[1] else { unreachable!() };
+    f.at = f.at.with_timezone(&FixedOffset::west_opt(5 * 3600).unwrap());
+    assert!(pith_core::state::append_item(&old, &rewritten, &notes, &reg).is_none());
     let (next, folded) = pith_core::state::advance(&old, &k, &notes, &reg);
     assert_eq!(next, compute(&k, &notes, &reg));
     assert_eq!(folded, 2);
     assert_eq!(next.items[&eid("item/abc-1")].status, ItemStatus::Done);
+}
+
+#[test]
+fn partitioned_item_only_skips_corrections_to_other_items() {
+    for (target, eligible) in [("a", false), ("b", true), ("c", false)] {
+        let mut k = knowledge(
+            vec![
+                fact("a", "n1", "b", item(ItemOp::Create, "item/abc-1", None, None), None, 0),
+                fact("b", "n1", "b", item(ItemOp::Create, "item/xyz-2", None, None), None, 1),
+                corr(
+                    "confirm",
+                    CorrectionOp::Confirm { fact: FactId::new(target) },
+                    CorrectionSource::Owner,
+                    Status::Confirmed,
+                    0,
+                ),
+            ],
+            base_entities(),
+        );
+        let old = pith_core::memory::Memory::from_parts(vec![], k.clone());
+        let mut due = item(ItemOp::Due, "item/abc-1", None, None);
+        if let FactBody::Item { due, .. } = &mut due {
+            *due = Some(When::Day(d(22)));
+        }
+        k.records.push(fact("c", "n2", "b", due, None, 2));
+        let reg = Registry::from_knowledge(&k);
+        let fast = pith_core::state::append_item(&old, &k, &[], &reg);
+        assert_eq!(fast.is_some(), eligible, "correction targeting {target}");
+        let (next, _) = pith_core::state::advance(&old, &k, &[], &reg);
+        assert_eq!(next, compute(&k, &[], &reg));
+    }
+}
+
+#[test]
+fn partitioned_item_replays_late_capture_for_other_item() {
+    let mut k = knowledge(
+        vec![
+            fact("a", "n1", "b", item(ItemOp::Status, "item/abc-1", None, Some(ItemStatus::Open)), None, 0),
+            fact("b", "late", "b", item(ItemOp::Status, "item/xyz-2", None, Some(ItemStatus::Done)), None, 0),
+        ],
+        base_entities(),
+    );
+    let old = pith_core::memory::Memory::from_parts(vec![note("n1", 1)], k.clone());
+    let notes = [note("n1", 1), note("late", 2), note("n3", 3)];
+    k.records.push(fact("c", "n3", "b", item(ItemOp::Due, "item/abc-1", None, None), None, 0));
+    let reg = Registry::from_knowledge(&k);
+    assert!(pith_core::state::append_item(&old, &k, &notes, &reg).is_none());
+    let (next, folded) = pith_core::state::advance(&old, &k, &notes, &reg);
+    assert_eq!(next, compute(&k, &notes, &reg));
+    assert_eq!(folded, k.records.len());
 }
 
 #[test]

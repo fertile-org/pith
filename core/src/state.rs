@@ -252,6 +252,96 @@ struct MetricAcc {
     trace: Trace,
 }
 
+/// Select a single unchanged item history plus one new status or due event.
+/// The index writer uses the same checks without copying the entire state.
+pub(crate) fn append_isolated(
+    old: &crate::memory::Memory,
+    k: &Knowledge,
+    notes: &[Note],
+    reg: &Registry,
+) -> Option<Knowledge> {
+    use std::collections::HashSet;
+    if k.records.len() != old.k.records.len() + 1
+        || k.entities != old.k.entities
+        || old.k.entities.iter().zip(&k.entities).any(|(a, b)| a.at.offset() != b.at.offset())
+        || !notes.starts_with(&old.notes)
+        || old.notes.iter().zip(notes).any(|(a, b)| a.captured_at.offset() != b.captured_at.offset())
+    {
+        return None;
+    }
+    let Record::Fact(new) = k.records.last()? else { return None };
+    let FactBody::Item { item, op: ItemOp::Status | ItemOp::Due, .. } = &new.body
+    else { return None };
+    let key = reg.get(item).map_or(item, |e| &e.id);
+    let prior = old.st.items.get(key)?;
+    let mut ids: HashSet<_> = prior.facts.iter().collect();
+    if !ids.insert(&new.id) {
+        return None;
+    }
+    let arrived: HashSet<_> = notes[old.notes.len()..].iter().map(|n| &n.id).collect();
+    let mut local = Knowledge::default();
+    let mut seen = HashSet::new();
+    for (r, current) in old.k.records.iter().zip(&k.records) {
+        if !r.same_source(current) {
+            return None;
+        }
+        match r {
+            Record::Fact(f) => {
+                if f.id == new.id || arrived.contains(&f.note) {
+                    return None;
+                }
+                // Every raw event must still appear unchanged in the effective trace.
+                let belongs = matches!(&f.body, FactBody::Item { item, .. }
+                    if reg.get(item).map_or(item, |e| &e.id) == key);
+                if belongs != ids.contains(&f.id) {
+                    return None;
+                }
+                if belongs {
+                    if !seen.insert(&f.id) || old.st.facts.get(&f.id) != Some(f) {
+                        return None;
+                    }
+                    local.records.push(r.clone());
+                }
+            }
+            Record::Correction(c) => {
+                let touches_item = match &c.op {
+                    CorrectionOp::Replace { fact, .. } | CorrectionOp::Confirm { fact }
+                    | CorrectionOp::Retract { fact } => ids.contains(fact),
+                    CorrectionOp::MergeWork { primary, secondary } => {
+                        ids.contains(primary) || ids.contains(secondary)
+                    }
+                    _ => false,
+                };
+                if ids.contains(&c.id) || touches_item {
+                    return None;
+                }
+            }
+        }
+    }
+    if local.records.len() != prior.facts.len() {
+        return None;
+    }
+    local.records.push(Record::Fact(new.clone()));
+    Some(local)
+}
+
+/// Fold an isolated append, returning the patched state and number of events replayed.
+pub fn append_item(
+    old: &crate::memory::Memory,
+    k: &Knowledge,
+    notes: &[Note],
+    reg: &Registry,
+) -> Option<(State, usize)> {
+    let local = append_isolated(old, k, notes, reg)?;
+    let mut patch = compute(&local, notes, reg);
+    let (key, item) = patch.items.pop_first()?;
+    let Record::Fact(new) = local.records.last()? else { return None };
+    let mut next = old.st.clone();
+    next.items.insert(key, item);
+    next.facts.insert(new.id.clone(), new.clone());
+    Some((next, local.records.len()))
+}
+
 /// Recompute affected histories and count replayed facts. A full replay counts all records, including corrections.
 pub fn advance(
     old: &crate::memory::Memory,
@@ -260,6 +350,9 @@ pub fn advance(
     reg: &Registry,
 ) -> (State, usize) {
     use std::collections::BTreeSet;
+    if let Some(result) = append_item(old, k, notes, reg) {
+        return result;
+    }
     let full = || (compute(k, notes, reg), k.records.len());
     let stamps = |ns: &[Note]| {
         ns.iter()
