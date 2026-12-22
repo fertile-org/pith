@@ -749,12 +749,14 @@ pub fn ask(
     question: &str,
     now: DateTime<FixedOffset>,
 ) -> Result<(Answer, Bundle)> {
-    let mut m = crate::memory::Memory::load(kb)?;
+    let mut m = crate::memory::Memory::shared(kb)?;
     let mut retried = false;
     let bundle = loop {
         let planned = plan(model, question, &m.reg, now.date_naive()).context("planning the lookup")?;
         let (current, idx) = crate::memory::consistent(kb)?;
-        if current.k == m.k && current.notes == m.notes {
+        if std::sync::Arc::ptr_eq(&m, &current)
+            || crate::index::source_id(&m.k, &m.notes)? == crate::index::source_id(&current.k, &current.notes)?
+        {
             break current.retrieve(&idx, &planned, cfg.bundle_budget_tokens)
                 .context("retrieving from the index")?;
         }

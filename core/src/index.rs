@@ -15,6 +15,10 @@ use std::collections::HashSet;
 
 mod refresh;
 
+pub(crate) fn source_id(k: &Knowledge, notes: &[Note]) -> Result<Vec<u8>> {
+    refresh::source(k, notes)
+}
+
 const SCHEMA: &str = "
 CREATE TABLE notes(id TEXT PRIMARY KEY, device TEXT, captured_at TEXT, text TEXT, filed INTEGER);
 CREATE TABLE facts(id TEXT PRIMARY KEY, note TEXT, type TEXT, op TEXT, entity TEXT,

@@ -180,7 +180,7 @@ pub fn file_batch(
     now: DateTime<FixedOffset>,
 ) -> Result<BatchReport> {
     let _lock = write_lock(kb)?;
-    let m = crate::memory::Memory::load(kb)?;
+    let m = crate::memory::Memory::shared(kb)?;
     file_batch_locked(kb, model, cfg, batch, now, &m)
 }
 
@@ -334,7 +334,7 @@ pub fn after_write(kb: &Kb, message: &str) -> Result<CommitOutcome> {
 }
 
 pub(crate) fn after_write_locked(kb: &Kb, message: &str) -> Result<CommitOutcome> {
-    let m = crate::memory::Memory::load(kb)?;
+    let m = crate::memory::Memory::shared(kb)?;
     index::refresh_locked(kb, &m.k, &m.notes, &m.st)?;
     views::write_all(kb, &m.st, &m.reg, &m.notes)?;
     Ok(git::commit(&kb.root, message).unwrap_or_else(|e| CommitOutcome::Skipped(format!("{e:#}"))))
@@ -370,7 +370,7 @@ pub fn run_once(
             .map(|n| vec![n])
     });
     batch.map(|b| {
-        let m = crate::memory::Memory::from_parts(notes, k);
+        let m = crate::memory::Memory::observe(kb, notes, k)?;
         file_batch_locked(kb, model, cfg, &b, now, &m)
     }).transpose()
 }

@@ -123,3 +123,22 @@ fn failed_refresh_preserves_sql_error_and_rebuild_hint() {
     let cause = err.downcast_ref::<rusqlite::Error>().unwrap();
     assert!(cause.to_string().contains("manifest"), "{err:#}");
 }
+
+#[test]
+fn shared_snapshot_preserves_changed_offset_at_same_instant() {
+    let (_dir, kb) = setup();
+    add(&kb, "midnight", t0());
+    let before = Memory::shared(&kb).unwrap();
+    let file = kb.inbox_dir().join("2026-12-12.md");
+    let contents = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, contents.replace("10:00:00+07:00", "22:00:00-05:00")).unwrap();
+    std::fs::rename(file, kb.inbox_dir().join("2026-12-11.md")).unwrap();
+
+    let after = Memory::shared(&kb).unwrap();
+    assert_eq!(before.notes[0].captured_at, after.notes[0].captured_at);
+    assert_eq!(before.notes[0].captured_at.date_naive(), t0().date_naive());
+    assert_eq!(
+        after.notes[0].captured_at.date_naive(),
+        t0().date_naive().pred_opt().unwrap()
+    );
+}

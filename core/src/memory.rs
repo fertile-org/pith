@@ -15,8 +15,12 @@ use anyhow::Result;
 use std::{
     cmp::Reverse,
     collections::{BTreeSet, HashSet},
+    sync::Arc,
 };
 
+mod cache;
+
+#[derive(Clone)]
 pub struct Memory {
     pub notes: Vec<Note>,
     pub k: Knowledge,
@@ -25,11 +29,11 @@ pub struct Memory {
 }
 
 /// Return a matching source snapshot and SQLite reader, repairing only known freshness failures.
-pub fn consistent(kb: &Kb) -> Result<(Memory, Index)> {
+pub fn consistent(kb: &Kb) -> Result<(Arc<Memory>, Index)> {
     use anyhow::Context;
     use fs4::{FileExt, TryLockError};
 
-    let m = Memory::load(kb)?;
+    let m = Memory::shared(kb)?;
     match Index::checked(kb, &m.k, &m.notes) {
         Ok(idx) => return Ok((m, idx)),
         Err(e) if e.is::<crate::index::NeedsRefresh>() => {}
@@ -53,7 +57,7 @@ pub fn consistent(kb: &Kb) -> Result<(Memory, Index)> {
         }
     }
     // A writer may have published newer records before we acquired the lease.
-    let current = Memory::load(kb)?;
+    let current = Memory::shared(kb)?;
     let idx = crate::index::refresh_locked(kb, &current.k, &current.notes, &current.st)
         .and_then(|_| Index::checked(kb, &current.k, &current.notes))
         .context("cannot refresh memory, inspect the error and run pith rebuild if damaged")?;
@@ -64,8 +68,16 @@ pub fn consistent(kb: &Kb) -> Result<(Memory, Index)> {
 }
 
 impl Memory {
+    pub fn shared(kb: &Kb) -> Result<Arc<Self>> {
+        Self::observe(kb, inbox::read_all(kb)?, store::load(kb)?)
+    }
+
+    pub(crate) fn observe(kb: &Kb, notes: Vec<Note>, k: Knowledge) -> Result<Arc<Self>> {
+        cache::observe(kb, notes, k)
+    }
+
     pub fn load(kb: &Kb) -> Result<Self> {
-        Ok(Self::from_parts(inbox::read_all(kb)?, store::load(kb)?))
+        Ok(Arc::unwrap_or_clone(Self::shared(kb)?))
     }
     pub fn from_parts(notes: Vec<Note>, k: Knowledge) -> Self {
         let reg = Registry::from_knowledge(&k);

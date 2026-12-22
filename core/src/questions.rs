@@ -4,8 +4,9 @@
 use crate::entities::{entity_id, Entity, EntityKind, EntityOp, EntityRecord, Registry, Resolution};
 use crate::filer;
 use crate::ids::{new_batch_id, new_fact_id, BatchId, EntityId, FactId, NoteId};
-use crate::inbox::{self, Note};
+use crate::inbox::Note;
 use crate::kb::Kb;
+use crate::memory::Memory;
 use crate::records::*;
 use crate::state::{self, State};
 use crate::store::{self, Knowledge};
@@ -389,19 +390,6 @@ pub fn derive(k: &Knowledge, reg: &Registry, state: &State) -> Vec<Question> {
     out.into_iter().map(|(_, q)| q).collect()
 }
 
-/// Everything a write needs: the facts as they stand now.
-struct World {
-    notes: Vec<inbox::Note>,
-    k: Knowledge,
-    reg: Registry,
-    st: State,
-}
-
-fn world(kb: &Kb) -> Result<World> {
-    let crate::memory::Memory { notes, k, reg, st } = crate::memory::Memory::load(kb)?;
-    Ok(World { notes, k, reg, st })
-}
-
 /// One batch of owner corrections, written then rebuilt and committed.
 struct Batch {
     id: BatchId,
@@ -465,7 +453,7 @@ fn swap_entity(body: &FactBody, from: &EntityId, to: &EntityId) -> FactBody {
 /// True when every entity of `f` other than `skip` is settled in `reg`: it is
 /// confirmed, the note supports it, and (people, projects) a name written in
 /// the quote resolves to it exactly.
-fn others_settled(w: &World, reg: &Registry, f: &Fact, skip: &[&EntityId]) -> bool {
+fn others_settled(w: &Memory, reg: &Registry, f: &Fact, skip: &[&EntityId]) -> bool {
     let note_text = w.notes.iter().find(|n| n.id == f.note).map_or(f.quote.as_str(), |n| n.text.as_str());
     let (note, quote) = (fold(note_text), fold(&f.quote));
     fact_entities(f).iter().filter(|id| !skip.contains(id)).all(|id| {
@@ -490,7 +478,7 @@ pub fn answer(kb: &Kb, q: &Question, choice: &AnswerOption, now: DateTime<FixedO
     if !offered {
         bail!("that answer is not offered for this question");
     }
-    let w = world(kb)?;
+    let w = Memory::shared(kb)?;
     let mut b = Batch::new(now);
     let ambiguous = q.kind == Doubt::AmbiguousEntity;
     // The generic "Please check" question has no entity: its prompt showed the whole interpretation.
@@ -582,7 +570,7 @@ pub fn answer(kb: &Kb, q: &Question, choice: &AnswerOption, now: DateTime<FixedO
 
 /// Owner Retract of one fact.
 pub fn retract(kb: &Kb, fact: &FactId, now: DateTime<FixedOffset>) -> Result<BatchId> {
-    let w = world(kb)?;
+    let w = Memory::shared(kb)?;
     if !w.st.facts.contains_key(fact) {
         bail!("no such fact: {fact}");
     }
@@ -623,7 +611,7 @@ fn parse_status<T: serde::de::DeserializeOwned>(value: &str, valid: &str) -> Res
 
 /// Replace one field of a fact, keeping the rest of its current body.
 pub fn replace_field(kb: &Kb, fact: &FactId, field: &str, value: &str, now: DateTime<FixedOffset>) -> Result<BatchId> {
-    let w = world(kb)?;
+    let w = Memory::shared(kb)?;
     let f = w.st.facts.get(fact).with_context(|| format!("no such fact: {fact}"))?;
     let mut body = f.body.clone();
     let mut when = None;
@@ -675,10 +663,10 @@ fn version(f: &Fact, reg: &Registry) -> Result<String> {
 
 /// Resolve saved answer citations against the live knowledge base.
 pub fn edit_targets(kb: &Kb, ids: &[FactId]) -> Result<BTreeMap<FactId, EditTarget>> {
-    targets_for(&world(kb)?, ids)
+    targets_for(Memory::shared(kb)?.as_ref(), ids)
 }
 
-fn targets_for(w: &World, ids: &[FactId]) -> Result<BTreeMap<FactId, EditTarget>> {
+fn targets_for(w: &Memory, ids: &[FactId]) -> Result<BTreeMap<FactId, EditTarget>> {
     let mut targets = BTreeMap::new();
     for id in ids {
         let Some(f) = w.st.facts.get(id) else { continue };
@@ -710,7 +698,7 @@ pub fn merge_work(
 ) -> Result<BatchId> {
     if primary == secondary { bail!("Choose two different facts."); }
     let _lock = filer::write_lock(kb)?;
-    let w = world(kb)?;
+    let w = Memory::shared(kb)?;
     for (id, expected) in [(primary, primary_version), (secondary, secondary_version)] {
         let f = w.st.facts.get(id).context("This fact is gone. Refresh the answer.")?;
         if version(f, &w.reg)? != expected { bail!("This fact changed. Refresh the answer before merging."); }
@@ -738,7 +726,7 @@ pub struct SavedEdits {
 pub fn correct_facts(kb: &Kb, changes: BTreeMap<FactId, FactEdit>, now: DateTime<FixedOffset>) -> Result<SavedEdits> {
     if changes.is_empty() { bail!("No changes to apply."); }
     let _lock = filer::write_lock(kb)?;
-    let mut w = world(kb)?;
+    let mut w = Memory::load(kb)?;
     let mut batch = Batch::new(now);
     let ids: Vec<_> = changes.keys().cloned().collect();
     for (fact, change) in changes {
@@ -770,7 +758,7 @@ pub fn correct_fact(kb: &Kb, id: &FactId, expected: &str, edits: &BTreeMap<Strin
 
 /// Apply only reviewed fields to the same single fact shown in the preview.
 pub fn approve_edits(kb: &Kb, id: &str, prompt: &str, edits: &BTreeMap<String, String>, now: DateTime<FixedOffset>) -> Result<BatchId> {
-    let w = world(kb)?;
+    let w = Memory::shared(kb)?;
     let q = derive(&w.k, &w.reg, &w.st).into_iter()
         .find(|q| q.id == id && q.prompt == prompt && q.entity.is_none() && q.facts.len() == 1)
         .context("This question changed. Please reload.")?;
@@ -1002,7 +990,7 @@ pub fn list_batches(k: &Knowledge, notes: &[Note], reg: &Registry, state: &State
 /// filer batches and for owner batches alike (undoing a fix restores the
 /// state before it; undoing an undo brings the fix back).
 pub fn undo_batch(kb: &Kb, batch: &BatchId, now: DateTime<FixedOffset>) -> Result<BatchId> {
-    let w = world(kb)?;
+    let w = Memory::shared(kb)?;
     let mut b = Batch::new(now);
     for r in &w.k.records {
         match r {

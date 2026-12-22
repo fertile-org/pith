@@ -13,6 +13,7 @@ use pith_core::kb::Kb;
 use pith_core::library::{
     self, EntityLists, EntityRow, FactLine, LedgerDay, NoteStatus,
 };
+use pith_core::memory::Memory;
 use pith_core::records::Doubt;
 use pith_core::{filer, inbox, questions, store};
 use serde::Serialize;
@@ -430,10 +431,10 @@ fn probe_connector(cfg: &Config) -> (ConnectorStatus, String) {
 }
 
 fn read_counts(kb: &Kb) -> Result<(usize, usize, usize)> {
-    let (notes, knowledge, registry, computed) = library::load_world(kb)?;
-    let pending = filer::pending(kb, &knowledge, &notes);
-    let failed = filer::failed_reasons(&knowledge, &pending);
-    let open = questions::derive(&knowledge, &registry, &computed).len();
+    let m = Memory::shared(kb)?;
+    let pending = filer::pending(kb, &m.k, &m.notes);
+    let failed = filer::failed_reasons(&m.k, &pending);
+    let open = questions::derive(&m.k, &m.reg, &m.st).len();
     Ok((pending.len(), failed.len(), open))
 }
 
@@ -629,13 +630,13 @@ async fn ask(state: State<'_, AppState>, question: String) -> Result<AskOut, Str
 async fn questions_list(state: State<'_, AppState>) -> Result<Vec<QuestionOut>, String> {
     let kb = open_kb(&state)?;
     block(move || {
-        let (_notes, knowledge, registry, computed) = library::load_world(&kb)?;
-        let listed = questions::derive(&knowledge, &registry, &computed);
+        let m = Memory::shared(&kb)?;
+        let listed = questions::derive(&m.k, &m.reg, &m.st);
         let out = listed
             .into_iter()
             .map(|question| QuestionOut {
                 editable: question.entity.is_none() && question.facts.len() == 1
-                    && computed.facts.contains_key(&question.facts[0]),
+                    && m.st.facts.contains_key(&question.facts[0]),
                 id: question.id,
                 kind: question.kind,
                 prompt: question.prompt,
@@ -645,7 +646,7 @@ async fn questions_list(state: State<'_, AppState>) -> Result<Vec<QuestionOut>, 
                 options: question
                     .options
                     .iter()
-                    .map(|option| OptionOut { label: option.label(&registry) })
+                    .map(|option| OptionOut { label: option.label(&m.reg) })
                     .collect(),
             })
             .collect();
@@ -753,8 +754,8 @@ async fn questions_answer(
 ) -> Result<BatchOut, String> {
     let kb = open_kb(&state)?;
     block(move || {
-        let (_notes, knowledge, registry, computed) = library::load_world(&kb)?;
-        let listed = questions::derive(&knowledge, &registry, &computed);
+        let m = Memory::shared(&kb)?;
+        let listed = questions::derive(&m.k, &m.reg, &m.st);
         let question = listed
             .iter()
             .find(|question| question.id == question_id)
@@ -814,8 +815,8 @@ async fn undo_batch(state: State<'_, AppState>, batch_id: String) -> Result<Batc
 async fn batches_list(state: State<'_, AppState>) -> Result<Vec<BatchSummaryOut>, String> {
     let kb = open_kb(&state)?;
     block(move || {
-        let (notes, knowledge, registry, computed) = library::load_world(&kb)?;
-        let listed = questions::list_batches(&knowledge, &notes, &registry, &computed);
+        let m = Memory::shared(&kb)?;
+        let listed = questions::list_batches(&m.k, &m.notes, &m.reg, &m.st);
         let out = listed
             .into_iter()
             .map(|b| BatchSummaryOut {
@@ -866,9 +867,9 @@ async fn failed_notes(state: State<'_, AppState>) -> Result<Vec<FailedNoteOut>, 
 async fn library_ledger(state: State<'_, AppState>) -> Result<Vec<LedgerDayOut>, String> {
     let kb = open_kb(&state)?;
     block(move || {
-        let (notes, knowledge, registry, computed) = library::load_world(&kb)?;
+        let m = Memory::shared(&kb)?;
         Ok(ledger_out(library::list_ledger(
-            &knowledge, &notes, &registry, &computed,
+            &m.k, &m.notes, &m.reg, &m.st,
         )))
     })
     .await
@@ -881,11 +882,11 @@ async fn library_note_facts(
 ) -> Result<Vec<FactLineOut>, String> {
     let kb = open_kb(&state)?;
     block(move || {
-        let (_notes, _knowledge, registry, computed) = library::load_world(&kb)?;
+        let m = Memory::shared(&kb)?;
         Ok(fact_lines_out(library::facts_for_note(
             &NoteId::new(note_id),
-            &registry,
-            &computed,
+            &m.reg,
+            &m.st,
         )))
     })
     .await
@@ -895,8 +896,8 @@ async fn library_note_facts(
 async fn library_entities(state: State<'_, AppState>) -> Result<EntityListsOut, String> {
     let kb = open_kb(&state)?;
     block(move || {
-        let (_notes, _knowledge, registry, computed) = library::load_world(&kb)?;
-        Ok(entity_lists_out(library::list_entities(&registry, &computed)))
+        let m = Memory::shared(&kb)?;
+        Ok(entity_lists_out(library::list_entities(&m.reg, &m.st)))
     })
     .await
 }
@@ -926,13 +927,13 @@ async fn library_resolve_cite(
 ) -> Result<CiteOut, String> {
     let kb = open_kb(&state)?;
     block(move || {
-        let (_notes, knowledge, _registry, computed) = library::load_world(&kb)?;
+        let m = Memory::shared(&kb)?;
         let facts: Vec<FactId> = linked_facts
             .unwrap_or_default()
             .into_iter()
             .map(FactId::new)
             .collect();
-        let note_id = library::note_id_for_cite(&cite_id, &computed, &knowledge, &facts)?;
+        let note_id = library::note_id_for_cite(&cite_id, &m.st, &m.k, &facts)?;
         Ok(CiteOut {
             note_id: note_id.to_string(),
         })
@@ -947,11 +948,11 @@ async fn library_entity_facts(
 ) -> Result<Vec<FactLineOut>, String> {
     let kb = open_kb(&state)?;
     block(move || {
-        let (_notes, _knowledge, registry, computed) = library::load_world(&kb)?;
+        let m = Memory::shared(&kb)?;
         Ok(fact_lines_out(library::facts_for_entity(
             &EntityId::new(entity_id),
-            &registry,
-            &computed,
+            &m.reg,
+            &m.st,
         )))
     })
     .await
