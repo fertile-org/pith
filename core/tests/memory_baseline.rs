@@ -476,3 +476,51 @@ fn foundation_cost() {
             "refresh_us":refresh_us,"changed_rows":writes}));
     }
 }
+
+#[test]
+#[ignore = "disk and cache comparison"]
+fn disk_cost() {
+    use pith_core::{inbox, memory::Memory, store};
+
+    let (_dir, kb) = setup();
+    let (mut notes, mut k) = history(1_000);
+    let batch = BatchId::new("b_disk");
+    for (i, note) in notes.iter_mut().enumerate() {
+        *note = add(&kb, &note.text, note.captured_at);
+        let Record::Fact(fact) = &mut k.records[i] else {
+            panic!("expected one fact per note");
+        };
+        fact.note = note.id.clone();
+        fact.batch = batch.clone();
+        k.filed[i].note = note.id.clone();
+        k.filed[i].batch = batch.clone();
+    }
+    for entity in &mut k.entities {
+        entity.batch = batch.clone();
+    }
+    let end = notes.last().unwrap().captured_at;
+    store::append_batch(&kb, &batch, &k.records, &k.entities, &k.filed, end).unwrap();
+    k.batch_ends = [(batch, end)].into();
+
+    let start = Instant::now();
+    let loaded_notes = inbox::read_all(&kb).unwrap();
+    let loaded_k = store::load(&kb).unwrap();
+    let disk_us = start.elapsed().as_micros();
+    assert_eq!(loaded_notes, notes);
+    assert_eq!(loaded_k, k);
+    let expected = Memory::from_parts(loaded_notes, loaded_k);
+
+    let start = Instant::now();
+    let first = Memory::shared(&kb).unwrap();
+    let first_us = start.elapsed().as_micros();
+    let start = Instant::now();
+    let warm = Memory::shared(&kb).unwrap();
+    let warm_us = start.elapsed().as_micros();
+    assert!(std::sync::Arc::ptr_eq(&first, &warm));
+    assert_eq!(warm.st, expected.st);
+    println!(
+        "{}",
+        json!({"disk_notes":notes.len(),"disk_us":disk_us,
+               "first_us":first_us,"warm_us":warm_us})
+    );
+}
