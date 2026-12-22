@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "id": "topup-compliance",
+  "history": [
+    ["ui","Topup","Voucher UI","done"],
+    ["sort","Topup","Voucher sorting","done"],
+    ["gift","Gift","Voucher UI","done"]
+  ],
+  "gap": 25,
+  "at": "2026-12-22T10:00:00+07:00",
+  "text": "Topup voucher feature is stopped by compliance, we will continue to run it again in 1/1/2027 after unblock.",
+  "relevant": ["ui","sort"],
+  "exclude": ["gift"],
+  "parent": "Topup voucher feature",
+  "status": "blocked",
+  "effective": "2026-12-22",
+  "basis": "capture_inferred",
+  "planned": "2027-01-01",
+  "condition": "after unblock",
+  "actual_restart": null,
+  "follow_up": "Tính năng voucher của Topup vẫn đang chờ tuân thủ."
+}
