@@ -180,7 +180,8 @@ pub fn file_batch(
     now: DateTime<FixedOffset>,
 ) -> Result<BatchReport> {
     let _lock = write_lock(kb)?;
-    file_batch_locked(kb, model, cfg, batch, now)
+    let m = crate::memory::Memory::load(kb)?;
+    file_batch_locked(kb, model, cfg, batch, now, &m)
 }
 
 fn file_batch_locked(
@@ -189,20 +190,19 @@ fn file_batch_locked(
     cfg: &Config,
     batch: &[Note],
     now: DateTime<FixedOffset>,
+    m: &crate::memory::Memory,
 ) -> Result<BatchReport> {
     if batch.is_empty() {
         bail!("nothing to file");
     }
     // Everything is judged against the state before this batch.
-    let all = inbox::read_all(kb)?;
-    let k = store::load(kb)?;
-    let reg = Registry::from_knowledge(&k);
-    let st = state::compute(&k, &all, &reg);
+    let reg = &m.reg;
+    let st = &m.st;
     let id = new_batch_id();
     let by = model.label();
     let line = |note: &Note, outcome: Outcome| FiledLine { note: note.id.clone(), batch: id.clone(), outcome, at: now };
 
-    let ctx = extract::gather(&k, &all, batch, &reg, &st, cfg);
+    let ctx = m.filing(batch, cfg);
     let first = match ask(model, &extract::request(&ctx)) {
         Ok(out) => first_entries(out),
         Err(e) => {
@@ -213,7 +213,7 @@ fn file_batch_locked(
             return finish(kb, batch, id, 0, 0, failed, 0);
         }
     };
-    let v1 = validate(first, &ctx, &reg, &st, &by, &id, now);
+    let v1 = validate(first, &ctx, reg, st, &by, &id, now);
 
     let needs_retry: Vec<&Note> = batch
         .iter()
@@ -237,10 +237,10 @@ fn file_batch_locked(
             })
             .collect();
         let subset: Vec<Note> = needs_retry.iter().map(|n| (*n).clone()).collect();
-        let ctx2 = extract::gather(&k, &all, &subset, &reg, &st, cfg);
+        let ctx2 = m.filing(&subset, cfg);
         match ask(model, &retry_request(&ctx2, &reasons)) {
             Ok(out) => {
-                v2 = validate(first_entries(out), &ctx2, &reg, &st, &by, &id, now);
+                v2 = validate(first_entries(out), &ctx2, reg, st, &by, &id, now);
                 records.extend(v2.records.iter().cloned());
                 for e in &v2.entities {
                     if !entities.iter().any(|x| x.op == e.op) {
@@ -367,7 +367,10 @@ pub fn run_once(
             .min_by(|a, b| a.captured_at.cmp(&b.captured_at).then_with(|| a.id.cmp(&b.id)))
             .map(|n| vec![n])
     });
-    batch.map(|b| file_batch_locked(kb, model, cfg, &b, now)).transpose()
+    batch.map(|b| {
+        let m = crate::memory::Memory::from_parts(notes, k);
+        file_batch_locked(kb, model, cfg, &b, now, &m)
+    }).transpose()
 }
 
 /// Hold `.pith/worker.lock` for as long as the returned file lives.

@@ -20,3 +20,31 @@ fn snapshot_matches_replay() {
         payload(&ctx(&kb, &notes))
     );
 }
+
+#[test]
+fn cross_device_waiting_is_visible_to_ask() {
+    use pith_core::{
+        ask::{Mode, QueryPlan},
+        filer,
+        index::{self, Index},
+    };
+    let (_dir, kb) = setup();
+    let mut n = add(&kb, "remote voucher", t0());
+    n.device = "remote".into();
+    let m = Memory::from_parts(vec![n.clone()], Default::default());
+    assert!(filer::pending(&kb, &m.k, &m.notes).is_empty());
+    index::rebuild(&kb, &m.k, &m.notes, &m.st).unwrap();
+    let p = QueryPlan {
+        mode: Mode::Search,
+        terms: vec!["voucher".into()],
+        entities: vec![],
+        types: vec![],
+        from: None,
+        to: None,
+    };
+    let b = m.retrieve(&Index::open(&kb).unwrap(), &p, 6000).unwrap();
+    assert!(b
+        .items
+        .iter()
+        .any(|i| i.kind == "unfiled" && i.id == n.id.as_str()));
+}

@@ -3,14 +3,13 @@
 
 use crate::config::Config;
 use crate::entities::{EntityKind, Registry, Resolution};
-use crate::ids::{EntityId, FactId, NoteId};
+use crate::ids::{EntityId, FactId};
 use crate::index::{FactFilter, Index};
-use crate::inbox::{self, Note};
+use crate::inbox::Note;
 use crate::kb::Kb;
 use crate::llm::{JsonRequest, Model};
-use crate::records::{Fact, FactBody, Outcome, When};
-use crate::state::{self, State};
-use crate::store;
+use crate::records::{Fact, FactBody, When};
+use crate::state::State;
 use crate::text::fold;
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate};
@@ -750,17 +749,9 @@ pub fn ask(
     question: &str,
     now: DateTime<FixedOffset>,
 ) -> Result<(Answer, Bundle)> {
-    let notes = inbox::read_all(kb)?;
-    let k = store::load(kb)?;
-    let reg = Registry::from_knowledge(&k);
-    let st = state::compute(&k, &notes, &reg);
-    let idx = Index::open(kb)?;
-    // Every note no complete batch has filed, failed or in back-off included.
-    let filed: std::collections::HashSet<&NoteId> =
-        k.filed.iter().filter(|l| !matches!(l.outcome, Outcome::Failed { .. })).map(|l| &l.note).collect();
-    let waiting: Vec<Note> = notes.iter().filter(|n| !filed.contains(&n.id)).cloned().collect();
-    let planned = plan(model, question, &reg, now.date_naive()).context("planning the lookup")?;
-    let bundle = try_retrieve(&idx, &st, &reg, &planned, &waiting, cfg.bundle_budget_tokens)
+    let m = crate::memory::Memory::load(kb)?;
+    let planned = plan(model, question, &m.reg, now.date_naive()).context("planning the lookup")?;
+    let bundle = m.retrieve(&Index::open(kb)?, &planned, cfg.bundle_budget_tokens)
         .context("retrieving from the index")?;
     let ans = verify(answer(model, question, &bundle).context("answering")?, &bundle);
     Ok((ans, bundle))
