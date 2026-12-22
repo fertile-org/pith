@@ -423,3 +423,56 @@ fn older_project_items_rank_within_project_even_without_project_in_title() {
     assert_eq!(items.len(), 2);
     assert!(items.iter().any(|e| e.name == notes[1].text));
 }
+#[test]
+#[ignore = "phase 1 release comparison"]
+fn foundation_cost() {
+    use pith_core::memory::Memory;
+    for size in [1000,10_000,100_000] {
+        let (_d,kb) = setup();
+        let (mut notes,mut k) = history(size);
+        let old = Memory::from_parts(notes.clone(),k.clone());
+        index::rebuild(&kb,&k,&notes,&old.st).unwrap();
+        let start = Instant::now();
+        let req = ask::plan_request("Topup voucher",&old.reg,t0().date_naive());
+        let planner_us = start.elapsed().as_micros();
+        assert!(req.user.len() <= 8512);
+        let mut f = old.st.facts[&FactId::new("f_00000000")].clone();
+        let mut n = notes[0].clone();
+        n.id = NoteId::new("n_changed");
+        n.text = "Topup voucher UI blocked".into();
+        n.captured_at = notes.last().unwrap().captured_at + secs(1);
+        f.id = FactId::new("f_changed");
+        f.batch = BatchId::new("b_changed");
+        f.note = n.id.clone();
+        f.at = n.captured_at;
+        f.when = Some(When::Day(n.captured_at.date_naive()));
+        f.quote = n.text.clone();
+        if let FactBody::Item { op,to_status,.. } = &mut f.body {
+            *op = ItemOp::Status;
+            *to_status = Some(ItemStatus::Blocked);
+        }
+        k.batch_ends.insert(f.batch.clone(), f.at);
+        k.filed.push(FiledLine { note:f.note.clone(), batch:f.batch.clone(),
+                                outcome:Outcome::Filed, at:f.at });
+        k.records.push(Record::Fact(f));
+        notes.push(n);
+        let start = Instant::now();
+        let reg = Registry::from_knowledge(&k);
+        let (next,folded) = state::advance(&old,&k,&notes,&reg);
+        let advance_us = start.elapsed().as_micros();
+        assert_eq!(next,state::compute(&k,&notes,&reg));
+        assert_eq!(folded,2);
+        let after = Memory { notes, k, reg, st: next };
+        let mut before = old;
+        before.notes.push(after.notes.last().unwrap().clone());
+        let start = Instant::now();
+        let writes = index::append_locked(&kb,&before,&after).unwrap();
+        let refresh_us = start.elapsed().as_micros();
+        assert_eq!(writes,Some(3));
+        assert_eq!(index::append_locked(&kb,&before,&after).unwrap(),None);
+        assert_eq!(index::refresh_locked(&kb,&after.k,&after.notes,&after.st).unwrap(),Some(0));
+        println!("{}", json!({"notes_before":size,"planner_us":planner_us,
+            "planner_bytes":req.user.len(),"advance_us":advance_us,"folded":folded,
+            "refresh_us":refresh_us,"changed_rows":writes}));
+    }
+}

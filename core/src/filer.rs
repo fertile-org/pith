@@ -210,7 +210,7 @@ fn file_batch_locked(
                 batch.iter().map(|n| line(n, Outcome::Failed { reason: e.to_string(), attempts: 1 })).collect();
             store::append_batch(kb, &id, &[], &[], &filed, now)?;
             let failed = batch.iter().map(|n| (n.id.clone(), e.to_string())).collect();
-            return finish(kb, batch, id, 0, 0, failed, 0);
+            return finish(kb, m, batch, id, 0, 0, failed, 0);
         }
     };
     let v1 = validate(first, &ctx, reg, st, &by, &id, now);
@@ -290,11 +290,12 @@ fn file_batch_locked(
         .filter(|r| matches!(r, Record::Fact(f) if f.status == Status::Unconfirmed))
         .count();
     store::append_batch(kb, &id, &records, &entities, &lines, now)?;
-    finish(kb, batch, id, filed_n, no_facts_n, failed, unconfirmed)
+    finish(kb, m, batch, id, filed_n, no_facts_n, failed, unconfirmed)
 }
 
 fn finish(
     kb: &Kb,
+    before: &crate::memory::Memory,
     batch: &[Note],
     id: BatchId,
     filed: usize,
@@ -307,7 +308,7 @@ fn finish(
     for n in batch {
         message.push_str(&format!("- {}\n", first_line(&n.text)));
     }
-    let commit = after_write_locked(kb, message.trim_end())?;
+    let commit = after_filing_locked(kb, before, message.trim_end())?;
     Ok(BatchReport { batch: id, filed, no_facts, failed, unconfirmed, commit })
 }
 
@@ -336,6 +337,18 @@ pub fn after_write(kb: &Kb, message: &str) -> Result<CommitOutcome> {
 pub(crate) fn after_write_locked(kb: &Kb, message: &str) -> Result<CommitOutcome> {
     let m = crate::memory::Memory::shared(kb)?;
     index::refresh_locked(kb, &m.k, &m.notes, &m.st)?;
+    write_views_and_commit(kb, &m, message)
+}
+
+fn after_filing_locked(kb: &Kb, before: &crate::memory::Memory, message: &str) -> Result<CommitOutcome> {
+    let m = crate::memory::Memory::shared(kb)?;
+    if index::append_locked(kb, before, &m)?.is_none() {
+        index::refresh_locked(kb, &m.k, &m.notes, &m.st)?;
+    }
+    write_views_and_commit(kb, &m, message)
+}
+
+fn write_views_and_commit(kb: &Kb, m: &crate::memory::Memory, message: &str) -> Result<CommitOutcome> {
     views::write_all(kb, &m.st, &m.reg, &m.notes)?;
     Ok(git::commit(&kb.root, message).unwrap_or_else(|e| CommitOutcome::Skipped(format!("{e:#}"))))
 }

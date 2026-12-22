@@ -14,6 +14,7 @@ use rusqlite::{params, Connection, OpenFlags};
 use std::collections::HashSet;
 
 mod refresh;
+pub use refresh::append_locked;
 
 pub(crate) fn source_id(k: &Knowledge, notes: &[Note]) -> Result<Vec<u8>> {
     refresh::source(k, notes)

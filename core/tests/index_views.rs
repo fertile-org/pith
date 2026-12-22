@@ -1,7 +1,7 @@
 mod common;
 
 use common::*;
-use pith_core::filer;
+use pith_core::{filer, index, memory::Memory};
 use pith_core::index::{FactFilter, Index};
 use pith_core::ids::EntityId;
 use pith_core::inbox::Note;
@@ -277,4 +277,84 @@ fn refresh_preserves_newer_schema() {
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
     assert_eq!(version, 2);
+}
+
+fn append_fixture() -> (tempfile::TempDir, Kb, Memory, Memory) {
+    let (dir, kb, _) = filed_kb();
+    let note = add(&kb, "PROJ-12 is blocked", t0() + secs(700));
+    let before = Memory::shared(&kb).unwrap();
+    let reply = json!({"notes":[{"note":note.id,"no_facts":false,"corrections":[],"facts":[
+        {"type":"item","op":"status","item":"PROJ-12","to_status":"blocked","quote":note.text}
+    ]}]});
+    let report = file(&kb, &dir.path().join("status"), &[note], reply, t0() + secs(800));
+    assert_eq!(report.filed, 1);
+    let after = Memory::shared(&kb).unwrap();
+    (dir, kb, (*before).clone(), (*after).clone())
+}
+
+// Compare logical search mappings, since SQLite allocates different FTS rowids on rebuild.
+fn projection(kb: &Kb) -> Vec<Vec<Vec<rusqlite::types::Value>>> {
+    let db = rusqlite::Connection::open(kb.pith_dir().join("index.sqlite")).unwrap();
+    [
+        "SELECT * FROM notes ORDER BY id",
+        "SELECT * FROM facts ORDER BY id",
+        "SELECT * FROM items ORDER BY id",
+        "SELECT * FROM search ORDER BY kind,ref_id",
+        "SELECT m.kind,m.id,m.digest,s.kind,s.ref_id FROM manifest m
+         LEFT JOIN search s ON s.rowid=m.search_id ORDER BY m.kind,m.id",
+        "SELECT * FROM checkpoint",
+    ].iter().map(|sql| {
+        let mut stmt = db.prepare(sql).unwrap();
+        let cols = stmt.column_count();
+        stmt.query_map([], |r| (0..cols).map(|i| r.get(i)).collect())
+            .unwrap().collect::<rusqlite::Result<_>>().unwrap()
+    }).collect()
+}
+
+#[test]
+fn append_matches_rebuild_before_and_after_capture() {
+    let (_dir, kb, before, after) = append_fixture();
+    let production = projection(&kb);
+    filer::rebuild(&kb).unwrap();
+    let expected = projection(&kb);
+    assert_eq!(production, expected);
+    for end in [before.notes.len()-1, before.notes.len()] {
+        index::rebuild(&kb, &before.k, &before.notes[..end], &before.st).unwrap();
+        assert_eq!(index::append_locked(&kb, &before, &after).unwrap(), Some(3));
+        assert_eq!(index::append_locked(&kb, &before, &after).unwrap(), None);
+        assert_eq!(projection(&kb), expected);
+    }
+}
+
+#[test]
+fn append_rejects_divergence_and_missing_checkpoint() {
+    use pith_core::records::Record;
+    let (_dir, kb, before, after) = append_fixture();
+    let expected = projection(&kb);
+    index::rebuild(&kb, &before.k, &before.notes, &before.st).unwrap();
+    let initial = projection(&kb);
+    let mut incomplete = after.clone();
+    incomplete.k.batch_ends.remove(&after.k.filed.last().unwrap().batch);
+    let mut rewritten = after.clone();
+    let Record::Fact(prior) = &mut rewritten.k.records[2] else { panic!() };
+    prior.quote.push('!');
+    let mut wrong_batch = after.clone();
+    wrong_batch.k.filed.last_mut().unwrap().batch = before.k.filed[0].batch.clone();
+    for invalid in [&incomplete, &rewritten, &wrong_batch] {
+        assert_eq!(index::append_locked(&kb, &before, invalid).unwrap(), None);
+        assert_eq!(projection(&kb), initial);
+    }
+
+    let mut stale = before.notes.clone();
+    stale[0].text.push('!');
+    index::rebuild(&kb, &before.k, &stale, &before.st).unwrap();
+    for missing in [false, true] {
+        if missing {
+            rusqlite::Connection::open(kb.pith_dir().join("index.sqlite")).unwrap()
+                .execute("DELETE FROM checkpoint", []).unwrap();
+        }
+        assert_eq!(index::append_locked(&kb, &before, &after).unwrap(), None);
+        index::refresh_locked(&kb, &after.k, &after.notes, &after.st).unwrap();
+        assert_eq!(projection(&kb), expected);
+    }
 }
