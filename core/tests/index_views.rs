@@ -157,3 +157,124 @@ fn projection_schema() {
                       AND s.kind=m.kind AND s.ref_id=m.id"), 7);
     assert_eq!(count("SELECT count(*) FROM checkpoint WHERE length(source)=32"), 1);
 }
+
+#[test]
+fn refresh_delta_and_legacy() {
+    use pith_core::{index, library};
+    let (_d, kb, _) = filed_kb();
+    let (mut notes, k, _, st) = library::load_world(&kb).unwrap();
+    let refresh = |ns: &[Note]| index::refresh_locked(&kb, &k, ns, &st).unwrap();
+    assert_eq!(refresh(&notes), Some(0));
+    notes[0].text = "brandnewtoken".into();
+    assert_eq!(refresh(&notes), Some(1));
+    assert_eq!(refresh(&notes), Some(0));
+    let hits = Index::open(&kb)
+        .unwrap()
+        .search("brandnewtoken", 5)
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, notes[0].id.as_str());
+    rusqlite::Connection::open(kb.pith_dir().join("index.sqlite"))
+        .unwrap()
+        .execute_batch("PRAGMA user_version=0")
+        .unwrap();
+    assert_eq!(refresh(&notes), None);
+    assert_eq!(refresh(&notes), Some(0));
+}
+
+#[test]
+fn refresh_rolls_back() {
+    use pith_core::{index, library};
+    let (_d, kb, _) = filed_kb();
+    let (mut notes, k, _, st) = library::load_world(&kb).unwrap();
+    let db = rusqlite::Connection::open(kb.pith_dir().join("index.sqlite")).unwrap();
+    let stamp = || {
+        db.query_row("SELECT source FROM checkpoint", [], |r| {
+            r.get::<_, Vec<u8>>(0)
+        })
+        .unwrap()
+    };
+    let before = stamp();
+    let original = notes[0].text.clone();
+    db.execute_batch(
+        "CREATE TRIGGER stop_refresh BEFORE UPDATE ON checkpoint
+                      BEGIN SELECT RAISE(ABORT,'injected'); END;",
+    )
+    .unwrap();
+    notes[0].text = "rollbacktoken".into();
+    assert!(index::refresh_locked(&kb, &k, &notes, &st).is_err());
+    assert_eq!(stamp(), before);
+    assert_eq!(
+        Index::open(&kb)
+            .unwrap()
+            .note_text(notes[0].id.as_str())
+            .unwrap(),
+        Some(original)
+    );
+    assert!(Index::open(&kb)
+        .unwrap()
+        .search("rollbacktoken", 5)
+        .unwrap()
+        .is_empty());
+    db.execute_batch("DROP TRIGGER stop_refresh").unwrap();
+    assert_eq!(
+        index::refresh_locked(&kb, &k, &notes, &st).unwrap(),
+        Some(1)
+    );
+}
+
+#[test]
+fn refresh_retract_undo() {
+    use pith_core::questions;
+    let (_d, kb, _) = filed_kb();
+    let search = || {
+        Index::open(&kb)
+            .unwrap()
+            .search("weekly releases", 10)
+            .unwrap()
+            .into_iter()
+            .map(|h| (h.kind, h.id))
+            .collect::<Vec<_>>()
+    };
+    let before = search();
+    let id = Index::open(&kb)
+        .unwrap()
+        .facts_where(&FactFilter::default())
+        .unwrap()
+        .into_iter()
+        .find(|f| f.quote.contains("weekly releases"))
+        .unwrap()
+        .id;
+    let b = questions::retract(&kb, &id, t0() + secs(700)).unwrap();
+    assert_eq!(
+        search().iter().map(|x| x.0.as_str()).collect::<Vec<_>>(),
+        ["note"]
+    );
+    assert!(!Index::open(&kb)
+        .unwrap()
+        .facts_where(&FactFilter::default())
+        .unwrap()
+        .iter()
+        .any(|f| f.id == id));
+    questions::undo_batch(&kb, &b, t0() + secs(701)).unwrap();
+    assert_eq!(search(), before);
+    filer::rebuild(&kb).unwrap();
+    assert_eq!(search(), before);
+}
+
+#[test]
+fn refresh_preserves_newer_schema() {
+    let (_d, kb, _) = filed_kb();
+    let path = kb.pith_dir().join("index.sqlite");
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("PRAGMA user_version=2")
+        .unwrap();
+    let err = filer::after_write(&kb, "refresh").unwrap_err();
+    assert!(err.to_string().contains("unsupported index version 2"));
+    let version: i64 = rusqlite::Connection::open(&path)
+        .unwrap()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 2);
+}

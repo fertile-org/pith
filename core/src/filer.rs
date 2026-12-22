@@ -326,7 +326,7 @@ fn rebuild_locked(kb: &Kb) -> Result<()> {
     index::rebuild(kb, &k, &notes, &st)
 }
 
-/// After any write to the facts: rebuild derived files, then commit. A git
+/// After any write to the facts: refresh derived files, then commit. A git
 /// problem never fails the write; the files are the truth.
 pub fn after_write(kb: &Kb, message: &str) -> Result<CommitOutcome> {
     let _lock = write_lock(kb)?;
@@ -334,7 +334,9 @@ pub fn after_write(kb: &Kb, message: &str) -> Result<CommitOutcome> {
 }
 
 pub(crate) fn after_write_locked(kb: &Kb, message: &str) -> Result<CommitOutcome> {
-    rebuild_locked(kb)?;
+    let m = crate::memory::Memory::load(kb)?;
+    index::refresh_locked(kb, &m.k, &m.notes, &m.st)?;
+    views::write_all(kb, &m.st, &m.reg, &m.notes)?;
     Ok(git::commit(&kb.root, message).unwrap_or_else(|e| CommitOutcome::Skipped(format!("{e:#}"))))
 }
 

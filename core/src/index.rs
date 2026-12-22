@@ -1,5 +1,5 @@
 //! SQLite index over notes and effective facts, with full-text search.
-//! A derived file: always rebuilt from the facts, never edited.
+//! Derived from the notes and facts. A full rebuild can recreate it.
 
 use crate::entities::Registry;
 use crate::ids::EntityId;
@@ -70,6 +70,34 @@ pub fn rebuild(kb: &Kb, k: &Knowledge, notes: &[Note], state: &State) -> Result<
     drop(conn);
     std::fs::rename(&p, &dest).with_context(|| format!("replacing {}", dest.display()))?;
     Ok(())
+}
+
+/// Refresh the index while holding the knowledge base write lock.
+/// Returns the changed row count or None for a missing or legacy index rebuilt in full.
+pub fn refresh_locked(
+    kb: &Kb,
+    k: &Knowledge,
+    notes: &[Note],
+    state: &State,
+) -> Result<Option<usize>> {
+    let file = path(kb);
+    if !file.try_exists()? {
+        rebuild(kb, k, notes, state)?;
+        return Ok(None);
+    }
+    let mut db = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    db.busy_timeout(std::time::Duration::from_secs(2))?;
+    let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version == 0 {
+        drop(db);
+        rebuild(kb, k, notes, state)?;
+        return Ok(None);
+    }
+    anyhow::ensure!(version == 1, "unsupported index version {version}");
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let changed = refresh::apply(&tx, k, notes, state)?;
+    tx.commit()?;
+    Ok(Some(changed))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
