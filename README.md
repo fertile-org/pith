@@ -5,7 +5,13 @@
 <h1 align="center">Pith</h1>
 
 <p align="center">
-  Jot down work updates as they happen. Ask what changed, who’s working on what, or what shipped this week.
+  Save your ideas, plans, and everyday notes. Ask Pith anything about them.
+</p>
+
+<p align="center">
+  <a href="static/marketing.mp4">
+    <img src="static/marketing.gif" alt="Pith in dark mode showing a quick note about a food tour and a Kyoto itinerary built from saved notes. Open the video." width="960" />
+  </a>
 </p>
 
 ## Download Pith

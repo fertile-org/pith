@@ -1,24 +1,10 @@
 #!/usr/bin/env node
-// Renders the README product tour from the real Svelte app.
-//
-// Coppice renders a Remotion composition (website/remotion/render-marketing.mjs)
-// and ffmpeg writes static/marketing.gif. Pith has no marketing site, so this
-// script boots app/ with Vite, substitutes a Tauri shim for the desktop shell,
-// screenshots the running UI with Chrome, and ffmpeg writes the same outputs:
-//
-//   static/marketing.gif
-//   website/public/home/ask.png
-//   website/public/home/changes.png
-//
-// The shim answers the same commands the Rust shell does, with wording taken
-// from the core (see scripts/readme/tauri-shim.js). It does not draw a second UI.
-//
-//   node scripts/render-marketing.mjs
-//
-// Requires app/node_modules (npm ci in app/), google-chrome, and ffmpeg.
-
+// Capture the current Svelte UI with sample notes and a simulated desktop shell.
+// Requires app dependencies, Chrome, Node 22+ and ffmpeg on PATH.
+// Run node scripts/render-marketing.mjs to rebuild the README GIF and MP4.
+import { note, question } from "./readme/demo.mjs";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, copyFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -31,24 +17,26 @@ const appUrl = "http://127.0.0.1:1420/";
 
 const WIDTH = 1280;
 const HEIGHT = 800;
-const CAPTURE_W = 640;
-const CAPTURE_H = 280;
+const FPS = 12;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 const shimLink = path.join(repo, "scripts/node_modules");
+let createdShimLink = false;
 
 function ensureShimResolution() {
   try {
     symlinkSync(path.join(repo, "app/node_modules"), shimLink, "dir");
+    createdShimLink = true;
   } catch (err) {
     if (err.code !== "EEXIST") throw err;
   }
 }
 
 function removeShimLink() {
+  if (!createdShimLink) return;
   try {
     unlinkSync(shimLink);
   } catch (err) {
@@ -92,7 +80,7 @@ async function waitForVite(child) {
 
 function startChrome() {
   const child = spawn(
-    "google-chrome",
+    process.platform === "darwin" ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" : "google-chrome",
     [
       "--headless=new",
       "--disable-gpu",
@@ -208,9 +196,9 @@ async function shot(send, file, width, height) {
 
 async function fill(send, selector, value) {
   const expr = `(() => {
-    const el = document.querySelector(${JSON.stringify(selector)});
+    const el = (document.querySelector("iframe")?.contentDocument ?? document).querySelector(${JSON.stringify(selector)});
     if (!el) return false;
-    const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    const proto = Object.getPrototypeOf(el);
     Object.getOwnPropertyDescriptor(proto, "value").set.call(el, ${JSON.stringify(value)});
     el.dispatchEvent(new Event("input", { bubbles: true }));
     return true;
@@ -220,14 +208,14 @@ async function fill(send, selector, value) {
 }
 
 function ffmpeg(args) {
-  const result = spawnSync("ffmpeg", ["-y", ...args], { stdio: "inherit" });
-  if (result.status !== 0) process.exit(result.status ?? 1);
+  const result = spawnSync("ffmpeg", ["-loglevel", "error", "-y", ...args], { stdio: "inherit" });
+  if (result.status !== 0) throw result.error ?? new Error("Encoding failed");
 }
 
 async function main() {
   ensureShimResolution();
   mkdirSync(path.join(repo, "static"), { recursive: true });
-  mkdirSync(path.join(repo, "website/public/home"), { recursive: true });
+
 
   const vite = startVite();
   const chrome = startChrome();
@@ -250,36 +238,51 @@ async function main() {
     await send("Runtime.enable");
 
     await setViewport(send, WIDTH, HEIGHT);
+    await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "dark" }] });
     await send("Page.navigate", { url: appUrl });
     await waitForText(send, "Ask your first question");
-    await shot(send, path.join(outDir, "base.png"), WIDTH, HEIGHT);
+    let index = 0;
+    const next = () => path.join(outDir, `${index++}.png`);
+    async function frame(count = 1) {
+      const file = next();
+      await shot(send, file, WIDTH, HEIGHT);
+      for (let i = 1; i < count; i++) copyFileSync(file, next());
+    }
+    async function type(selector, value) {
+      for (let i = 1; i <= value.length; i++) {
+        await fill(send, selector, value.slice(0, i));
+        await frame();
+      }
+    }
 
-    await fill(send, "#ask-input", "What is each person working on right now?");
+    // The desktop shell opens Quick Capture in a separate, centered window.
+    await send("Runtime.evaluate", {
+      expression: `new Promise(resolve => {
+        const popup = document.createElement("iframe");
+        popup.style.cssText = "position:fixed;inset:0;margin:auto;width:640px;height:260px;border:0;border-radius:16px;box-shadow:0 18px 60px #000a,0 0 0 1px #ffffff30,0 0 0 100vw #0005;z-index:100";
+        popup.onload = () => resolve(true);
+        popup.src = "?window=capture";
+        document.body.append(popup);
+      })`,
+      awaitPromise: true,
+    });
+    await sleep(300);
+    await frame(5);
+    await type("#cap", note);
+    await frame(15);
+    await send("Runtime.evaluate", {
+      expression: 'document.querySelector("iframe").remove(); document.querySelector("#ask-input").focus()',
+    });
+    await frame(4);
+    await type("#ask-input", question);
+    await frame(7);
     await send("Runtime.evaluate", {
       expression: "document.querySelector('.composer button[type=submit]').click()",
     });
-    await waitForText(send, "New person: Sam?");
-    await sleep(200);
-    const askPng = path.join(repo, "website/public/home/ask.png");
-    await shot(send, askPng, WIDTH, HEIGHT);
-
-    await send("Runtime.evaluate", { expression: "location.hash = '#changes'" });
-    await waitForText(send, "Undo this batch");
-    await sleep(150);
-    const changesPng = path.join(repo, "website/public/home/changes.png");
-    await shot(send, changesPng, WIDTH, HEIGHT);
-
-    await setViewport(send, CAPTURE_W, CAPTURE_H);
-    await send("Page.navigate", { url: `${appUrl}?window=capture` });
-    await waitForText(send, "Quick note");
-    await fill(send, "#cap", "Assigned ticket ABC-123 to Alex");
-    await sleep(150);
-    await shot(send, path.join(outDir, "capture.png"), CAPTURE_W, CAPTURE_H);
-
-    const errors = session.consoleErrors();
-    if (errors.length) {
-      console.error(errors.slice(0, 8).join("\n"));
-    }
+    await waitForText(send, "Nishiki Market");
+    await sleep(350);
+    await frame(6 * FPS);
+    if (session.consoleErrors().length) throw new Error(session.consoleErrors().join("\n"));
   } finally {
     session?.close();
     chrome.kill("SIGKILL");
@@ -287,48 +290,13 @@ async function main() {
     removeShimLink();
   }
 
-  const frame = path.join(outDir, "frame-capture.png");
-  ffmpeg([
-    "-i",
-    path.join(outDir, "base.png"),
-    "-i",
-    path.join(outDir, "capture.png"),
-    "-filter_complex",
-    "overlay=(W-w)/2:(H-h)/2",
-    frame,
-  ]);
-
-  const gif = path.join(repo, "static/marketing.gif");
-  const hold = "1.6";
-  ffmpeg([
-    "-loop",
-    "1",
-    "-t",
-    hold,
-    "-i",
-    frame,
-    "-loop",
-    "1",
-    "-t",
-    hold,
-    "-i",
-    path.join(repo, "website/public/home/ask.png"),
-    "-loop",
-    "1",
-    "-t",
-    hold,
-    "-i",
-    path.join(repo, "website/public/home/changes.png"),
-    "-filter_complex",
-    "[0:v]scale=960:-1:flags=lanczos,fps=8,format=rgb24[a];[1:v]scale=960:-1:flags=lanczos,fps=8,format=rgb24[b];[2:v]scale=960:-1:flags=lanczos,fps=8,format=rgb24[c];[a][b][c]concat=n=3:v=1:a=0,split[s0][s1];[s0]palettegen=stats_mode=diff:max_colors=80[p];[s1][p]paletteuse=dither=bayer:bayer_scale=4",
-    "-loop",
-    "0",
-    gif,
-  ]);
-
+  const input = ["-framerate", String(FPS), "-i", path.join(outDir, "%d.png")];
+  ffmpeg([...input, "-c:v", "libx264", "-crf", "15", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+    path.join(repo, "static/marketing.mp4")]);
+  ffmpeg([...input, "-filter_complex",
+    "split[a][b];[a]palettegen[p];[b][p]paletteuse=dither=bayer:bayer_scale=5",
+    "-loop", "0", path.join(repo, "static/marketing.gif")]);
   rmSync(outDir, { recursive: true, force: true });
-  const size = readFileSync(gif).length;
-  console.log(`wrote static/marketing.gif (${Math.round(size / 1024)} KB) and website/public/home/{ask,changes}.png`);
 }
 
 main().catch((err) => {

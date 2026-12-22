@@ -1,8 +1,9 @@
 // Stand-in for the Tauri shell while scripts/render-marketing.mjs screenshots
 // the real Svelte UI. Command names and payload shapes match app/src/lib/commands.ts
-// and the Rust commands in app/src-tauri/src/lib.rs. Question wording matches
-// core/src/questions.rs ("New person: {name}?", options "Yes" / "Drop it").
-// Fact lines match core/src/ask.rs body_text plus the date from describe().
+// and the Rust commands in app/src-tauri/src/lib.rs.
+import { note, plans } from "./demo.mjs";
+
+export const isTauri = () => false;
 
 const params = new URLSearchParams(globalThis.location?.search ?? "");
 const label = params.get("window") === "capture" ? "capture" : "main";
@@ -10,66 +11,20 @@ const label = params.get("window") === "capture" ? "capture" : "main";
 const kb = "/home/ada/notes";
 
 const answer = {
-  summary: "Alex is on the billing refactor. Sam is on ABC-123, and that name is still unconfirmed.",
-  claims: [
-    {
-      text: "Alex is working on the billing refactor.",
-      cites: ["f_alex"],
-    },
-    {
-      text: "Sam owns ABC-123.",
-      cites: ["f_sam"],
-      flag: "unconfirmed",
-    },
-  ],
-  suggested_view: "board",
+  summary: "We arrive on Friday afternoon. On Saturday we’ll visit the bamboo grove and join the food tour Mia booked for 6 pm. Our train to Tokyo leaves Sunday at 2 pm.",
+  claims: [],
+  suggested_view: "table",
   data: {
-    columns: [
-      { key: "person", label: "Person" },
-      { key: "item", label: "Working on" },
-      { key: "status", label: "Status" },
-      { key: "since", label: "Since" },
-    ],
-    rows: [
-      {
-        id: "f_alex",
-        person: "Alex",
-        item: "Billing refactor",
-        status: "In progress",
-        since: "2026-12-02",
-      },
-      {
-        id: "f_sam",
-        person: "Sam",
-        item: "ABC-123",
-        status: "In progress",
-        since: "2026-12-14",
-      },
-    ],
+    columns: ["Day", "Time", "Plan", "Details"].map(label => ({ key: label.toLowerCase(), label })),
+    rows: plans,
   },
 };
 
 const bundle = {
-  items: [
-    {
-      id: "f_alex",
-      kind: "fact",
-      text: "Alex picked up the billing refactor",
-      quote: "Alex picked up the billing refactor",
-      date: "2026-12-02",
-      confirmed: true,
-      facts: ["f_alex"],
-    },
-    {
-      id: "f_sam",
-      kind: "fact",
-      text: "Assigned ticket ABC-123 to Sam",
-      quote: "Assigned ticket ABC-123 to Sam",
-      date: "2026-12-14",
-      confirmed: false,
-      facts: ["f_sam"],
-    },
-  ],
+  items: plans.map(({ id, day, time, plan, details }) => {
+    const text = plan === "Kyoto food tour" ? note : `${day} at ${time}: ${plan}. ${details}.`;
+    return { id, kind: "fact", text, quote: text, date: "2026-12-14", confirmed: true, facts: [id] };
+  }),
   truncated: null,
 };
 
@@ -105,32 +60,25 @@ export function invoke(cmd, args) {
       return Promise.resolve({
         queue_len: 0,
         failed_count: 0,
-        open_questions: 1,
+        open_questions: 0,
+        connector_name: "Claude Code",
         connector: "ready",
         worker_running: true,
         worker_error: null,
       });
     case "ask":
       return Promise.resolve({ answer, bundle });
+    case "answer_targets":
+      return Promise.resolve({});
     case "questions_list":
-      return Promise.resolve([
-        {
-          id: "q_sam",
-          kind: "new_entity",
-          prompt: "New person: Sam?",
-          entity: "person/sam",
-          name: null,
-          facts: ["f_sam"],
-          options: [{ label: "Yes" }, { label: "Drop it" }],
-        },
-      ]);
+      return Promise.resolve([]);
     case "batches_list":
       return Promise.resolve([
         {
           batch: "b_7Hq2",
           at: "2026-12-14T09:41:00+07:00",
-          notes: [{ id: "n_20261214094100_k3", preview: "Assigned ticket ABC-123 to Sam" }],
-          facts: ["item assign ABC-123 to Sam, 2026-12-14"],
+          notes: [{ id: "n_20261214094100_k3", preview: note }],
+          facts: [note],
           undone: false,
           can_undo: true,
         },
