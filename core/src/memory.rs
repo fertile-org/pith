@@ -24,6 +24,45 @@ pub struct Memory {
     pub st: State,
 }
 
+/// Return a matching source snapshot and SQLite reader, repairing only known freshness failures.
+pub fn consistent(kb: &Kb) -> Result<(Memory, Index)> {
+    use anyhow::Context;
+    use fs4::{FileExt, TryLockError};
+
+    let m = Memory::load(kb)?;
+    match Index::checked(kb, &m.k, &m.notes) {
+        Ok(idx) => return Ok((m, idx)),
+        Err(e) if e.is::<crate::index::NeedsRefresh>() => {}
+        Err(e) => return Err(e),
+    }
+    drop(m);
+
+    std::fs::create_dir_all(kb.pith_dir())?;
+    let path = kb.pith_dir().join("write.lock");
+    let lease = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    match FileExt::try_lock(&lease) {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => anyhow::bail!("memory refresh busy, retry"),
+        Err(TryLockError::Error(e)) => {
+            return Err(e).with_context(|| format!("locking {}", path.display()))
+        }
+    }
+    // A writer may have published newer records before we acquired the lease.
+    let current = Memory::load(kb)?;
+    let idx = crate::index::refresh_locked(kb, &current.k, &current.notes, &current.st)
+        .and_then(|_| Index::checked(kb, &current.k, &current.notes))
+        .context("cannot refresh memory, inspect the error and run pith rebuild if damaged")?;
+    // A concurrent fork can briefly keep a duplicate descriptor alive after close.
+    // Release explicitly before the caller can start inference.
+    FileExt::unlock(&lease).with_context(|| format!("unlocking {}", path.display()))?;
+    Ok((current, idx))
+}
+
 impl Memory {
     pub fn load(kb: &Kb) -> Result<Self> {
         Ok(Self::from_parts(inbox::read_all(kb)?, store::load(kb)?))

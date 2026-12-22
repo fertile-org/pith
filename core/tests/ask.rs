@@ -388,24 +388,18 @@ fn render_shows_partial_when_truncated() {
 }
 
 #[test]
-fn ask_errors_on_missing_or_corrupt_index() {
-    let (dir, kb) = filed_kb();
-    let rec = dir.path().join("err-rec");
-    let question = "What happened to DEF-2?";
-    let now = t0() + secs(900);
-    let l = load(&kb);
-    record(
-        &rec,
-        &ask::plan_request(question, &l.reg, now.date_naive()),
-        json!({"entities": ["DEF-2"], "types": ["item"], "mode": "history", "terms": []}),
-    );
-    let model = Replay::from_dir(&rec);
-    drop(l);
+fn ask_reports_corruption_and_recovers_a_missing_index() {
+    let (_dir, kb) = setup();
+    let note = add(&kb, "Alex asked about staging", t0());
+    let ask = || ask::ask(&kb, &Scripted, &Config::default(), "what about Alex?", t0());
     let index = kb.pith_dir().join("index.sqlite");
     std::fs::write(&index, b"this is not a database, not even close, padding padding padding padding").unwrap();
-    assert!(ask::ask(&kb, &model, &Config::default(), question, now).is_err());
+    let err = ask().err().expect("corrupt database");
+    assert!(err.downcast_ref::<rusqlite::Error>().is_some(), "{err:#}");
     std::fs::remove_file(&index).unwrap();
-    assert!(ask::ask(&kb, &model, &Config::default(), question, now).is_err());
+    let (_, bundle) = ask().unwrap();
+    assert!(bundle.items.iter().any(|i| i.id == note.id.as_str()));
+    assert_eq!(Index::open(&kb).unwrap().search("Alex", 1).unwrap().len(), 1);
 }
 
 #[test]
@@ -518,4 +512,46 @@ fn note_in_its_backoff_window_still_reaches_the_bundle() {
     // 10 s later the note is inside its 60 s back-off.
     let (_ans, bundle) = ask::ask(&kb, &Scripted, &Config::default(), "what about Alex?", t0() + secs(10)).unwrap();
     assert!(bundle.items.iter().any(|i| i.kind == "unfiled" && i.id == n.id.as_str()), "{:?}", bundle.items);
+}
+
+#[test]
+fn ask_replans_once_and_releases_locks_for_inference() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Changing<'a> {
+        kb: &'a Kb,
+        changes: usize,
+        plans: AtomicUsize,
+    }
+    impl Model for Changing<'_> {
+        fn complete_json(&self, req: &JsonRequest) -> Result<Value, ModelError> {
+            let lease = std::fs::File::create(self.kb.pith_dir().join("write.lock")).unwrap();
+            fs4::FileExt::try_lock(&lease).unwrap();
+            fs4::FileExt::unlock(&lease).unwrap();
+            let db = rusqlite::Connection::open(self.kb.pith_dir().join("index.sqlite")).unwrap();
+            db.execute_batch("PRAGMA busy_timeout=0; BEGIN EXCLUSIVE; ROLLBACK").unwrap();
+            if !req.schema.to_string().contains("\"claims\"") {
+                let n = self.plans.fetch_add(1, Ordering::SeqCst);
+                if n < self.changes {
+                    add(self.kb, "Alex asked about staging", t0() + secs(n as i64));
+                }
+            }
+            Scripted.complete_json(req)
+        }
+        fn label(&self) -> String {
+            "changing".into()
+        }
+    }
+
+    for changes in [1, 2] {
+        let (_d, kb) = setup();
+        drop(pith_core::memory::consistent(&kb).unwrap());
+        let model = Changing { kb: &kb, changes, plans: AtomicUsize::new(0) };
+        let result = ask::ask(&kb, &model, &Config::default(), "what about Alex?", t0());
+        assert_eq!(model.plans.load(Ordering::SeqCst), 2);
+        if changes == 1 {
+            assert!(result.unwrap().1.items.iter().any(|i| i.kind == "unfiled"));
+        } else {
+            assert!(result.err().unwrap().to_string().contains("memory changed during planning"));
+        }
+    }
 }

@@ -61,3 +61,65 @@ fn bridge_parity() {
         pith_core::questions::derive(&m.k, &m.reg, &m.st)
     );
 }
+
+#[test]
+fn stale_index_is_rejected() {
+    use pith_core::{filer, index::Index};
+    let (_d, kb) = setup();
+    filer::rebuild(&kb).unwrap();
+    let prior = Memory::load(&kb).unwrap();
+    let pinned = Index::checked(&kb, &prior.k, &prior.notes).unwrap();
+    add(&kb, "new evidence", t0());
+    let next = Memory::load(&kb).unwrap();
+    assert!(Index::checked(&kb, &next.k, &next.notes).is_err());
+    assert!(pinned.search("evidence", 5).unwrap().is_empty());
+    drop(pinned);
+    let (current, idx) = pith_core::memory::consistent(&kb).unwrap();
+    assert_eq!(current.notes, next.notes);
+    assert_eq!(idx.search("evidence", 5).unwrap().len(), 1);
+    drop(idx);
+    filer::rebuild(&kb).unwrap();
+    assert!(Index::checked(&kb, &next.k, &next.notes).is_ok());
+}
+
+#[test]
+fn stale_reader_retries_while_writer_is_busy_but_current_reader_succeeds() {
+    use pith_core::{filer, library::search_notes};
+    let (_d, kb) = setup();
+    add(&kb, "old evidence", t0());
+    filer::rebuild(&kb).unwrap();
+    let lease = std::fs::File::create(kb.pith_dir().join("write.lock")).unwrap();
+    fs4::FileExt::lock(&lease).unwrap();
+    assert_eq!(search_notes(&kb, "evidence", 5).unwrap().len(), 1);
+    add(&kb, "new evidence", t0() + secs(1));
+    let err = search_notes(&kb, "evidence", 5).unwrap_err();
+    assert!(err.to_string().contains("busy, retry"), "{err:#}");
+    fs4::FileExt::unlock(&lease).unwrap();
+    assert_eq!(search_notes(&kb, "evidence", 5).unwrap().len(), 2);
+}
+
+#[test]
+fn first_search_repairs_after_interrupted_transaction() {
+    use pith_core::{filer, library::search_notes};
+    let (_d, kb) = setup();
+    filer::rebuild(&kb).unwrap();
+    add(&kb, "new evidence", t0());
+    let db = rusqlite::Connection::open(kb.pith_dir().join("index.sqlite")).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE; DELETE FROM checkpoint")
+        .unwrap();
+    drop(db); // Connection closes without committing.
+    assert_eq!(search_notes(&kb, "evidence", 5).unwrap().len(), 1);
+}
+
+#[test]
+fn failed_refresh_preserves_sql_error_and_rebuild_hint() {
+    let (_d, kb) = setup();
+    drop(pith_core::memory::consistent(&kb).unwrap());
+    add(&kb, "new evidence", t0());
+    let db = rusqlite::Connection::open(kb.pith_dir().join("index.sqlite")).unwrap();
+    db.execute_batch("DROP TABLE manifest").unwrap();
+    let err = pith_core::library::search_notes(&kb, "evidence", 5).unwrap_err();
+    assert!(err.to_string().contains("pith rebuild"), "{err:#}");
+    let cause = err.downcast_ref::<rusqlite::Error>().unwrap();
+    assert!(cause.to_string().contains("manifest"), "{err:#}");
+}

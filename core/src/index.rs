@@ -120,7 +120,40 @@ pub struct Index {
     conn: Connection,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum NeedsRefresh {
+    #[error("missing index")]
+    Missing,
+    #[error("index migration required")]
+    Legacy,
+    #[error("stale index")]
+    Stale,
+}
+
 impl Index {
+    /// Pin the verified snapshot until this reader drops. Keep it local to retrieval.
+    pub fn checked(kb: &Kb, k: &Knowledge, notes: &[Note]) -> Result<Self> {
+        use rusqlite::OptionalExtension;
+        if !path(kb).try_exists()? {
+            return Err(NeedsRefresh::Missing.into());
+        }
+        let expected = refresh::source(k, notes)?;
+        let idx = Self::open(kb)?;
+        idx.conn.execute_batch("BEGIN DEFERRED")?;
+        let version: i64 = idx.conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version == 0 {
+            return Err(NeedsRefresh::Legacy.into());
+        }
+        anyhow::ensure!(version == 1, "unsupported index version {version}");
+        let actual: Option<Vec<u8>> = idx.conn.query_row(
+            "SELECT source FROM checkpoint WHERE singleton=1", [], |r| r.get(0)
+        ).optional()?;
+        if actual.as_ref() != Some(&expected) {
+            return Err(NeedsRefresh::Stale.into());
+        }
+        Ok(idx)
+    }
+
     pub fn open(kb: &Kb) -> Result<Index> {
         let p = path(kb);
         let conn = Connection::open_with_flags(&p, OpenFlags::SQLITE_OPEN_READ_ONLY)

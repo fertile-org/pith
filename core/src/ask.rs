@@ -749,11 +749,20 @@ pub fn ask(
     question: &str,
     now: DateTime<FixedOffset>,
 ) -> Result<(Answer, Bundle)> {
-    let m = crate::memory::Memory::load(kb)?;
-    let idx = Index::open(kb)?;
-    let planned = plan(model, question, &m.reg, now.date_naive()).context("planning the lookup")?;
-    let bundle = m.retrieve(&idx, &planned, cfg.bundle_budget_tokens)
-        .context("retrieving from the index")?;
+    let mut m = crate::memory::Memory::load(kb)?;
+    let mut retried = false;
+    let bundle = loop {
+        let planned = plan(model, question, &m.reg, now.date_naive()).context("planning the lookup")?;
+        let (current, idx) = crate::memory::consistent(kb)?;
+        if current.k == m.k && current.notes == m.notes {
+            break current.retrieve(&idx, &planned, cfg.bundle_budget_tokens)
+                .context("retrieving from the index")?;
+        }
+        drop(idx);
+        anyhow::ensure!(!retried, "memory changed during planning, retry");
+        retried = true;
+        m = current;
+    };
     let ans = verify(answer(model, question, &bundle).context("answering")?, &bundle);
     Ok((ans, bundle))
 }

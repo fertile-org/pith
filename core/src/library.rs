@@ -3,7 +3,7 @@
 use crate::entities::{EntityKind, Registry};
 use crate::ids::{EntityId, FactId, NoteId};
 use crate::inbox::Note;
-use crate::index::{Hit, Index};
+use crate::index::Hit;
 use crate::kb::Kb;
 use crate::questions;
 use crate::records::{Fact, Outcome};
@@ -232,12 +232,12 @@ pub fn state_page(kb: &Kb, rel_path: &str) -> Result<String> {
     std::fs::read_to_string(&canon).with_context(|| format!("reading {}", rel.display()))
 }
 
-/// Thin wrap of [`Index::search`]. Empty query → empty hits.
+/// Thin wrap of [`crate::index::Index::search`]. Empty query → empty hits.
 pub fn search_notes(kb: &Kb, query: &str, limit: usize) -> Result<Vec<Hit>> {
     if query.trim().is_empty() {
         return Ok(Vec::new());
     }
-    Index::open(kb)?.search(query, limit)
+    crate::memory::consistent(kb)?.1.search(query, limit)
 }
 
 fn fact_note(state: &State, k: &Knowledge, fact_id: &FactId) -> Result<NoteId> {
