@@ -13,6 +13,8 @@ use chrono::NaiveDate;
 use rusqlite::{params, Connection, OpenFlags};
 use std::collections::HashSet;
 
+mod refresh;
+
 const SCHEMA: &str = "
 CREATE TABLE notes(id TEXT PRIMARY KEY, device TEXT, captured_at TEXT, text TEXT, filed INTEGER);
 CREATE TABLE facts(id TEXT PRIMARY KEY, note TEXT, type TEXT, op TEXT, entity TEXT,
@@ -21,6 +23,13 @@ CREATE TABLE items(id TEXT PRIMARY KEY, owner TEXT, status TEXT, since TEXT, due
                    project TEXT, confirmed INTEGER);
 CREATE VIRTUAL TABLE search USING fts5(kind UNINDEXED, ref_id UNINDEXED, text,
                                        tokenize = 'unicode61 remove_diacritics 0');
+CREATE TABLE manifest(
+  kind TEXT NOT NULL, id TEXT NOT NULL, digest BLOB NOT NULL,
+  search_id INTEGER UNIQUE, PRIMARY KEY(kind,id)
+) WITHOUT ROWID;
+CREATE TABLE checkpoint(singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                        source BLOB NOT NULL);
+PRAGMA user_version=1;
 ";
 
 fn path(kb: &Kb) -> std::path::PathBuf {
@@ -53,71 +62,10 @@ pub fn rebuild(kb: &Kb, k: &Knowledge, notes: &[Note], state: &State) -> Result<
             std::fs::remove_file(&f).with_context(|| format!("removing {}", f.display()))?;
         }
     }
-    let reg = Registry::from_knowledge(k);
-    let canon = |id: &EntityId| reg.get(id).map(|e| e.id.clone()).unwrap_or_else(|| id.clone());
-    let filed: HashSet<_> = k.filed.iter().filter(|l| is_filed(l)).map(|l| &l.note).collect();
-    let captured: std::collections::HashMap<_, _> = notes.iter().map(|n| (&n.id, n.captured_at)).collect();
-
     let mut conn = Connection::open(&p).with_context(|| format!("creating {}", p.display()))?;
     conn.execute_batch(SCHEMA)?;
     let tx = conn.transaction()?;
-    {
-        let mut n_ins = tx.prepare("INSERT INTO notes VALUES (?1,?2,?3,?4,?5)")?;
-        let mut s_ins = tx.prepare("INSERT INTO search(kind, ref_id, text) VALUES (?1,?2,?3)")?;
-        for n in notes {
-            n_ins.execute(params![
-                n.id.as_str(),
-                n.device,
-                n.captured_at.to_rfc3339(),
-                n.text,
-                filed.contains(&n.id) as i64
-            ])?;
-            s_ins.execute(params!["note", n.id.as_str(), n.text])?;
-        }
-        let mut f_ins = tx.prepare("INSERT INTO facts VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)")?;
-        for f in state.facts.values() {
-            let mut ents: Vec<EntityId> = f.body.entities().iter().map(|e| canon(e)).collect();
-            ents.extend(f.speaker.iter().map(|e| canon(e)));
-            ents.sort();
-            ents.dedup();
-            let entity = format!("|{}|", ents.iter().map(|e| e.as_str()).collect::<Vec<_>>().join("|"));
-            let (from, to) = match &f.when {
-                Some(w) => day(w),
-                None => {
-                    let d = captured.get(&f.note).map_or(f.at.date_naive(), |c| c.date_naive());
-                    (d, d)
-                }
-            };
-            let op = serde_json::to_value(&f.body)
-                .ok()
-                .and_then(|v| v.get("op").and_then(|o| o.as_str().map(str::to_string)));
-            f_ins.execute(params![
-                f.id.as_str(),
-                f.note.as_str(),
-                f.body.type_name(),
-                op,
-                entity,
-                from.to_string(),
-                to.to_string(),
-                f.quote,
-                tag(&f.status),
-                serde_json::to_string(f)?
-            ])?;
-            s_ins.execute(params!["fact", f.id.as_str(), f.quote])?;
-        }
-        let mut i_ins = tx.prepare("INSERT INTO items VALUES (?1,?2,?3,?4,?5,?6,?7)")?;
-        for (id, it) in &state.items {
-            i_ins.execute(params![
-                id.as_str(),
-                it.owner.as_ref().map(|o| o.as_str()),
-                tag(&it.status),
-                it.since.map(|d| d.to_string()),
-                it.due.as_ref().map(|w| day(w).0.to_string()),
-                it.project.as_ref().map(|p| p.as_str()),
-                it.confirmed as i64
-            ])?;
-        }
-    }
+    refresh::apply(&tx, k, notes, state)?;
     tx.commit()?;
     drop(conn);
     std::fs::rename(&p, &dest).with_context(|| format!("replacing {}", dest.display()))?;

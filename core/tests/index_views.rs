@@ -142,3 +142,18 @@ fn failed_rebuild_keeps_old_index_and_stale_tmp_is_replaced() {
     assert!(!tmp.exists());
     assert!(!Index::open(&kb).unwrap().search("login", 5).unwrap().is_empty());
 }
+
+#[test]
+fn projection_schema() {
+    let (_d, kb, _) = filed_kb();
+    filer::rebuild(&kb).unwrap();
+    let db = rusqlite::Connection::open(kb.pith_dir().join("index.sqlite")).unwrap();
+    let count = |q: &str| db.query_row(q, [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(count("PRAGMA user_version"), 1);
+    assert_eq!(count("SELECT count(*) FROM manifest"),
+        count("SELECT (SELECT count(*) FROM notes)+(SELECT count(*) FROM facts)+(SELECT count(*) FROM items)"));
+    assert_eq!(count("SELECT count(*) FROM search"), 7);
+    assert_eq!(count("SELECT count(*) FROM manifest m JOIN search s ON s.rowid=m.search_id
+                      AND s.kind=m.kind AND s.ref_id=m.id"), 7);
+    assert_eq!(count("SELECT count(*) FROM checkpoint WHERE length(source)=32"), 1);
+}
