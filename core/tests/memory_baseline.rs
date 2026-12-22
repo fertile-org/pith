@@ -483,6 +483,8 @@ fn disk_cost() {
     use pith_core::{inbox, memory::Memory, store};
 
     let (_dir, kb) = setup();
+    // KB initialization already committed the owner's identity and aliases.
+    let mut expected_k = store::load(&kb).unwrap();
     let (mut notes, mut k) = history(1_000);
     let batch = BatchId::new("b_disk");
     for (i, note) in notes.iter_mut().enumerate() {
@@ -500,14 +502,17 @@ fn disk_cost() {
     }
     let end = notes.last().unwrap().captured_at;
     store::append_batch(&kb, &batch, &k.records, &k.entities, &k.filed, end).unwrap();
-    k.batch_ends = [(batch, end)].into();
+    expected_k.records.extend(k.records);
+    expected_k.entities.extend(k.entities);
+    expected_k.filed.extend(k.filed);
+    expected_k.batch_ends.insert(batch, end);
 
     let start = Instant::now();
     let loaded_notes = inbox::read_all(&kb).unwrap();
     let loaded_k = store::load(&kb).unwrap();
     let disk_us = start.elapsed().as_micros();
     assert_eq!(loaded_notes, notes);
-    assert_eq!(loaded_k, k);
+    assert_eq!(loaded_k, expected_k);
     let expected = Memory::from_parts(loaded_notes, loaded_k);
 
     let start = Instant::now();
