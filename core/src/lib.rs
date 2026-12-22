@@ -21,3 +21,4 @@ pub mod questions;
 pub mod library;
 pub mod ask;
 pub mod eval;
+pub mod memory;
