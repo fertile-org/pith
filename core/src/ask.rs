@@ -750,8 +750,9 @@ pub fn ask(
     now: DateTime<FixedOffset>,
 ) -> Result<(Answer, Bundle)> {
     let m = crate::memory::Memory::load(kb)?;
+    let idx = Index::open(kb)?;
     let planned = plan(model, question, &m.reg, now.date_naive()).context("planning the lookup")?;
-    let bundle = m.retrieve(&Index::open(kb)?, &planned, cfg.bundle_budget_tokens)
+    let bundle = m.retrieve(&idx, &planned, cfg.bundle_budget_tokens)
         .context("retrieving from the index")?;
     let ans = verify(answer(model, question, &bundle).context("answering")?, &bundle);
     Ok((ans, bundle))
