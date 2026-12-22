@@ -213,6 +213,66 @@ fn entity_questions(f: &Fact, doubt: Doubt, reg: &Registry, groups: &mut Groups)
     }
 }
 
+fn date_prompt(f: &Fact, reg: &Registry) -> String {
+    let when = f.when.as_ref().map_or("unknown".into(), fmt_when);
+    if let FactBody::Item { item, op, due, to_status, .. } = &f.body {
+        let name = reg.get(item).map_or(item.as_str(), |e| e.name.as_str());
+        if let Some(d) = due {
+            let due = fmt_when(d);
+            if f.when.is_none() || due == when {
+                return format!("Is {name} due on {due}?");
+            }
+            return format!("Was {name} updated on {when} and due on {due}?");
+        }
+        if let (ItemOp::Status, Some(status)) = (op, to_status) {
+            let status = crate::ask::tag(status).replace('_', " ");
+            return format!("Was {name} {status} on {when}?");
+        }
+    }
+    let mut excerpt: String = f.quote.chars().take(90).collect();
+    if excerpt.len() < f.quote.len() {
+        excerpt.push('…');
+    }
+    format!("Is {when} the right date for “{excerpt}”?")
+}
+
+// Shared topic words suggest a choice, never an automatic merge. Ignore the
+// project itself and generic task words, and include completed work.
+fn project_matches(e: &Entity, project: &EntityId, reg: &Registry, state: &State) -> Vec<EntityId> {
+    let Some(project) = reg.get(project) else { return vec![] };
+    let words = |entity: &Entity| {
+        let mut set = BTreeSet::new();
+        for name in std::iter::once(&entity.name).chain(&entity.aliases) {
+            for word in fold(name).split(|c: char| !c.is_alphanumeric()) {
+                if word.chars().count() >= 4 {
+                    set.insert(word.strip_suffix('s').unwrap_or(word).to_owned());
+                }
+            }
+        }
+        set
+    };
+    let mut topic = words(e);
+    let excluded = words(project);
+    topic.retain(|w| !excluded.contains(w) && !matches!(w.as_str(),
+        "feature" | "task" | "update" | "updating" | "project" | "with" | "from" | "this" | "that"));
+    if topic.is_empty() {
+        return vec![];
+    }
+    let mut matches = Vec::new();
+    for (id, st) in &state.items {
+        if *id == e.id || st.project.as_ref() != Some(&project.id) {
+            continue;
+        }
+        let Some(candidate) = reg.get(id).filter(|c| c.confirmed) else { continue };
+        let score = topic.intersection(&words(candidate)).count();
+        if score > 0 {
+            matches.push((std::cmp::Reverse(score), id.clone()));
+        }
+    }
+    matches.sort();
+    matches.into_iter().take(3).map(|(_, id)| id).collect()
+}
+
 /// The open questions, newest first. Each is a best guess nobody has confirmed.
 pub fn derive(k: &Knowledge, reg: &Registry, state: &State) -> Vec<Question> {
     let mut groups = Groups::default();
@@ -221,8 +281,7 @@ pub fn derive(k: &Knowledge, reg: &Registry, state: &State) -> Vec<Question> {
             match doubt {
                 Doubt::AmbiguousEntity | Doubt::NewEntity => entity_questions(f, doubt, reg, &mut groups),
                 Doubt::RelativeDate => {
-                    let when = f.when.as_ref().map_or("no date".to_string(), fmt_when);
-                    let prompt = format!("\"{}\" ({}) taken as {when}. Right?", f.quote, describe(f, reg));
+                    let prompt = date_prompt(f, reg);
                     let opts = vec![AnswerOption::KeepDate, AnswerOption::Drop];
                     groups.add("relative_date", f.id.as_str(), f, false, simple(doubt, prompt, opts));
                 }
@@ -233,6 +292,39 @@ pub fn derive(k: &Knowledge, reg: &Registry, state: &State) -> Vec<Question> {
                 Doubt::ModelUnsure => {
                     let prompt = format!("The model was not sure about \"{}\" ({}). Keep it?", f.quote, describe(f, reg));
                     groups.add("model_unsure", f.id.as_str(), f, false, simple(doubt, prompt, yes_drop()));
+                }
+            }
+        }
+    }
+
+    // Only the first fact that creates an item carries NewEntity. Include
+    // later updates even if the original fact was dropped or already edited.
+    for (item, st) in &state.items {
+        let Some(e) = reg.get(item).filter(|e| !e.confirmed) else { continue };
+        let facts = || st.facts.iter().filter_map(|id| state.facts.get(id));
+        // Status and due updates carry project context without changing the
+        // item's assigned project. Use that context when no assignment exists.
+        let project = st.project.as_ref().or_else(|| facts().rev().find_map(|f| match &f.body {
+            FactBody::Item { project, .. } => project.as_ref(),
+            _ => None,
+        }));
+        let candidates = project.map(|p| project_matches(e, p, reg, state)).unwrap_or_default();
+        let id = question_id("new_entity", item.as_str());
+        if candidates.is_empty() && !groups.0.contains_key(&id) {
+            continue;
+        }
+        for f in facts() {
+            groups.add("new_entity", item.as_str(), f, true, |id| Question {
+                id, kind: Doubt::NewEntity, prompt: format!("New item: {}?", e.name),
+                entity: Some(item.clone()), name: None, facts: vec![], options: yes_drop(),
+            });
+        }
+        if let Some(group) = groups.0.get_mut(&id).filter(|_| !candidates.is_empty()) {
+            let q = &mut group.q;
+            q.prompt = format!("Create a separate item for “{}”?", e.name);
+            for option in candidates.into_iter().map(AnswerOption::PickEntity) {
+                if !q.options.contains(&option) {
+                    q.options.insert(q.options.len() - 1, option);
                 }
             }
         }

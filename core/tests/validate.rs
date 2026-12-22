@@ -731,3 +731,19 @@ fn extraction_examples_keep_completed_work_and_release_impact_distinct() {
     assert!(matches!(&fs[1].body, FactBody::Shipped { what, impact: Some(impact), .. }
         if what == "Topup voucher UI" && impact == "reducing checkout time"));
 }
+
+#[test]
+fn explicit_future_due_date_does_not_contradict_todays_status() {
+    let quote = "Topup voucher feature is stopped by compliance, restart on 1/1/2027";
+    let n = note("n1", quote);
+    let v = run(&[n], json!({"notes":[{"note":"n1","facts":[
+        {"type":"item","op":"status","item":"Topup voucher feature","to_status":"blocked",
+         "quote":"Topup voucher feature is stopped by compliance","when":"2026-12-12"},
+        {"type":"item","op":"due","item":"Topup voucher feature","due":"2027-01-01",
+         "quote":quote,"when":"2026-12-12"}
+    ]}]}));
+    assert_eq!(facts(&v).len(), 2);
+    for f in facts(&v) {
+        assert!(!f.doubts.contains(&Doubt::RelativeDate));
+    }
+}

@@ -185,6 +185,19 @@ fn due_supported(due: &When, raw: &RawFact, note_text: &str, captured: chrono::N
     }
 }
 
+/// A deadline explicitly quoted for this item is distinct from the date of its update.
+fn is_item_deadline(raw: &RawFact, facts: &[RawFact], prep: &Prepared, date: &chrono::NaiveDate) -> bool {
+    let RawBody::Item { item, op: ItemOp::Status | ItemOp::Due, .. } = &raw.body else {
+        return false;
+    };
+    facts.iter().any(|other| {
+        matches!(&other.body, RawBody::Item { item: name, op: ItemOp::Due, due: Some(When::Day(d)), .. }
+            if name == item && d == date)
+            && quote_in(&prep.note.text, &other.quote)
+            && explicit_dates(&other.quote, prep.note.captured_at.year()).contains(date)
+    })
+}
+
 /// Index of the chat line the quote starts in: whole quote inside a line, else
 /// a leading timestamp that names a line, else the quote's first line inside a line.
 fn locate(prep: &Prepared, quote: &str) -> Option<usize> {
@@ -236,6 +249,7 @@ impl Run<'_> {
 fn build_fact(
     run: &Run,
     raw: &RawFact,
+    note_facts: &[RawFact],
     prep: &Prepared,
     state: &State,
     by: &str,
@@ -286,7 +300,10 @@ fn build_fact(
                 if let Some(m) = &raw.when {
                     // The capture date is the default every note gets; only other dates need the note to say them.
                     let named = explicit_dates(&prep.note.text, captured.year());
-                    let written = matches!(m, When::Day(d) if (*d == captured.date() && named.is_empty()) || named.contains(d));
+                    let written = matches!(m, When::Day(d) if named.contains(d)
+                        || (*d == captured.date() && named.iter().all(|date| {
+                            *date > captured.date() && is_item_deadline(raw, note_facts, prep, date)
+                        })));
                     if !written {
                         p.doubt(Doubt::RelativeDate);
                     }
@@ -360,7 +377,7 @@ pub fn validate(
                 continue;
             }
             let mut p = Pending::default();
-            let (fact, reasons) = build_fact(&run, raw, prep, state, by, &accepted, &known_target, &mut p);
+            let (fact, reasons) = build_fact(&run, raw, &ne.facts, prep, state, by, &accepted, &known_target, &mut p);
             run.commit(p);
             run.out.conflicts.extend(reasons.into_iter().map(|r| (fact.id.clone(), r)));
             accepted.push(fact.clone());

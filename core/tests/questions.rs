@@ -825,3 +825,62 @@ fn paired_releases_expose_both_sources_when_only_one_is_requested() {
     assert_eq!(target["quote"], "first report");
     assert_eq!(target["note"], "n_a");
 }
+
+#[test]
+fn project_voucher_matches_include_completed_items_and_group_the_whole_update() {
+    let (_dir, kb) = setup();
+    let mut entities = vec![
+        create("b", "project/topup", EntityKind::Project, "Topup", true, 0),
+        create("b", "project/other", EntityKind::Project, "Other", true, 1),
+        create("b", "item/feature", EntityKind::Item, "Topup voucher feature", false, 2),
+    ];
+    let mut facts = vec![];
+    for (id, name, project) in [
+        ("item/ui", "Topup voucher UI", "project/topup"),
+        ("item/sort", "Sorting vouchers on miniapp Topup", "project/topup"),
+        ("item/login", "Topup login feature", "project/topup"),
+        ("item/other", "Other voucher UI", "project/other"),
+    ] {
+        entities.push(create("b", id, EntityKind::Item, name, true, 3));
+        let body = FactBody::Item {
+            op: ItemOp::Create, item: eid(id), project: Some(eid(project)), to_status: Some(ItemStatus::Done),
+            to: None, due: None, text: None,
+        };
+        facts.push(fact(id, "b", body, name, &[], 0));
+    }
+    let quote = "Topup voucher feature is stopped by compliance, restart on 1/1/2027";
+    for (id, op, doubts) in [
+        ("status", ItemOp::Status, vec![Doubt::NewEntity, Doubt::RelativeDate]),
+        ("due", ItemOp::Due, vec![]),
+    ] {
+        let body = FactBody::Item {
+            op, item: eid("item/feature"), project: Some(eid("project/topup")), to: None,
+            to_status: (op == ItemOp::Status).then_some(ItemStatus::Blocked),
+            due: (op == ItemOp::Due).then(|| questions::parse_when("2027-01-01").unwrap()), text: None,
+        };
+        facts.push(fact(id, "b", body, quote, &doubts, 1));
+    }
+    write(&kb, "b", facts, entities);
+    // Older versions dropped just the status, leaving a due fact with no doubts.
+    let dropped = questions::retract(&kb, &FactId::new("status"), ts(12, 1)).unwrap();
+    let remaining = ask(&kb);
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].facts, vec![FactId::new("due")]);
+    assert!(remaining[0].options.contains(&AnswerOption::PickEntity(eid("item/ui"))));
+    questions::undo_batch(&kb, &dropped, ts(13, 1)).unwrap();
+
+    let qs = ask(&kb);
+    let q = qs.iter().find(|q| q.kind == Doubt::NewEntity).unwrap();
+    assert_eq!(q.facts.len(), 2);
+    let pick = AnswerOption::PickEntity(eid("item/ui"));
+    assert!(q.options.contains(&pick));
+    assert!(q.options.contains(&AnswerOption::PickEntity(eid("item/sort"))));
+    assert_eq!(q.options.len(), 4);
+    let date = qs.iter().find(|q| q.kind == Doubt::RelativeDate).unwrap();
+    assert_eq!(date.prompt, "Was Topup voucher feature blocked on 2026-12-10?");
+    questions::answer(&kb, q, &pick, now()).unwrap();
+    let (_, reg, st) = world(&kb);
+    assert_eq!(reg.resolve(EntityKind::Item, "Topup voucher feature"), Resolution::Known(eid("item/ui")));
+    assert_eq!(st.items[&eid("item/ui")].due, Some(questions::parse_when("2027-01-01").unwrap()));
+    assert_eq!(ask(&kb).iter().map(|q| &q.id).collect::<Vec<_>>(), vec![&date.id]);
+}
