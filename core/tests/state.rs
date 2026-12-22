@@ -76,8 +76,17 @@ fn base_entities() -> Vec<EntityRecord> {
     ]
 }
 fn run(k: &Knowledge, notes: &[Note]) -> pith_core::state::State {
-    let reg = Registry::from_knowledge(k);
-    compute(k, notes, &reg)
+    use pith_core::{memory::Memory, state::advance};
+    let mut m = Memory::from_parts(notes.to_vec(), Knowledge { records: Vec::new(), ..k.clone() });
+    for end in (1..=k.records.len()).chain((0..k.records.len()).rev()) {
+        let mut next = k.clone();
+        next.records.truncate(end);
+        let reg = Registry::from_knowledge(&next);
+        let (st, _) = advance(&m, &next, notes, &reg);
+        assert_eq!(st, compute(&next, notes, &reg), "record prefix {end}");
+        m = Memory { notes: notes.to_vec(), k: next, reg, st };
+    }
+    compute(k, notes, &Registry::from_knowledge(k))
 }
 
 #[test]

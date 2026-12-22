@@ -252,7 +252,7 @@ struct MetricAcc {
     trace: Trace,
 }
 
-/// Recompute affected histories and return the number of facts replayed.
+/// Recompute affected histories and count replayed facts. A full replay counts all records, including corrections.
 pub fn advance(
     old: &crate::memory::Memory,
     k: &Knowledge,
