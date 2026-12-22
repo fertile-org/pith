@@ -279,3 +279,55 @@ fn measure(size: usize) {
         "first_lookup_us":first_us,"warm":times,"planner_user_bytes":planner_bytes})
     );
 }
+
+#[test]
+fn bounded_planner() {
+    let (_, mut k) = history(1000);
+    let id = entity_id(EntityKind::Item, "Review inventory 999");
+    k.entities.push(EntityRecord {
+        batch: BatchId::new("b_alias"),
+        status: Status::Confirmed,
+        at: t0() + secs(60000),
+        op: EntityOp::Alias {
+            id,
+            alias: "Kiểm kê cuối".into(),
+        },
+    });
+    let reg = Registry::from_knowledge(&k);
+    for (query, required) in [
+        ("Topup voucher", "Topup voucher UI"),
+        ("Kiểm kê cuối", "Review inventory 999"),
+    ] {
+        let req = ask::plan_request(query, &reg, t0().date_naive());
+        let v: serde_json::Value = serde_json::from_str(&req.user).unwrap();
+        let names = v["entities"].as_array().unwrap();
+        assert!(names.len() <= 64 && serde_json::to_vec(names).unwrap().len() <= 8192);
+        assert!(names.iter().any(|n| n.as_str() == Some(required)));
+        assert_eq!(v["question"], query);
+    }
+}
+
+#[test]
+fn planner_limits_encoded_bytes() {
+    let mut k = Knowledge::default();
+    for i in 0..40 {
+        let name = format!("Topup {} {i}", "ế\"".repeat(120));
+        k.entities.push(EntityRecord {
+            batch: BatchId::new("long"),
+            at: t0(),
+            status: Status::Confirmed,
+            op: EntityOp::Create {
+                id: entity_id(EntityKind::Item, &name),
+                kind: EntityKind::Item,
+                name,
+            },
+        });
+    }
+    let reg = Registry::from_knowledge(&k);
+    let request = || ask::plan_request("Topup", &reg, t0().date_naive()).user;
+    let first = request();
+    assert_eq!(first, request());
+    let v: serde_json::Value = serde_json::from_str(&first).unwrap();
+    assert!(!v["entities"].as_array().unwrap().is_empty());
+    assert!(serde_json::to_vec(&v["entities"]).unwrap().len() <= 8192);
+}

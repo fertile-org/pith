@@ -144,7 +144,7 @@ fn plan_schema() -> Value {
 }
 
 pub fn plan_request(question: &str, reg: &Registry, today: NaiveDate) -> JsonRequest {
-    let names: Vec<&str> = reg.all().map(|e| e.name.as_str()).collect();
+    let names = crate::memory::planner_names(reg, question);
     JsonRequest {
         system: include_str!("../prompts/plan.md").to_string(),
         user: json!({"question": question, "entities": names, "today": today.to_string()}).to_string(),

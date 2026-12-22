@@ -1,7 +1,7 @@
 use crate::{
     ask::{self, Bundle, QueryPlan},
     config::Config,
-    entities::Registry,
+    entities::{Entity, Registry},
     extract::{self, BatchContext},
     inbox::{self, Note},
     index::Index,
@@ -9,9 +9,13 @@ use crate::{
     records::Outcome,
     state::{self, State},
     store::{self, Knowledge},
+    text::fold,
 };
 use anyhow::Result;
-use std::collections::HashSet;
+use std::{
+    cmp::Reverse,
+    collections::{BTreeSet, HashSet},
+};
 
 pub struct Memory {
     pub notes: Vec<Note>,
@@ -49,4 +53,56 @@ impl Memory {
     pub fn retrieve(&self, idx: &Index, plan: &QueryPlan, budget: usize) -> Result<Bundle> {
         ask::try_retrieve(idx, &self.st, &self.reg, plan, &self.waiting(), budget)
     }
+}
+
+pub(crate) fn ranked<'a>(reg: &'a Registry, text: &str) -> Vec<&'a Entity> {
+    let q = fold(text);
+    let split = |c: char| !c.is_alphanumeric();
+    let words: BTreeSet<_> = q.split(split).filter(|s| s.chars().count() >= 2).collect();
+    let mut best = BTreeSet::new();
+    for e in reg.all() {
+        let score = std::iter::once(&e.name)
+            .chain(&e.aliases)
+            .map(|name| {
+                let n = fold(name);
+                let exact = extract::appears(&q, &n);
+                let overlap = n
+                    .split(split)
+                    .filter(|w| words.contains(*w))
+                    .collect::<BTreeSet<_>>()
+                    .len();
+                (exact, overlap)
+            })
+            .max()
+            .unwrap_or_default();
+        if score == (false, 0) {
+            continue;
+        }
+        best.insert((Reverse(score), &e.id));
+        if best.len() > 64 {
+            best.pop_last();
+        }
+    }
+    best.into_iter().filter_map(|(_, id)| reg.get(id)).collect()
+}
+
+pub(crate) fn planner_names<'a>(reg: &'a Registry, text: &str) -> Vec<&'a str> {
+    let small: Vec<_> = reg.all().take(65).map(|e| e.name.as_str()).collect();
+    if small.len() <= 64 && serde_json::to_vec(&small).unwrap().len() <= 8192 {
+        return small;
+    }
+    let mut names = Vec::new();
+    let mut used = 2;
+    for e in ranked(reg, text) {
+        let name = e.name.as_str();
+        if name.len() > 8190 || names.contains(&name) {
+            continue;
+        }
+        let cost = serde_json::to_vec(name).unwrap().len() + usize::from(!names.is_empty());
+        if used + cost <= 8192 {
+            names.push(name);
+            used += cost;
+        }
+    }
+    names
 }
