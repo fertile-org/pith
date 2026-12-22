@@ -73,6 +73,12 @@ pub fn rebuild(kb: &Kb, k: &Knowledge, notes: &[Note], state: &State) -> Result<
     refresh::apply(&tx, k, notes, state)?;
     tx.commit()?;
     drop(conn);
+    // Let SQLite roll back the old database before its journal can be
+    // mistaken for a rollback of the replacement at the same path.
+    if dest.with_file_name("index.sqlite-journal").try_exists()? {
+        let old = Connection::open(&dest)?;
+        old.query_row("PRAGMA user_version", [], |_| Ok(()))?;
+    }
     std::fs::rename(&p, &dest).with_context(|| format!("replacing {}", dest.display()))?;
     Ok(())
 }
@@ -133,6 +139,8 @@ pub(crate) enum NeedsRefresh {
     Legacy,
     #[error("stale index")]
     Stale,
+    #[error("index rollback required")]
+    Rollback,
 }
 
 impl Index {
@@ -145,7 +153,12 @@ impl Index {
         let expected = refresh::source(k, notes)?;
         let idx = Self::open(kb)?;
         idx.conn.execute_batch("BEGIN DEFERRED")?;
-        let version: i64 = idx.conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let version: i64 = match idx.conn.query_row("PRAGMA user_version", [], |r| r.get(0)) {
+            Err(e) if e.sqlite_error().is_some_and(|sql| {
+                sql.extended_code.get() == rusqlite::ffi::SQLITE_READONLY_ROLLBACK
+            }) => return Err(NeedsRefresh::Rollback.into()),
+            result => result?,
+        };
         if version == 0 {
             return Err(NeedsRefresh::Legacy.into());
         }

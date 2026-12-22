@@ -78,7 +78,7 @@ Run `cargo test --offline -p pith-core --release --test memory_baseline -- --exa
 
 ## Verification and reproduction
 
-272 tests passed excluding reruns. All three ignored probes ran in release mode and all 13 tests in the benchmark suite passed in each process. Offline replay passed 8/8. The app check, disposable upgrade and rollback, and recovery after a failed projection passed. Windows and Linux remain untested.
+274 tests passed excluding reruns. This includes two regressions added after benchmarking for recovery from interrupted SQLite transactions during checked reads and explicit rebuilds. All three ignored probes ran in release mode and all 13 tests in the benchmark suite passed in each process. Offline replay passed 8/8. The app check, disposable upgrade and rollback, and recovery after a failed projection passed. Windows and Linux remain untested.
 
 Repeat on AC power with competing workloads idle. Keep raw logs outside the repository.
 

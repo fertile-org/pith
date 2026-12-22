@@ -358,3 +358,56 @@ fn append_rejects_divergence_and_missing_checkpoint() {
         assert_eq!(projection(&kb), expected);
     }
 }
+
+// Restore the on-disk pair as if the writer died after spilling dirty pages.
+fn interrupt_refresh(kb: &Kb) {
+    let path = kb.pith_dir().join("index.sqlite");
+    let journal = kb.pith_dir().join("index.sqlite-journal");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode=DELETE;
+         PRAGMA cache_size=1;
+         PRAGMA cache_spill=ON;
+         BEGIN IMMEDIATE;
+         DELETE FROM checkpoint;
+         UPDATE notes SET text=zeroblob(131072);",
+    )
+    .unwrap();
+    let pages = std::fs::read(&path).unwrap();
+    let undo = std::fs::read(&journal).unwrap();
+    db.execute_batch("ROLLBACK").unwrap();
+    drop(db);
+    std::fs::write(path, pages).unwrap();
+    std::fs::write(journal, undo).unwrap();
+
+    let err = Index::open(kb).unwrap().search("login", 1).unwrap_err();
+    let sql = err.downcast_ref::<rusqlite::Error>().unwrap();
+    assert_eq!(
+        sql.sqlite_error().unwrap().extended_code.get(),
+        rusqlite::ffi::SQLITE_READONLY_ROLLBACK
+    );
+}
+
+#[test]
+fn consistent_recovers_hot_journal() {
+    let (_d, kb, notes) = filed_kb();
+    interrupt_refresh(&kb);
+    let (_, ix) = pith_core::memory::consistent(&kb).unwrap();
+    assert_eq!(
+        ix.note_text(notes[0].id.as_str()).unwrap().as_ref(),
+        Some(&notes[0].text)
+    );
+    assert!(!kb.pith_dir().join("index.sqlite-journal").exists());
+}
+
+#[test]
+fn rebuild_recovers_hot_journal_before_replacement() {
+    let (_d, kb, _) = filed_kb();
+    interrupt_refresh(&kb);
+    let new = add(&kb, "fresh projection", t0() + secs(700));
+    filer::rebuild(&kb).unwrap();
+    assert!(!kb.pith_dir().join("index.sqlite-journal").exists());
+    let m = Memory::shared(&kb).unwrap();
+    let ix = Index::checked(&kb, &m.k, &m.notes).unwrap();
+    assert_eq!(ix.note_text(new.id.as_str()).unwrap(), Some(new.text));
+}
