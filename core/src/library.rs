@@ -327,9 +327,6 @@ pub fn facts_for_entity(entity: &EntityId, reg: &Registry, state: &State) -> Vec
 
 /// Shared load used by the app bridge.
 pub fn load_world(kb: &Kb) -> Result<(Vec<Note>, Knowledge, Registry, State)> {
-    let notes = crate::inbox::read_all(kb)?;
-    let knowledge = crate::store::load(kb)?;
-    let registry = Registry::from_knowledge(&knowledge);
-    let computed = crate::state::compute(&knowledge, &notes, &registry);
-    Ok((notes, knowledge, registry, computed))
+    let crate::memory::Memory { notes, k, reg, st } = crate::memory::Memory::load(kb)?;
+    Ok((notes, k, reg, st))
 }

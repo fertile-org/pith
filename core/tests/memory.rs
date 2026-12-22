@@ -48,3 +48,16 @@ fn cross_device_waiting_is_visible_to_ask() {
         .iter()
         .any(|i| i.kind == "unfiled" && i.id == n.id.as_str()));
 }
+
+#[test]
+fn bridge_parity() {
+    let (_d, kb) = setup();
+    add(&kb, "A pending note", t0());
+    let m = Memory::load(&kb).unwrap();
+    let (notes, k, reg, st) = pith_core::library::load_world(&kb).unwrap();
+    assert_eq!((&notes, &k, &st), (&m.notes, &m.k, &m.st));
+    assert_eq!(
+        pith_core::questions::derive(&k, &reg, &st),
+        pith_core::questions::derive(&m.k, &m.reg, &m.st)
+    );
+}

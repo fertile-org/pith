@@ -398,10 +398,7 @@ struct World {
 }
 
 fn world(kb: &Kb) -> Result<World> {
-    let notes = inbox::read_all(kb)?;
-    let k = store::load(kb)?;
-    let reg = Registry::from_knowledge(&k);
-    let st = state::compute(&k, &notes, &reg);
+    let crate::memory::Memory { notes, k, reg, st } = crate::memory::Memory::load(kb)?;
     Ok(World { notes, k, reg, st })
 }
 

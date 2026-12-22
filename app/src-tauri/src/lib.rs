@@ -7,7 +7,6 @@ use coppice_connectors::probe::{self, ProbeEnv};
 use coppice_connectors::sign_in::{self, Readiness};
 use pith_core::ask::Answer;
 use pith_core::config::{Config, Provider};
-use pith_core::entities::Registry;
 use pith_core::ids::{BatchId, EntityId, FactId, NoteId};
 use pith_core::index::Hit;
 use pith_core::kb::Kb;
@@ -15,7 +14,7 @@ use pith_core::library::{
     self, EntityLists, EntityRow, FactLine, LedgerDay, NoteStatus,
 };
 use pith_core::records::Doubt;
-use pith_core::{filer, inbox, questions, state, store};
+use pith_core::{filer, inbox, questions, store};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -431,12 +430,9 @@ fn probe_connector(cfg: &Config) -> (ConnectorStatus, String) {
 }
 
 fn read_counts(kb: &Kb) -> Result<(usize, usize, usize)> {
-    let notes = inbox::read_all(kb)?;
-    let knowledge = store::load(kb)?;
+    let (notes, knowledge, registry, computed) = library::load_world(kb)?;
     let pending = filer::pending(kb, &knowledge, &notes);
     let failed = filer::failed_reasons(&knowledge, &pending);
-    let registry = Registry::from_knowledge(&knowledge);
-    let computed = state::compute(&knowledge, &notes, &registry);
     let open = questions::derive(&knowledge, &registry, &computed).len();
     Ok((pending.len(), failed.len(), open))
 }
@@ -633,10 +629,7 @@ async fn ask(state: State<'_, AppState>, question: String) -> Result<AskOut, Str
 async fn questions_list(state: State<'_, AppState>) -> Result<Vec<QuestionOut>, String> {
     let kb = open_kb(&state)?;
     block(move || {
-        let notes = inbox::read_all(&kb)?;
-        let knowledge = store::load(&kb)?;
-        let registry = Registry::from_knowledge(&knowledge);
-        let computed = state::compute(&knowledge, &notes, &registry);
+        let (_notes, knowledge, registry, computed) = library::load_world(&kb)?;
         let listed = questions::derive(&knowledge, &registry, &computed);
         let out = listed
             .into_iter()
@@ -760,10 +753,7 @@ async fn questions_answer(
 ) -> Result<BatchOut, String> {
     let kb = open_kb(&state)?;
     block(move || {
-        let notes = inbox::read_all(&kb)?;
-        let knowledge = store::load(&kb)?;
-        let registry = Registry::from_knowledge(&knowledge);
-        let computed = state::compute(&knowledge, &notes, &registry);
+        let (_notes, knowledge, registry, computed) = library::load_world(&kb)?;
         let listed = questions::derive(&knowledge, &registry, &computed);
         let question = listed
             .iter()
@@ -824,10 +814,7 @@ async fn undo_batch(state: State<'_, AppState>, batch_id: String) -> Result<Batc
 async fn batches_list(state: State<'_, AppState>) -> Result<Vec<BatchSummaryOut>, String> {
     let kb = open_kb(&state)?;
     block(move || {
-        let notes = inbox::read_all(&kb)?;
-        let knowledge = store::load(&kb)?;
-        let registry = Registry::from_knowledge(&knowledge);
-        let computed = state::compute(&knowledge, &notes, &registry);
+        let (notes, knowledge, registry, computed) = library::load_world(&kb)?;
         let listed = questions::list_batches(&knowledge, &notes, &registry, &computed);
         let out = listed
             .into_iter()

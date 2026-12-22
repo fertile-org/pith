@@ -6,11 +6,8 @@ use coppice_connectors::probe::{self, ProbeEnv};
 use coppice_connectors::sign_in::{self, Readiness};
 use pith_core::filer;
 use pith_core::inbox;
-use pith_core::entities::Registry;
 use pith_core::ids::{BatchId, FactId};
 use pith_core::questions;
-use pith_core::state;
-use pith_core::store;
 use std::time::Duration;
 use pith_core::kb::Kb;
 use std::io::{BufRead, Read};
@@ -106,8 +103,7 @@ fn open_kb(flag: Option<PathBuf>) -> Result<Kb> {
 }
 
 fn status(kb: &Kb) -> Result<()> {
-    let notes = inbox::read_all(kb)?;
-    let k = store::load(kb)?;
+    let (notes, k, reg, st) = pith_core::library::load_world(kb)?;
     let pending = filer::pending(kb, &k, &notes);
     println!("unfiled notes: {}", pending.len());
     let failed = filer::failed_reasons(&k, &pending);
@@ -119,8 +115,6 @@ fn status(kb: &Kb) -> Result<()> {
     for (note, why) in failed {
         println!("  {note}: {why}");
     }
-    let reg = Registry::from_knowledge(&k);
-    let st = state::compute(&k, &notes, &reg);
     println!("open questions: {}", questions::derive(&k, &reg, &st).len());
     // The connector the config selects, not a hardcoded one.
     let cfg = Config::load_from(&Config::path())?;
@@ -143,10 +137,7 @@ fn status(kb: &Kb) -> Result<()> {
 }
 
 fn run_questions(kb: &Kb, input: &mut dyn BufRead) -> Result<()> {
-    let notes = inbox::read_all(kb)?;
-    let k = store::load(kb)?;
-    let reg = Registry::from_knowledge(&k);
-    let st = state::compute(&k, &notes, &reg);
+    let (_notes, k, reg, st) = pith_core::library::load_world(kb)?;
     let qs = questions::derive(&k, &reg, &st);
     if qs.is_empty() {
         println!("no open questions");
