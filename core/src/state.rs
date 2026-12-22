@@ -325,7 +325,10 @@ pub fn advance(
             .into_iter()
             .chain(f.speaker.clone())
             .any(|e| old.reg.get(&e) != reg.get(&e));
-        if facts.get(id) != Some(f) || changed_entity || overwritten.contains(id) {
+        let changed_fact = facts.get(id).is_none_or(|new| {
+            new != f || new.body.metric_bits() != f.body.metric_bits()
+        });
+        if changed_fact || changed_entity || overwritten.contains(id) {
             dirty.insert(key(f, &old.reg));
             if let Some(new) = facts.get(id) {
                 dirty.insert(key(new, reg));

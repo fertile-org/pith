@@ -1,5 +1,4 @@
 use super::*;
-use crate::records::Record;
 use std::{
     path::PathBuf,
     sync::{Mutex, OnceLock},
@@ -10,23 +9,23 @@ struct Cache(Option<(PathBuf, Arc<Memory>)>);
 
 // Chrono equality ignores offsets. Local dates and the serialized index stamp depend on them.
 fn same_inputs(old: &Memory, notes: &[Note], k: &Knowledge) -> bool {
-    let offset = |r: &Record| match r {
-        Record::Fact(f) => *f.at.offset(),
-        Record::Correction(c) => *c.at.offset(),
-    };
-    old.k == *k
+    old.k.records.len() == k.records.len()
+        && old
+            .k
+            .records
+            .iter()
+            .zip(&k.records)
+            .all(|(a, b)| a.same_source(b))
+        && old.k.entities == k.entities
+        && old.k.filed == k.filed
+        && old.k.batch_ends == k.batch_ends
+        && old.k.warnings == k.warnings
         && old.notes == notes
         && old
             .notes
             .iter()
             .zip(notes)
             .all(|(a, b)| a.captured_at.offset() == b.captured_at.offset())
-        && old
-            .k
-            .records
-            .iter()
-            .map(offset)
-            .eq(k.records.iter().map(offset))
         && old
             .k
             .entities
@@ -88,5 +87,44 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &second));
         let other = c.observe(PathBuf::from("b"), vec![], Knowledge::default());
         assert!(!Arc::ptr_eq(&first, &other));
+    }
+
+    #[test]
+    fn signed_zero_refreshes_original_and_replacement_metrics() {
+        use serde_json::json;
+        for replacement in [false, true] {
+            let input = |value: f64| {
+                let mut k = Knowledge::default();
+                let at = "2026-12-12T10:00:00+07:00";
+                k.records.push(
+                    serde_json::from_value(json!({
+                        "kind":"fact","id":"f","note":"n","batch":"b","type":"metric",
+                        "name":"count","value": if replacement { 1.0 } else { value },
+                        "quote":"q","status":"confirmed","by":"t","at":at
+                    }))
+                    .unwrap(),
+                );
+                if replacement {
+                    k.records.push(
+                        serde_json::from_value(json!({
+                            "kind":"correction","id":"c","batch":"bc","op":"replace","fact":"f",
+                            "with":{"type":"metric","name":"count","value":value},
+                            "source":"owner","status":"confirmed","at":at
+                        }))
+                        .unwrap(),
+                    );
+                }
+                k
+            };
+            let mut c = Cache::default();
+            let old = c.observe("kb".into(), vec![], input(0.0));
+            let new = c.observe("kb".into(), vec![], input(-0.0));
+            assert!(!Arc::ptr_eq(&old, &new));
+            assert_eq!(old.st.metrics["count"].latest.0.to_bits(), 0.0f64.to_bits());
+            assert_eq!(
+                new.st.metrics["count"].latest.0.to_bits(),
+                (-0.0f64).to_bits()
+            );
+        }
     }
 }
