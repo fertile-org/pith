@@ -79,3 +79,66 @@ fn history(size: usize) -> (Vec<Note>, Knowledge) {
     }
     (notes, k)
 }
+
+#[test]
+fn bilingual_probe() {
+    let (dir, kb) = setup();
+    let (notes, k) = history(30);
+    let reg = Registry::from_knowledge(&k);
+    let st = state::compute(&k, &notes, &reg);
+    index::rebuild(&kb, &k, &notes, &st).unwrap();
+    let idx = Index::open(&kb).unwrap();
+    let mut total = (0, 0);
+    for (name, query, want, avoid) in cases() {
+        let mut input = notes.last().unwrap().clone();
+        input.id = NoteId::new("n_probe");
+        input.captured_at += secs(86400);
+        input.text = query.into();
+        let ctx = extract::gather(&k, &notes, &[input], &reg, &st, &Config::default());
+        let payload = extract::request(&ctx).user;
+        let visible = want.iter().filter(|&&i| payload.contains(&notes[i].text)).count();
+        let hits = lookup(&idx, &st, &reg, query);
+        let ids = |rows: &[usize]| rows.iter().map(|&i| notes[i].id.as_str()).collect::<Vec<_>>();
+        let ranked = hits.iter().map(String::as_str).collect::<Vec<_>>();
+        let (found, targets, distractors) = score(&ranked, &ids(&want), &ids(&avoid));
+        if name == "literal" {
+            let item = entity_id(EntityKind::Item, &notes[want[0]].text);
+            assert!(ctx.entities.iter().any(|entity| entity.id == item));
+            assert_eq!((found, targets, visible), (1, 1, 1));
+        }
+        total.0 += found;
+        total.1 += targets;
+        println!("{}", json!({"case":name,"filing_visible":visible,"filing_bytes":payload.len(),
+            "ask_found":found,"targets":targets,"distractors":distractors,"ranking":hits}));
+    }
+    assert_eq!(total.1, 8);
+    println!("{}", json!({"ask_hits":total.0,"ask_targets":total.1}));
+    drop(idx);
+    drop(dir);
+}
+
+fn cases() -> Vec<(&'static str, &'static str, Vec<usize>, Vec<usize>)> {
+    vec![
+        ("literal", "Topup voucher UI", vec![0], vec![2]),
+        ("topic", "Topup voucher", vec![0, 1], vec![2, 3]),
+        ("filing", "Topup voucher feature stopped by compliance", vec![0, 1], vec![2]),
+        ("mixed", "Voucher Topup bị chặn", vec![0, 1], vec![2]),
+        ("cross_language", "business trip expense approval", vec![4], vec![5]),
+    ]
+}
+
+fn lookup(idx: &Index, st: &state::State, reg: &Registry, query: &str) -> Vec<String> {
+    let plan = QueryPlan {
+        entities: vec![], types: vec![], from: None, to: None,
+        mode: Mode::Search, terms: vec![query.to_owned()],
+    };
+    let bundle = ask::try_retrieve(idx, st, reg, &plan, &[], 6000).unwrap();
+    bundle.items.into_iter().map(|row| {
+        if row.kind == "fact" {
+            st.facts[&FactId::new(row.id)].note.to_string()
+        } else {
+            assert_eq!(row.kind, "note");
+            row.id
+        }
+    }).collect()
+}
