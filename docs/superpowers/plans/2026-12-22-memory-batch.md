@@ -10,6 +10,25 @@
 
 ---
 
+## Handoff · 2026-12-23
+
+**Resume [Phase 2, task 2.5](2026-12-22-memory-relationships.md#resume-task-25)** on `feature/memory-relationships`. Last code commit `e8db28b`. The branch is local. No owner knowledge base was upgraded.
+
+| Work | State | Commit |
+|---|---|---|
+| Synthetic fixtures and frozen Phase 1 comparison | Complete for baseline use | `07b1623`, `04991bb` |
+| 2.1 Writer compatibility guard | Implemented and reviewed. Deployment pending | `a510b61` |
+| 2.2 Versioned assertion storage | Implemented and reviewed | `825b571` |
+| 2.3 Scoped relationships and SQLite schema 2 | Implemented and reviewed | `99559ec` |
+| 2.4 Conditional plans and historical reads | Implemented and reviewed | `65df0d5` |
+| 2.5 Grouped decisions | Only the suggestion predicate and its unit test exist | `e8db28b` |
+| 2.6 Memory controls, then Phases 3–5 | Pending in that order | No implementation |
+| Phases 6–7 | Outside the current execution request | Separate approvals required |
+
+Continue using fresh GPT-6.2-Sol medium implementers with spec review followed by quality review. To conserve the weekly allowance, run focused regressions for fixes and consolidate broad verification into one final run. The combined checks below remain outstanding on the completed implementation. Do not infer release readiness from the earlier green runs.
+
+Use `PITH_CONTROL_REV=04991bb` for the [frozen control](../reports/memory-evaluation.md#comparing-against-frozen-phase-1). The live tree now has a different product fingerprint. Extend `compare_modes` for Phase 2 onward and compare by dataset revision and query. The 400 held-out cases were rule-generated and sample-reviewed. Independent labeling and automatic identity precision remain unverified.
+
 ## Start here
 
 Base `566a304` on `feature/memory-foundation`. Read the [approved direction](../specs/2026-12-22-personal-memory-design.md), [Phase 0 model shortlist](2026-12-22-memory-baseline.md) and [Phase 1 measurements](../reports/2026-12-22-memory-foundation.md). One planning batch gives each phase its own implementation, release decision and rollback. No automatic rollout from one phase to the next.
@@ -43,7 +62,7 @@ Start with the synthetic Topup control, the Phase 1 comparison runner and 2.1. F
 
 **Files** Create `fixtures/memory/v1/topup.json`, `core/tests/common/personal.rs`, `core/tests/personal_eval.rs` and `docs/superpowers/reports/memory-evaluation.md`. Reuse `core/tests/common/mod.rs` setup, add, file and t0. Import the helper via `mod common;` and `pub mod personal;` in common. Leave `fixtures/public` untouched.
 
-- [ ] Commit this synthetic case as JSON. Map logical keys to actual IDs after filing. Generate one distinct inventory note and one completed unrelated item per gap position, in separate successful batches. Use the capture offset for every day boundary.
+- [x] Commit this synthetic case as JSON. Map logical keys to actual IDs after filing. Generate one distinct inventory note and one completed unrelated item per gap position, in separate successful batches. Use the capture offset for every day boundary.
 
 ```json
 {
@@ -70,9 +89,9 @@ Start with the synthetic Topup control, the Phase 1 comparison runner and 2.1. F
 }
 ```
 
-- [ ] Generate two same-title items with distinct stable IDs and project references through the store fixture. Do not let a global slug collapse the negative control. Seed Dec 12 history, Dec 13 gap at one-minute intervals, then file the update. Use deterministic canned replies and an injected clock. Test recovery on Dec 23, Jan 1 and Jan 2, and an explicit resumed event Jan 3. The Jan 1 plan never backfills an actual date.
+- [x] Generate two same-title items with distinct stable IDs and project references through the store fixture. Do not let a global slug collapse the negative control. Seed Dec 12 history, Dec 13 gap at one-minute intervals, then file the update. Use deterministic canned replies and an injected clock. Test recovery on Dec 23, Jan 1 and Jan 2, and an explicit resumed event Jan 3. The Jan 1 plan never backfills an actual date.
 - [ ] Before tuning, create `fixtures/memory/v1/dev.jsonl` and `held_out.jsonl` using the same shape plus `family`, `language`, `intent`, `automatic_target` (nullable), `expected_questions`, `active_sources` and `forbidden_sources`. Freeze by Git revision in the evaluation report. Split by project and paraphrase family. Keep Topup in development. Proposed minimum per intent is 40 development and 200 independently labeled held-out requests, balanced across English, Vietnamese, mixed and translated queries. Include at least 100 resolvable cases per intent and adversarial no-match, scoped homonyms, concurrent owners, pasted instructions, stale citations and hostile text. Have a second review check labels before scoring. Never train or tune against the held-out cases.
-- [ ] Add this scoring primitive in `core/tests/personal_eval.rs`. Run `cargo test -p pith-core --test personal_eval distinct_five` first with the test alone (missing function), then with the helper (one pass).
+- [x] Add this scoring primitive in `core/tests/personal_eval.rs`. Run `cargo test -p pith-core --test personal_eval distinct_five` first with the test alone (missing function), then with the helper (one pass).
 
 ```rust
 fn hits(got: &[&str], want: &[&str]) -> usize {
@@ -88,7 +107,7 @@ fn distinct_five() {
 ```
 
 - [ ] Record raw numerator and denominator per language, intent and ambiguity class. Measure recall as total distinct correct targets at five divided by total gold targets. Separately count false positives on empty gold. Precision is correct automatic identities divided by attempted automatic identities. Count abstentions, coverage, unnecessary questions, repeated settled questions, unsupported merges, stale claims, contradictory evidence lost, tool calls and prompt tokens. Missing predictions score as misses. No automatic decisions means unmeasured precision. With fewer than 100 decisions per intent keep any expanded automation experimental. Report sample uncertainty and all failures.
-- [ ] Create ignored test `compare_modes` in `core/tests/personal_eval.rs`. Feed the same ordered requests to each available mode on the same snapshot. Start with frozen Phase 1 and Phase 2, then add semantic only, fused, fused + graph, JSON rounds and summaries. Produce one JSON line per query with mode, dataset revision, latency, result IDs, citations, budget usage and scores. Keep synthetic raw logs in a temporary folder. Never emit real owner quotes. Record unavailable modes as unavailable. Run the baseline before modifying retrieval. Commit `Freeze bilingual memory evaluation and Topup acceptance cases`.
+- [x] Create ignored test `compare_modes` in `core/tests/personal_eval.rs`. Feed the same ordered requests to each available mode on the same snapshot. Start with frozen Phase 1 and Phase 2, then add semantic only, fused, fused + graph, JSON rounds and summaries. Produce one JSON line per query with mode, dataset revision, latency, result IDs, citations, budget usage and scores. Keep synthetic raw logs in a temporary folder. Never emit real owner quotes. Record unavailable modes as unavailable. Run the baseline before modifying retrieval. Commit `Freeze bilingual memory evaluation and Topup acceptance cases`.
 
 ## Execution discipline and release gates
 

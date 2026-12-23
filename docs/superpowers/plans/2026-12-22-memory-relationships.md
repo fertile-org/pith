@@ -1,6 +1,6 @@
 # Phase 2 · Relationships, time and owner feedback Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Goal:** Recognize prior work without merging a feature into its tasks, and make every interpretation inspectable and reversible.
 
@@ -12,6 +12,16 @@
 
 [Batch, shared gates and rollback](2026-12-22-memory-batch.md) · [Design](../specs/2026-12-22-personal-memory-design.md)
 
+## Resume task 2.5
+
+**Checkpoint `e8db28b` · 2026-12-23.** Tasks 2.1–2.4 passed spec and quality review. The earlier guard deployment and the final combined test run are still open. The checkpoint added only `feedback::suggest`, its module export and the passing `decision_scope` unit test. No production caller uses it yet. Start at the first unchecked implementation step under 2.5 and review the whole task including the checkpoint.
+
+1. Add a failing integration case in `core/tests/relationships.rs` using the format-2 Topup history and real filing path. Expect one grouped parent question, two completed children, no Gift candidate and a blocked feature with a conditional restart. Preserve the format-1 control in `core/tests/personal_eval.rs`.
+2. Connect proposals to `feedback::suggest` and extend `relationships::active_assertions` for causal decisions. Keep confirmed and provisional links separate. Quarantine cyclic decision dependencies from sync. Exercise subset selection, rejection without repeat, new independent support, stale previews, forget, exclusion and undo.
+3. Carry the decision and identity-impact preview APIs into 2.6. The existing graph supports reversible merges. The owner-facing preview remains pending. Run the focused tests listed under 2.5, then both reviews.
+
+**Migration constraints.** SQLite schema 2 is derived. It does not authorize format-2 history writes. Keep activation opt-in and test only on disposable KBs. After all writing devices have the guard and the owner acknowledges the upgrade, acquire `filer::write_lock` then `inbox.lock` across publication of `facts/FORMAT`. Atomic memory log publication requires `.pith` and `facts` on the same filesystem. Use fresh batch IDs after interrupted writes.
+
 ## File map and order
 
 Run the batch fixture and score Phase 1 first. Use `core/src/knowledge_format.rs` for write compatibility, `core/src/assertions.rs` for wire records, `core/src/relationships.rs` for the graph, `core/src/temporal.rs` for event interpretation and `core/src/feedback.rs` for owner decisions. Register these in `core/src/lib.rs`. Integration tests share `core/tests/relationships.rs`. The desktop reads the same decisions as Questions and Changes.
@@ -20,7 +30,7 @@ Run the batch fixture and score Phase 1 first. Use `core/src/knowledge_format.rs
 
 **Files** `core/src/knowledge_format.rs` · `core/src/lib.rs`, `core/src/kb.rs`, `core/src/inbox.rs`, `core/src/store.rs`, `core/src/filer.rs`, `core/src/git.rs` · `core/tests/relationships.rs`
 
-- [ ] Add this unit test beside the new function. Run `cargo test -p pith-core --lib format_guard_refuses_future` and expect an unresolved function.
+- [x] Add this unit test beside the new function. Run `cargo test -p pith-core --lib format_guard_refuses_future` and expect an unresolved function.
 
 ```rust
 #[test]
@@ -32,7 +42,7 @@ fn format_guard_refuses_future() {
 }
 ```
 
-- [ ] Add the following implementation and use it in the path described below.
+- [x] Add the following implementation and use it in the path described below.
 
 ```rust
 fn writable(marker: Option<&str>, supported: u32) -> bool {
@@ -43,7 +53,7 @@ fn writable(marker: Option<&str>, supported: u32) -> bool {
 }
 ```
 
-- [ ] Before changing the open or write paths, add this integration test in `core/tests/relationships.rs`. Run `cargo test -p pith-core --test relationships stale_writer`. On `566a304` it fails at `Kb::open(&kb.root).is_err()` because the current reader accepts format 999. After the guard all three refused operations must leave the disposable inbox and facts unchanged.
+- [x] Before changing the open or write paths, add this integration test in `core/tests/relationships.rs`. Run `cargo test -p pith-core --test relationships stale_writer`. On `566a304` it fails at `Kb::open(&kb.root).is_err()` because the current reader accepts format 999. After the guard all three refused operations must leave the disposable inbox and facts unchanged.
 Use a newly initialized disposable KB for this test only. The synthetic marker is removed to let the test read and compare the original legacy history.
 
 ```rust
@@ -65,17 +75,17 @@ fn stale_writer() {
 }
 ```
 
-- [ ] Read `facts/FORMAT` at open and immediately before every append, capture, rebuild and commit. Treat only NotFound as legacy. Propagate access errors. First release supports 1 and refuses newer versions with an upgrade message. Test a stale open handle after another device writes 2. Compare source hashes and verify zero writes.
+- [x] Read `facts/FORMAT` at open and immediately before every append, capture, rebuild and commit. Treat only NotFound as legacy. Propagate access errors. First release supports 1 and refuses newer versions with an upgrade message. Test a stale open handle after another device writes 2. Compare source hashes and verify zero writes.
 
 - [ ] Ship this guard to all writing devices before activation. `566a304` ignores unknown files and cannot be made to refuse a write remotely. Require an explicit all-devices upgrade acknowledgment. Keep legacy mode if any writer is unguarded. Test with a guard-only binary. Keep `facts/FORMAT` in the Git path already staged by `git::commit`. Activate 2 under `filer::write_lock` only after task 2.6, using synced temporary file and atomic rename. Never remove the marker to downgrade.
 
-- [ ] Run `cargo test -p pith-core --lib format_guard_refuses_future` and `cargo test -p pith-core --test relationships`. Require the named unit test and all integration cases to pass. Commit `Guard KB writers against unsupported formats`.
+- [x] Run `cargo test -p pith-core --lib format_guard_refuses_future` and `cargo test -p pith-core --test relationships`. Require the named unit test and all integration cases to pass. Commit `Guard KB writers against unsupported formats`.
 
 ### 2.2 · Persist assertions with provenance
 
 **Files** `core/src/assertions.rs` · `core/src/store.rs`, `core/src/records.rs`, `core/src/index/refresh.rs`, `core/src/memory/cache.rs`, `core/src/state.rs`, `core/tests/store.rs` · `core/tests/relationships.rs`
 
-- [ ] Add this unit test beside the new function. Run `cargo test -p pith-core --lib only_winning_evidence` and expect an unresolved function.
+- [x] Add this unit test beside the new function. Run `cargo test -p pith-core --lib only_winning_evidence` and expect an unresolved function.
 
 ```rust
 #[test]
@@ -87,7 +97,7 @@ fn only_winning_evidence() {
 }
 ```
 
-- [ ] Add the following implementation and use it in the path described below.
+- [x] Add the following implementation and use it in the path described below.
 
 ```rust
 fn eligible(complete: bool, winning_extraction: Option<bool>) -> bool {
@@ -95,24 +105,24 @@ fn eligible(complete: bool, winning_extraction: Option<bool>) -> bool {
 }
 ```
 
-- [ ] Define a serde tagged `Assertion` envelope. Use existing ID newtypes for note, entity and batch references. Add `id_type!(AssertionId);` and `new_assertion_id` with the same random suffix as `new_fact_id` and prefix `a_` in `core/src/ids.rs`. Use `chrono::DateTime<chrono::FixedOffset>`, `Status`, `When` and offset-preserving timestamps. This is the serialized contract for a proposed edge. Require matching device directory, version, batch and endpoint types.
+- [x] Define a serde tagged `Assertion` envelope. Use existing ID newtypes for note, entity and batch references. Add `id_type!(AssertionId);` and `new_assertion_id` with the same random suffix as `new_fact_id` and prefix `a_` in `core/src/ids.rs`. Use `chrono::DateTime<chrono::FixedOffset>`, `Status`, `When` and offset-preserving timestamps. This is the serialized contract for a proposed edge. Require matching device directory, version, batch and endpoint types.
 
 ```json
 {"v":2,"id":"a_ui","device":"d_a","batch":"b_a","at":"2026-12-22T10:00:00+07:00","origin":"inference","status":"unconfirmed","project":"project/topup","from":"item/ui","kind":"part_of","to":"item/voucher","valid_from":"2026-12-22","valid_until":null,"sources":[{"note":"n_ui","fact":"f_ui","quote":"Voucher UI"},{"note":"n_update","fact":"f_stop","quote":"voucher feature"}],"depends_on":[],"replaces":[]}
 ```
 
-- [ ] Use a flattened enum tagged `kind`. Support `part_of`, `related_to`, `depends_on` and `blocked_by` with entity endpoints. Use a separate `supersedes` payload for assertion IDs. Add `event` with fact reference, role, basis, `When`, condition and reason. Add `alias`, `subtype` and `preference` with subject and value. Add `decision` with action, target assertion IDs, predecessor heads and optional scope exclusion. Owner reversals target decision IDs. Store a source note plus its verbatim span for non-owner claims. A decision may rely on explicit owner provenance and referenced targets. Keep model proposals unable to manufacture owner fields. Test serde round trips for every variant.
+- [x] Use a flattened enum tagged `kind`. Support `part_of`, `related_to`, `depends_on` and `blocked_by` with entity endpoints. Use a separate `supersedes` payload for assertion IDs. Add `event` with fact reference, role, basis, `When`, condition and reason. Add `alias`, `subtype` and `preference` with subject and value. Add `decision` with action, target assertion IDs, predecessor heads and optional scope exclusion. Owner reversals target decision IDs. Store a source note plus its verbatim span for non-owner claims. A decision may rely on explicit owner provenance and referenced targets. Keep model proposals unable to manufacture owner fields. Test serde round trips for every variant.
 
-- [ ] Store `facts/<device>/memory.jsonl` with `append_lines` before the same FiledEntry end marker. Extend `write_batch` with a slice and preserve `append_batch` as an empty-slice wrapper. Add `Knowledge.assertions`. Record owner decisions in separate completed batches. For extractions require the generating note's winning batch, and independently validate all other supports. Never count a duplicate, summary or second extraction as another source. Deduplicate identical IDs. Treat unequal payloads under one ID as conflicts. Fail closed on unknown completed record versions and corrupted assertion history. Preserve legacy malformed-line warnings.
-- [ ] Include sorted assertions in source digests, cache equivalence and the direct append guard. Compare serialized offsets as well as instants. Disable narrow append on changed assertions. Test missing marker, failed filing, late device winner, same-ID rewrite and alias change. Rebuild from complete records and compare effective IDs with incremental results.
+- [x] Store `facts/<device>/memory.jsonl` with `append_lines` before the same FiledEntry end marker. Extend `write_batch` with a slice and preserve `append_batch` as an empty-slice wrapper. Add `Knowledge.assertions`. Record owner decisions in separate completed batches. For extractions require the generating note's winning batch, and independently validate all other supports. Never count a duplicate, summary or second extraction as another source. Deduplicate identical IDs. Treat unequal payloads under one ID as conflicts. Fail closed on unknown completed record versions and corrupted assertion history. Preserve legacy malformed-line warnings.
+- [x] Include sorted assertions in source digests, cache equivalence and the direct append guard. Compare serialized offsets as well as instants. Disable narrow append on changed assertions. Test missing marker, failed filing, late device winner, same-ID rewrite and alias change. Rebuild from complete records and compare effective IDs with incremental results.
 
-- [ ] Run `cargo test -p pith-core --lib only_winning_evidence` and `cargo test -p pith-core --test relationships`. Require the named unit test and all integration cases to pass. Commit `Persist versioned memory assertions in completed batches`.
+- [x] Run `cargo test -p pith-core --lib only_winning_evidence` and `cargo test -p pith-core --test relationships`. Require the named unit test and all integration cases to pass. Commit `Persist versioned memory assertions in completed batches`.
 
 ### 2.3 · Build a scoped graph
 
 **Files** `core/src/relationships.rs` · `core/src/entities.rs`, `core/src/state.rs`, `core/src/memory.rs`, `core/src/index.rs`, `core/src/index/refresh.rs`, `core/src/views.rs`, `core/tests/index_views.rs` · `core/tests/relationships.rs`
 
-- [ ] Add this unit test beside the new function. Run `cargo test -p pith-core --lib parent_cycle` and expect an unresolved function.
+- [x] Add this unit test beside the new function. Run `cargo test -p pith-core --lib parent_cycle` and expect an unresolved function.
 
 ```rust
 #[test]
@@ -124,7 +134,7 @@ fn parent_cycle() {
 }
 ```
 
-- [ ] Add the following implementation and use it in the path described below.
+- [x] Add the following implementation and use it in the path described below.
 
 ```rust
 fn can_parent<'a>(child: &'a str, parent: &'a str, edges: &[(&'a str,&'a str)]) -> bool {
@@ -140,17 +150,17 @@ fn can_parent<'a>(child: &'a str, parent: &'a str, edges: &[(&'a str,&'a str)]) 
 }
 ```
 
-- [ ] Resolve active owner corrections and canonicalize merged endpoints before checking reachability. Validate all selected edges together. For sync-created cycles quarantine all participating edges and show one conflict. Traverse active intervals only. Keep provisional links visible but outside confirmed rollups. No parent status inheritance.
-- [ ] Normalize `related_to` as a sorted pair. Keep `depends_on` and `blocked_by` directional with optional end times. Preserve a textual quoted blocker when no entity exists. `supersedes` points to prior assertion IDs. Route `same_as` exclusively through previewed reversible `MergeEntity`. Scope aliases by project and kind, require unique confirmed identity or explicit ID, and keep same-title items distinct. Use stable disambiguated IDs on creation. Store feature/task subtype as optional metadata.
-- [ ] Add derived `edges(assertion_id TEXT PRIMARY KEY,src TEXT,dst TEXT,kind TEXT,project TEXT,confirmed INTEGER)` plus forward and reverse indexes to SQLite schema 2. Rebuild known v0/v1 in `Index::checked` and `refresh_locked` through the leased migration path. Update `append_locked` version check. Preserve unknown versions. Use one transaction with existing manifest and checkpoint for full and changed edge rows. Keep unaffected edge entries intact on partial fact updates. Test v1 migration, undo, graph parity and interruption. Render confirmed and inferred links separately in Markdown.
+- [x] Resolve active owner corrections and canonicalize merged endpoints before checking reachability. Validate all selected edges together. For sync-created cycles quarantine all participating edges and show one conflict. Traverse active intervals only. Keep provisional links visible but outside confirmed rollups. No parent status inheritance.
+- [x] Normalize `related_to` as a sorted pair. Keep `depends_on` and `blocked_by` directional with optional end times. Preserve a textual quoted blocker when no entity exists. `supersedes` points to prior assertion IDs. Route `same_as` exclusively through previewed reversible `MergeEntity`. Scope aliases by project and kind, require unique confirmed identity or explicit ID, and keep same-title items distinct. Use stable disambiguated IDs on creation. Store feature/task subtype as optional metadata.
+- [x] Add derived `edges(assertion_id TEXT PRIMARY KEY,src TEXT,dst TEXT,kind TEXT,project TEXT,confirmed INTEGER)` plus forward and reverse indexes to SQLite schema 2. Rebuild known v0/v1 in `Index::checked` and `refresh_locked` through the leased migration path. Update `append_locked` version check. Preserve unknown versions. Use one transaction with existing manifest and checkpoint for full and changed edge rows. Keep unaffected edge entries intact on partial fact updates. Test v1 migration, undo, graph parity and interruption. Render confirmed and inferred links separately in Markdown.
 
-- [ ] Run `cargo test -p pith-core --lib parent_cycle` and `cargo test -p pith-core --test relationships`. Require the named unit test and all integration cases to pass. Commit `Derive scoped relationships without conflating identity`.
+- [x] Run `cargo test -p pith-core --lib parent_cycle` and `cargo test -p pith-core --test relationships`. Require the named unit test and all integration cases to pass. Commit `Derive scoped relationships without conflating identity`.
 
 ### 2.4 · Separate observations from plans
 
 **Files** `core/src/temporal.rs` · `core/src/dates.rs`, `core/src/extract.rs`, `core/src/validate.rs`, `core/src/filer.rs`, `core/src/ask.rs`, `core/src/questions.rs`, `core/tests/dates.rs` · `core/tests/relationships.rs`
 
-- [ ] Add this unit test beside the new function. Run `cargo test -p pith-core --lib a_plan_does_not_restart` and expect an unresolved function.
+- [x] Add this unit test beside the new function. Run `cargo test -p pith-core --lib a_plan_does_not_restart` and expect an unresolved function.
 
 ```rust
 #[test]
@@ -161,7 +171,7 @@ fn a_plan_does_not_restart() {
 }
 ```
 
-- [ ] Add the following implementation and use it in the path described below.
+- [x] Add the following implementation and use it in the path described below.
 
 ```rust
 fn observed(scheduled: bool, conditional: bool) -> bool {
@@ -169,17 +179,17 @@ fn observed(scheduled: bool, conditional: bool) -> bool {
 }
 ```
 
-- [ ] Extend the v2 extraction schema and validator with clause-local verbatim spans, event role, effective `When`, basis (explicit, relative, capture_inferred or unknown), condition and reason. Require dates and reasons to occur in their own quoted clause. Validate against `dates::explicit_dates` and `resolve_relative` with the capture offset. Ambiguous numeric dates require review. Missing observed dates may use labeled capture inference. Never reuse a future clause's date for current status.
-- [ ] In the Topup case emit one blocked parent status fact and attach its reason. Store a separate planned restart assertion with Jan 1 and “after unblock”. Only observed events can set actual status. Explicit deadlines stay Due. Keep old due facts and dropped facts untouched. In Questions suppress a date prompt solely caused by the other clause. Preserve real date conflicts. Exercise English and Vietnamese, missing dates, a date range and Jan 3 actual restart.
-- [ ] Add `known_at` and `effective_on` to the history query. Cut off complete batches by recorded time before resolving winners and corrections, then apply effective dates and valid intervals. Preserve both the Dec 22 understanding and the later corrected one. Keep precision of ranges and mark unknown effective time. Cite original quotes in Ask.
+- [x] Extend the v2 extraction schema and validator with clause-local verbatim spans, event role, effective `When`, basis (explicit, relative, capture_inferred or unknown), condition and reason. Require dates and reasons to occur in their own quoted clause. Validate against `dates::explicit_dates` and `resolve_relative` with the capture offset. Ambiguous numeric dates require review. Missing observed dates may use labeled capture inference. Never reuse a future clause's date for current status.
+- [x] In the Topup case emit one blocked parent status fact and attach its reason. Store a separate planned restart assertion with Jan 1 and “after unblock”. Only observed events can set actual status. Explicit deadlines stay Due. Keep old due facts and dropped facts untouched. In Questions suppress a date prompt solely caused by the other clause. Preserve real date conflicts. Exercise English and Vietnamese, missing dates, a date range and Jan 3 actual restart.
+- [x] Add `known_at` and `effective_on` to the history query. Cut off complete batches by recorded time before resolving winners and corrections, then apply effective dates and valid intervals. Preserve both the Dec 22 understanding and the later corrected one. Keep precision of ranges and mark unknown effective time. Cite original quotes in Ask.
 
-- [ ] Run `cargo test -p pith-core --lib a_plan_does_not_restart` and `cargo test -p pith-core --test relationships`. Require the named unit test and all integration cases to pass. Commit `Keep conditional restarts separate from observed status and deadlines`.
+- [x] Run `cargo test -p pith-core --lib a_plan_does_not_restart` and `cargo test -p pith-core --test relationships`. Require the named unit test and all integration cases to pass. Commit `Keep conditional restarts separate from observed status and deadlines`.
 
 ### 2.5 · Resolve one grouped question and retain exclusions
 
 **Files** `core/src/feedback.rs` · `core/src/questions.rs`, `core/src/conflicts.rs`, `core/src/extract.rs`, `core/src/filer.rs`, `core/src/memory.rs`, `core/tests/questions.rs` · `core/tests/relationships.rs`
 
-- [ ] Add this unit test beside the new function. Run `cargo test -p pith-core --lib decision_scope` and expect an unresolved function.
+- [x] Add this unit test beside the new function. The checkpoint passed `cargo test -p pith-core --lib decision_scope`.
 
 ```rust
 #[test]
@@ -190,7 +200,7 @@ fn decision_scope() {
 }
 ```
 
-- [ ] Add the following implementation and use it in the path described below.
+- [x] Add the suggestion predicate. Wiring it into filing remains in the next step.
 
 ```rust
 fn suggest(excluded: bool, settled: bool, independent_new_support: bool) -> bool {
