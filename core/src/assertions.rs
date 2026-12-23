@@ -63,6 +63,17 @@ pub enum EdgeKind {
     BlockedBy,
 }
 
+impl EdgeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PartOf => "part_of",
+            Self::RelatedTo => "related_to",
+            Self::DependsOn => "depends_on",
+            Self::BlockedBy => "blocked_by",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScopeExclusion {
@@ -239,7 +250,9 @@ impl Assertion {
                         Some(to) => is_entity(to),
                         None => reason
                             .as_ref()
-                            .is_some_and(|reason| !reason.trim().is_empty()),
+                            .is_some_and(|reason| !reason.trim().is_empty()
+                                && (self.origin == AssertionOrigin::Owner
+                                    || self.sources.iter().any(|source| source.quote.contains(reason)))),
                     }
             }
             Supersedes { from, to } => is_assertion_id(from) && is_assertion_id(to),

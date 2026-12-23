@@ -7,6 +7,7 @@ pub mod text;
 pub mod inbox;
 pub mod entities;
 pub mod records;
+pub mod relationships;
 pub mod assertions;
 pub mod store;
 pub mod dates;

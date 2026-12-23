@@ -1,12 +1,15 @@
 //! Entity records, the registry built from them, and name resolution.
 
-use crate::ids::{BatchId, EntityId};
+use crate::ids::{BatchId, EntityId, NoteId};
+use crate::assertions::AssertionBody;
 use crate::records::{effective_corrections, Correction, CorrectionOp, Record, Status};
+use crate::relationships::{active_assertions, projection_day};
+use crate::state::ItemState;
 use crate::store::Knowledge;
 use crate::text::fold;
 use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use unicode_normalization::UnicodeNormalization;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +68,9 @@ pub struct Registry {
     entities: BTreeMap<EntityId, Entity>,
     created: HashMap<EntityId, DateTime<FixedOffset>>,
     redirect: HashMap<EntityId, EntityId>,
+    scoped_aliases: BTreeMap<(Option<EntityId>, EntityId), BTreeSet<String>>,
+    subtypes: BTreeMap<(Option<EntityId>, EntityId), String>,
+    scoped_identity: bool,
 }
 
 impl Registry {
@@ -120,7 +126,29 @@ impl Registry {
                 _ => None,
             })
             .collect();
-        Registry::build(&k.entities, &effective_corrections(&corrections))
+        let mut reg = Registry::build(&k.entities, &effective_corrections(&corrections));
+        reg.scoped_identity = k.scoped_identity;
+        let mut assertions = active_assertions(&k.assertions, projection_day(k));
+        assertions.sort_by_key(|(a, _)| (a.at, &a.id));
+        for (a, confirmed) in assertions {
+            let project = a.project.as_ref().map(|project| reg.canon(project));
+            match &a.body {
+                AssertionBody::Alias { subject, value } if confirmed => {
+                    let id = reg.canon(subject);
+                    if reg.entities.contains_key(&id) {
+                        reg.scoped_aliases.entry((project, id)).or_default().insert(crate::text::nfc(value));
+                    }
+                }
+                AssertionBody::Subtype { subject, value } if confirmed => {
+                    let id = reg.canon(subject);
+                    if reg.entities.get(&id).is_some_and(|e| e.kind == EntityKind::Item) {
+                        reg.subtypes.insert((project, id), value.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        reg
     }
 
     /// Apply merges and entity corrections on top of what is already here, in order.
@@ -132,7 +160,13 @@ impl Registry {
 
     fn apply_one(&mut self, c: &Correction) {
         match &c.op {
-            CorrectionOp::MergeEntity { from, into } => self.merge(from, into),
+            CorrectionOp::MergeEntity { from, into }
+                if c.source == crate::records::CorrectionSource::Owner && c.status == Status::Confirmed =>
+            {
+                if matches!((self.get(from), self.get(into)), (Some(a), Some(b)) if a.kind == b.kind) {
+                    self.merge(from, into);
+                }
+            }
             CorrectionOp::ConfirmEntity { entity } => {
                 let id = self.canon(entity);
                 if let Some(e) = self.entities.get_mut(&id) {
@@ -187,7 +221,7 @@ impl Registry {
         self.created.insert(id.clone(), at);
     }
 
-    fn canon(&self, id: &EntityId) -> EntityId {
+    pub(crate) fn canon(&self, id: &EntityId) -> EntityId {
         let mut cur = id.clone();
         for _ in 0..=self.redirect.len() {
             match self.redirect.get(&cur) {
@@ -234,6 +268,74 @@ impl Registry {
         self.entities.values()
     }
 
+    pub(crate) fn uses_scoped_identity(&self) -> bool {
+        self.scoped_identity
+    }
+
+    /// Confirmed assertion aliases for this entity and project.
+    pub fn scoped_aliases(&self, project: Option<&EntityId>, id: &EntityId) -> impl Iterator<Item = &str> {
+        let key = (project.map(|p| self.canon(p)), self.canon(id));
+        self.scoped_aliases.get(&key).into_iter().flatten().map(String::as_str)
+    }
+
+    pub fn subtype(&self, project: Option<&EntityId>, id: &EntityId) -> Option<&str> {
+        let subject = self.canon(id);
+        self.subtypes.get(&(project.map(|p| self.canon(p)), subject.clone()))
+            .or_else(|| self.subtypes.get(&(None, subject)))
+            .map(String::as_str)
+    }
+
+    /// A direct ID can resolve without name matching. Name resolution uses the
+    /// subject's kind and project and requires a unique, confirmed exact match.
+    pub fn resolve_scoped(
+        &self,
+        kind: EntityKind,
+        name: &str,
+        project: Option<&EntityId>,
+        items: &BTreeMap<EntityId, ItemState>,
+    ) -> Resolution {
+        if let Some(e) = self.get(&EntityId::new(name)).filter(|e| e.kind == kind) {
+            return Resolution::Known(e.id.clone());
+        }
+        let project = project.map(|p| self.canon(p));
+        let q = fold(name);
+        let mut exact = Vec::new();
+        let mut candidates = Vec::new();
+        for e in self.entities.values().filter(|e| e.kind == kind) {
+            let in_scope = kind != EntityKind::Item
+                || items.get(&e.id).and_then(|item| item.project.as_ref()) == project.as_ref();
+            let names = std::iter::once(e.name.as_str()).chain(e.aliases.iter().map(String::as_str))
+                .filter(|_| in_scope)
+                .chain(self.scoped_aliases(project.as_ref(), &e.id));
+            let mut matched = false;
+            let mut similar_name = false;
+            for n in names {
+                let value = fold(n);
+                matched |= q == value;
+                similar_name |= similar(&q, &value);
+            }
+            if matched {
+                exact.push(e);
+            } else if similar_name {
+                candidates.push(e);
+            }
+        }
+        if exact.len() == 1 && exact[0].confirmed {
+            return Resolution::Known(exact[0].id.clone());
+        }
+        candidates.extend(exact);
+        self.ambiguous_or_new(candidates, kind, name)
+    }
+
+    /// The capture ID makes same-title items distinct across notes and devices.
+    pub(crate) fn captured_entity_id(
+        kind: EntityKind, name: &str, note: &NoteId, project: Option<&EntityId>,
+    ) -> EntityId {
+        let base = entity_id(kind, name);
+        let scope = project.map_or("", EntityId::as_str);
+        EntityId::new(format!("{base}~{note}~{scope}"))
+    }
+
     pub fn resolve(&self, kind: EntityKind, name: &str) -> Resolution {
         let q = fold(name);
         let mut exact = Vec::new();
@@ -250,6 +352,10 @@ impl Registry {
             return Resolution::Known(exact[0].id.clone());
         }
         candidates.extend(exact);
+        self.ambiguous_or_new(candidates, kind, name)
+    }
+
+    fn ambiguous_or_new(&self, candidates: Vec<&Entity>, kind: EntityKind, name: &str) -> Resolution {
         if candidates.is_empty() {
             return Resolution::New(entity_id(kind, name));
         }

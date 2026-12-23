@@ -12,7 +12,7 @@ pub(super) fn source(k: &Knowledge, notes: &[Note]) -> Result<Vec<u8>> {
     let mut h = Sha256::new();
     serde_json::to_writer(
         &mut h,
-        &(1u32, &k.records, &k.entities, &k.filed, &k.batch_ends),
+        &(VERSION, k.scoped_identity, &k.records, &k.entities, &k.filed, &k.batch_ends),
     )?;
     if !k.assertions.is_empty() {
         let mut assertions: Vec<_> = k.assertions.iter().collect();
@@ -32,6 +32,7 @@ fn remove(tx: &rusqlite::Transaction<'_>, kind: &str, id: &str, row: Option<i64>
         "note" => "DELETE FROM notes WHERE id=?1",
         "fact" => "DELETE FROM facts WHERE id=?1",
         "item" => "DELETE FROM items WHERE id=?1",
+        "edge" => "DELETE FROM edges WHERE assertion_id=?1",
         _ => anyhow::bail!("unknown projection kind"),
     };
     anyhow::ensure!(tx.execute(sql, [id])? == 1, "missing projection row");
@@ -217,6 +218,21 @@ fn apply_rows(
             )?;
         }
     }
+    let mut edge_insert = tx.prepare("INSERT INTO edges VALUES (?1,?2,?3,?4,?5,?6)")?;
+    let mut put_edge = |id: &str, src: &str, dst: Option<&str>, kind: &str,
+                        project: Option<&EntityId>, confirmed: bool| -> Result<usize> {
+        let project = project.map(EntityId::as_str);
+        put(tx, &mut old, "edge", id, digest(&(src, dst, kind, project, confirmed))?,
+            None, || edge_insert.execute(params![id, src, dst, kind, project, confirmed]))
+    };
+    for e in state.graph.edges.values() {
+        changed += put_edge(e.assertion_id.as_str(), e.from.as_str(),
+            e.to.as_ref().map(EntityId::as_str), e.kind.as_str(), e.project.as_ref(), e.confirmed)?;
+    }
+    for e in state.graph.supersessions.values() {
+        changed += put_edge(e.assertion_id.as_str(), e.from.as_str(),
+            Some(e.to.as_str()), "supersedes", e.project.as_ref(), e.confirmed)?;
+    }
     changed += old.len();
     for ((kind, id), (_, row)) in old {
         remove(tx, &kind, &id, row)?;
@@ -285,13 +301,16 @@ pub fn append_locked(
                 .get(id)
                 .is_some_and(|b| a == b && a.offset() == b.offset())
         })
+        || before.st.graph != after.st.graph
         || !path(kb).try_exists()?
         || crate::state::append_isolated(before, &after.k, &after.notes, &after.reg).is_none()
     {
         return Ok(None);
     }
     let mut db = Connection::open_with_flags(path(kb), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 1 {
+    let version = db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
+    ensure_known_version(version)?;
+    if version != VERSION {
         return Ok(None);
     }
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;

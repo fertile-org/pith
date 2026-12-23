@@ -87,6 +87,7 @@ pub struct State {
     pub facts: BTreeMap<FactId, Fact>,
     /// Live owner pairs indexed by either source. Both facts remain independent.
     pub work_merges: BTreeMap<FactId, WorkMerge>,
+    pub graph: crate::relationships::Graph,
 }
 
 /// Drop the doubts an owner correction settles; model corrections settle none.
@@ -261,7 +262,8 @@ pub(crate) fn append_isolated(
     reg: &Registry,
 ) -> Option<Knowledge> {
     use std::collections::HashSet;
-    if k.records.len() != old.k.records.len() + 1
+    if k.scoped_identity != old.k.scoped_identity
+        || k.records.len() != old.k.records.len() + 1
         || !crate::assertions::same_history(&old.k.assertions, &k.assertions)
         || k.entities != old.k.entities
         || old.k.entities.iter().zip(&k.entities).any(|(a, b)| a.at.offset() != b.at.offset())
@@ -340,6 +342,7 @@ pub fn append_item(
     let mut next = old.st.clone();
     next.items.insert(key, item);
     next.facts.insert(new.id.clone(), new.clone());
+    next.update_graph(k, reg);
     Some((next, local.records.len()))
 }
 
@@ -469,12 +472,23 @@ pub fn advance(
         next.ideas = old.st.ideas.clone();
     }
     next.facts = facts;
+    next.update_graph(k, reg);
     (next, folded)
 }
 
 pub fn compute(k: &Knowledge, notes: &[Note], reg: &Registry) -> State {
     let (facts, retracted, work_merges) = effective_facts(k);
-    fold_effective(k, notes, reg, facts, retracted, work_merges)
+    let mut state = fold_effective(k, notes, reg, facts, retracted, work_merges);
+    state.update_graph(k, reg);
+    state
+}
+
+impl State {
+    fn update_graph(&mut self, k: &Knowledge, reg: &Registry) {
+        self.graph = crate::relationships::Graph::at(
+            k, reg, &self.items, crate::relationships::projection_day(k),
+        );
+    }
 }
 
 fn fold_effective(
@@ -740,6 +754,7 @@ fn fold_effective(
             .collect(),
         facts,
         work_merges,
+        graph: Default::default(),
     }
 }
 

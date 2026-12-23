@@ -1,5 +1,4 @@
-//! SQLite index over notes and effective facts, with full-text search.
-//! Derived from the notes and facts. A full rebuild can recreate it.
+//! SQLite projections of notes, effective facts, and relationships with full-text search.
 
 use crate::entities::Registry;
 use crate::ids::EntityId;
@@ -20,12 +19,18 @@ pub(crate) fn source_id(k: &Knowledge, notes: &[Note]) -> Result<Vec<u8>> {
     refresh::source(k, notes)
 }
 
+const VERSION: i64 = 2;
+
 const SCHEMA: &str = "
 CREATE TABLE notes(id TEXT PRIMARY KEY, device TEXT, captured_at TEXT, text TEXT, filed INTEGER);
 CREATE TABLE facts(id TEXT PRIMARY KEY, note TEXT, type TEXT, op TEXT, entity TEXT,
                    when_from TEXT, when_to TEXT, quote TEXT, status TEXT, json TEXT);
 CREATE TABLE items(id TEXT PRIMARY KEY, owner TEXT, status TEXT, since TEXT, due TEXT,
                    project TEXT, confirmed INTEGER);
+CREATE TABLE edges(assertion_id TEXT PRIMARY KEY, src TEXT, dst TEXT, kind TEXT,
+                   project TEXT, confirmed INTEGER);
+CREATE INDEX edges_forward ON edges(src, project, kind);
+CREATE INDEX edges_reverse ON edges(dst, project, kind);
 CREATE VIRTUAL TABLE search USING fts5(kind UNINDEXED, ref_id UNINDEXED, text,
                                        tokenize = 'unicode61 remove_diacritics 0');
 CREATE TABLE manifest(
@@ -34,7 +39,7 @@ CREATE TABLE manifest(
 ) WITHOUT ROWID;
 CREATE TABLE checkpoint(singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                         source BLOB NOT NULL);
-PRAGMA user_version=1;
+PRAGMA user_version=2;
 ";
 
 fn path(kb: &Kb) -> std::path::PathBuf {
@@ -61,6 +66,17 @@ pub fn rebuild(kb: &Kb, k: &Knowledge, notes: &[Note], state: &State) -> Result<
     crate::knowledge_format::check(&kb.root)?;
     std::fs::create_dir_all(kb.pith_dir())?;
     let dest = path(kb);
+    if dest.try_exists()? {
+        // Read the version before replacing the index. Opening read-write also lets
+        // SQLite recover a hot journal before the replacement takes over its path.
+        let old = Connection::open_with_flags(&dest, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        match old.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)) {
+            Ok(version) => ensure_known_version(version)?,
+            Err(error) if matches!(error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
     // Build beside the live index and rename over it, so a failure keeps the old one.
     let p = dest.with_file_name("index.sqlite.tmp");
     for f in [p.clone(), p.with_file_name("index.sqlite.tmp-journal")] {
@@ -74,13 +90,12 @@ pub fn rebuild(kb: &Kb, k: &Knowledge, notes: &[Note], state: &State) -> Result<
     refresh::apply(&tx, k, notes, state)?;
     tx.commit()?;
     drop(conn);
-    // Let SQLite roll back the old database before its journal can be
-    // mistaken for a rollback of the replacement at the same path.
-    if dest.with_file_name("index.sqlite-journal").try_exists()? {
-        let old = Connection::open(&dest)?;
-        old.query_row("PRAGMA user_version", [], |_| Ok(()))?;
-    }
     std::fs::rename(&p, &dest).with_context(|| format!("replacing {}", dest.display()))?;
+    Ok(())
+}
+
+fn ensure_known_version(version: i64) -> Result<()> {
+    anyhow::ensure!(matches!(version, 0 | 1 | VERSION), "unsupported index version {version}");
     Ok(())
 }
 
@@ -101,12 +116,12 @@ pub fn refresh_locked(
     let mut db = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     db.busy_timeout(std::time::Duration::from_secs(2))?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version == 0 {
+    ensure_known_version(version)?;
+    if version != VERSION {
         drop(db);
         rebuild(kb, k, notes, state)?;
         return Ok(None);
     }
-    anyhow::ensure!(version == 1, "unsupported index version {version}");
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let changed = refresh::apply(&tx, k, notes, state)?;
     tx.commit()?;
@@ -161,10 +176,10 @@ impl Index {
             }) => return Err(NeedsRefresh::Rollback.into()),
             result => result?,
         };
-        if version == 0 {
+        ensure_known_version(version)?;
+        if version != VERSION {
             return Err(NeedsRefresh::Legacy.into());
         }
-        anyhow::ensure!(version == 1, "unsupported index version {version}");
         let actual: Option<Vec<u8>> = idx.conn.query_row(
             "SELECT source FROM checkpoint WHERE singleton=1", [], |r| r.get(0)
         ).optional()?;

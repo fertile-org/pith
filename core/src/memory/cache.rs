@@ -9,7 +9,8 @@ struct Cache(Option<(PathBuf, Arc<Memory>)>);
 
 // Chrono equality ignores offsets. Local dates and the serialized index stamp depend on them.
 fn same_inputs(old: &Memory, notes: &[Note], k: &Knowledge) -> bool {
-    old.k.records.len() == k.records.len()
+    old.k.scoped_identity == k.scoped_identity
+        && old.k.records.len() == k.records.len()
         && old
             .k
             .records

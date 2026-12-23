@@ -149,9 +149,9 @@ fn projection_schema() {
     filer::rebuild(&kb).unwrap();
     let db = rusqlite::Connection::open(kb.pith_dir().join("index.sqlite")).unwrap();
     let count = |q: &str| db.query_row(q, [], |r| r.get::<_, i64>(0)).unwrap();
-    assert_eq!(count("PRAGMA user_version"), 1);
+    assert_eq!(count("PRAGMA user_version"), 2);
     assert_eq!(count("SELECT count(*) FROM manifest"),
-        count("SELECT (SELECT count(*) FROM notes)+(SELECT count(*) FROM facts)+(SELECT count(*) FROM items)"));
+        count("SELECT (SELECT count(*) FROM notes)+(SELECT count(*) FROM facts)+(SELECT count(*) FROM items)+(SELECT count(*) FROM edges)"));
     assert_eq!(count("SELECT count(*) FROM search"), 7);
     assert_eq!(count("SELECT count(*) FROM manifest m JOIN search s ON s.rowid=m.search_id
                       AND s.kind=m.kind AND s.ref_id=m.id"), 7);
@@ -174,12 +174,14 @@ fn refresh_delta_and_legacy() {
         .unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].id, notes[0].id.as_str());
-    rusqlite::Connection::open(kb.pith_dir().join("index.sqlite"))
-        .unwrap()
-        .execute_batch("PRAGMA user_version=0")
-        .unwrap();
-    assert_eq!(refresh(&notes), None);
-    assert_eq!(refresh(&notes), Some(0));
+    for version in [0, 1] {
+        rusqlite::Connection::open(kb.pith_dir().join("index.sqlite"))
+            .unwrap()
+            .execute_batch(&format!("DROP TABLE edges; PRAGMA user_version={version}"))
+            .unwrap();
+        assert_eq!(refresh(&notes), None);
+        assert_eq!(refresh(&notes), Some(0));
+    }
 }
 
 #[test]
@@ -268,15 +270,16 @@ fn refresh_preserves_newer_schema() {
     let path = kb.pith_dir().join("index.sqlite");
     rusqlite::Connection::open(&path)
         .unwrap()
-        .execute_batch("PRAGMA user_version=2")
+        .execute_batch("PRAGMA user_version=3")
         .unwrap();
     let err = filer::after_write(&kb, "refresh").unwrap_err();
-    assert!(err.to_string().contains("unsupported index version 2"));
+    assert!(err.to_string().contains("unsupported index version 3"));
+    assert!(filer::rebuild(&kb).is_err());
     let version: i64 = rusqlite::Connection::open(&path)
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
 }
 
 fn append_fixture() -> (tempfile::TempDir, Kb, Memory, Memory) {
@@ -299,6 +302,7 @@ fn projection(kb: &Kb) -> Vec<Vec<Vec<rusqlite::types::Value>>> {
         "SELECT * FROM notes ORDER BY id",
         "SELECT * FROM facts ORDER BY id",
         "SELECT * FROM items ORDER BY id",
+        "SELECT * FROM edges ORDER BY assertion_id",
         "SELECT * FROM search ORDER BY kind,ref_id",
         "SELECT m.kind,m.id,m.digest,s.kind,s.ref_id FROM manifest m
          LEFT JOIN search s ON s.rowid=m.search_id ORDER BY m.kind,m.id",

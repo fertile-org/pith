@@ -2,11 +2,11 @@
 //! written (last); `load` ignores everything from batches without one.
 
 use crate::assertions::{eligible, Assertion, AssertionBody, DecisionAction};
-use crate::entities::EntityRecord;
+use crate::entities::{EntityOp, EntityRecord};
 use crate::ids::{AssertionId, BatchId, FactId, NoteId};
 use crate::inbox::{self, Note};
 use crate::kb::Kb;
-use crate::records::{Fact, FiledLine, Outcome, Record};
+use crate::records::{Fact, FactBody, FiledLine, ItemOp, Outcome, Record};
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, FixedOffset};
 use regex::bytes::Regex;
@@ -25,6 +25,8 @@ const MEMORY: &str = "memory.jsonl";
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Knowledge {
     pub records: Vec<Record>,
+    /// The versioned identity rules apply to filing in knowledge format 2.
+    pub scoped_identity: bool,
     pub entities: Vec<EntityRecord>,
     /// Complete assertions with eligible provenance, ordered by ID.
     pub assertions: Vec<Assertion>,
@@ -136,12 +138,32 @@ fn write_batch(
     end_marker: bool,
 ) -> Result<()> {
     let format = crate::knowledge_format::version(&kb.root)?;
-    if end_marker && format == crate::assertions::VERSION {
-        ensure_unused_memory_batch(kb, batch)?;
+    if format == crate::assertions::VERSION {
+        ensure!(
+            !entities.iter().any(|entity| matches!(entity.op, EntityOp::Merge { .. })),
+            "entity merges require a reversible owner correction"
+        );
+        if end_marker {
+            ensure_unused_memory_batch(kb, batch)?;
+        }
     }
     if !assertions.is_empty() {
         ensure!(format == crate::assertions::VERSION, "memory assertions require knowledge format 2");
         validate_append(kb, batch, records, entities, filed, assertions)?;
+    }
+    if end_marker && assertions.is_empty() && format == crate::assertions::VERSION
+        && records.iter().any(|record| matches!(record,
+            Record::Correction(_) |
+            Record::Fact(Fact { body: FactBody::Item {
+                project: Some(_), op: ItemOp::Create | ItemOp::Assign | ItemOp::LinkProject, ..
+            }, .. })
+        ))
+    {
+        let notes = inbox::read_all(kb)?;
+        let prior = load_with_notes(kb, &notes)?;
+        if prior.assertions.iter().any(|a| matches!(a.body, AssertionBody::PartOf { .. })) {
+            validate_graph_change(notes, prior, records, entities, &[])?;
+        }
     }
     let dir = kb.facts_dir();
     fs::create_dir_all(&dir)?;
@@ -375,7 +397,10 @@ fn load_snapshot(
         }).cloned());
     }
     let batch_ends = ends.into_iter().collect();
-    Ok((Knowledge { records, entities, assertions, filed: lines, batch_ends, warnings }, history))
+    Ok((Knowledge {
+        scoped_identity: format == crate::assertions::VERSION,
+        records, entities, assertions, filed: lines, batch_ends, warnings,
+    }, history))
 }
 
 fn record_batch(record: &Record) -> &BatchId {
@@ -733,7 +758,27 @@ fn validate_append(
     for assertion in assertions {
         insert_assertion(&mut history, assertion.clone())?;
     }
+    if prior.assertions.iter().chain(assertions).any(|a| matches!(a.body, AssertionBody::PartOf { .. })) {
+        validate_graph_change(notes, prior, records, entities, assertions)?;
+    }
     Ok(())
+}
+
+fn validate_graph_change(
+    notes: Vec<Note>,
+    prior: Knowledge,
+    records: &[Record],
+    entities: &[EntityRecord],
+    assertions: &[Assertion],
+) -> Result<()> {
+    use crate::memory::Memory;
+    let mut next = prior.clone();
+    next.records.extend_from_slice(records);
+    next.entities.extend_from_slice(entities);
+    next.assertions.extend_from_slice(assertions);
+    let before = Memory::from_parts(notes.clone(), prior);
+    let after = Memory::from_parts(notes, next);
+    crate::relationships::validate_change(&before, &after)
 }
 
 #[cfg(test)]

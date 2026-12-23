@@ -12,7 +12,7 @@ use crate::state::State;
 use crate::text::{fold, quote_in};
 use chrono::{DateTime, Datelike, FixedOffset};
 use regex::Regex;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Default)]
@@ -48,7 +48,9 @@ fn ticket_keys(name: &str) -> Vec<&str> {
 
 /// What the note itself proves: its ticket keys and the targets code knows.
 struct Checks<'a> {
-    keys: &'a [String],
+    prepared: &'a Prepared,
+    note_facts: &'a [RawFact],
+    state: &'a State,
     /// The folded note text.
     note: &'a str,
     /// Folded names the owner @mentioned in their own text.
@@ -69,8 +71,11 @@ pub fn supported(reg: &Registry, note_text: &str, written: &str, resolved: &Enti
         .is_some_and(|e| std::iter::once(&e.name).chain(e.aliases.iter()).any(|n| appears(note_text, &fold(n))))
 }
 
-fn resolve(reg: &Registry, kind: EntityKind, name: &str, ck: &Checks, p: &mut Pending) -> EntityId {
-    let keys = ck.keys;
+fn resolve(
+    reg: &Registry, kind: EntityKind, name: &str, project: Option<&EntityId>,
+    ck: &Checks, p: &mut Pending,
+) -> EntityId {
+    let keys = &ck.prepared.ticket_keys;
     if kind == EntityKind::Person && matches!(fold(name).as_str(), "i" | "me" | "myself" | "tôi" | "mình" | "tớ") {
         return EntityId::new("person/me");
     }
@@ -94,41 +99,106 @@ fn resolve(reg: &Registry, kind: EntityKind, name: &str, ck: &Checks, p: &mut Pe
             return id;
         }
     }
-    match reg.resolve(kind, name) {
+    let scoped = reg.uses_scoped_identity();
+    let resolution = if scoped {
+        reg.resolve_scoped(kind, name, project, &ck.state.items)
+    } else {
+        reg.resolve(kind, name)
+    };
+    let local_id = || Registry::captured_entity_id(kind, name, &ck.prepared.note.id, project);
+    match resolution {
         Resolution::Known(id) => {
-            if !supported(reg, ck.note, name, &id) {
+            if !supported(reg, ck.note, name, &id)
+                && !reg.scoped_aliases(project, &id).any(|a| appears(ck.note, &fold(a)))
+            {
                 p.doubt(Doubt::AmbiguousEntity);
             }
             id
         }
         Resolution::New(id) => {
+            let id = if scoped { local_id() } else { id };
             // Ruling 24: a name the owner @mentioned themselves is a person they meant.
             if kind == EntityKind::Person && ck.owner_mentions.contains(&fold(name)) {
                 p.creates.push((id.clone(), kind, name.trim().to_string(), Status::Confirmed));
             } else {
                 p.doubt(Doubt::NewEntity);
-                p.creates.push((id.clone(), kind, name.trim().to_string(), Status::Unconfirmed));
+                if reg.get(&id).is_none() {
+                    p.creates.push((id.clone(), kind, name.trim().to_string(), Status::Unconfirmed));
+                }
             }
             id
         }
         Resolution::Ambiguous { best, .. } => {
             p.doubt(Doubt::AmbiguousEntity);
-            best
+            if !scoped {
+                return best;
+            }
+            let id = local_id();
+            if reg.get(&id).is_none() {
+                p.creates.push((id.clone(), kind, name.trim().to_string(), Status::Unconfirmed));
+            }
+            id
         }
     }
 }
 
+/// Resolve lexical references to a new item declared in this note, including
+/// when the model returns its follow-up facts before the create fact.
+fn resolve_item(
+    reg: &Registry,
+    op: ItemOp,
+    name: &str,
+    project: Option<&EntityId>,
+    ck: &Checks,
+    p: &mut Pending,
+) -> EntityId {
+    let kind = EntityKind::Item;
+    if !reg.uses_scoped_identity()
+        || ck.note_facts.is_empty()
+        || reg.get(&EntityId::new(name)).is_some()
+        || !ticket_keys(name).is_empty()
+    {
+        return resolve(reg, kind, name, project, ck, p);
+    }
+    let scope = if op == ItemOp::Create {
+        project.cloned()
+    } else {
+        let title = fold(name);
+        let scopes: BTreeSet<_> = ck.note_facts.iter().filter_map(|raw| {
+            let RawBody::Item { op: ItemOp::Create, item, project: scope, .. } = &raw.body else {
+                return None;
+            };
+            if fold(item) != title || !quote_in(&ck.prepared.note.text, &raw.quote) {
+                return None;
+            }
+            let scope = scope.as_ref().map(|name| {
+                resolve(reg, EntityKind::Project, name, None, ck, &mut Pending::default())
+            });
+            (project.is_none() || scope.as_ref() == project).then_some(scope)
+        }).collect();
+        if scopes.len() != 1 {
+            return resolve(reg, kind, name, project, ck, p);
+        }
+        scopes.into_iter().next().expect("one new item scope")
+    };
+    let id = Registry::captured_entity_id(kind, name, &ck.prepared.note.id, scope.as_ref());
+    p.doubt(Doubt::NewEntity);
+    if reg.get(&id).is_none() {
+        p.creates.push((id.clone(), kind, name.trim().to_string(), Status::Unconfirmed));
+    }
+    id
+}
+
 fn convert(reg: &Registry, body: &RawBody, ck: &Checks, p: &mut Pending) -> FactBody {
-    let mut person = |n: &String| resolve(reg, EntityKind::Person, n, ck, p);
     match body {
         RawBody::Item { op, item, to, to_status, due, project, text } => {
-            let to = to.as_ref().map(&mut person);
-            let project = project.as_ref().map(|n| resolve(reg, EntityKind::Project, n, ck, p));
-            let item = resolve(reg, EntityKind::Item, item, ck, p);
+            let project = project.as_ref().map(|n| resolve(reg, EntityKind::Project, n, None, ck, p));
+            let to = to.as_ref().map(|n| resolve(reg, EntityKind::Person, n, project.as_ref(), ck, p));
+            let item = resolve_item(reg, *op, item, project.as_ref(), ck, p);
             FactBody::Item { op: *op, item, to, to_status: *to_status, due: due.clone(), project, text: text.clone() }
         }
         RawBody::Decision { op, project, text, target } => {
-            let project = project.as_ref().map(|n| resolve(reg, EntityKind::Project, n, ck, p));
+            let project = project.as_ref().map(|n| resolve(reg, EntityKind::Project, n, None, ck, p));
             let target = match target {
                 Some(t) if (ck.known_fact)(t) => Some(t.clone()),
                 Some(_) => {
@@ -142,7 +212,7 @@ fn convert(reg: &Registry, body: &RawBody, ck: &Checks, p: &mut Pending) -> Fact
         RawBody::Shipped { what, project, impact } => FactBody::Shipped {
             to_status: None,
             what: what.clone(),
-            project: project.as_ref().map(|n| resolve(reg, EntityKind::Project, n, ck, p)),
+            project: project.as_ref().map(|n| resolve(reg, EntityKind::Project, n, None, ck, p)),
             impact: impact.clone(),
         },
         RawBody::Metric { name, value, unit } => {
@@ -150,7 +220,7 @@ fn convert(reg: &Registry, body: &RawBody, ck: &Checks, p: &mut Pending) -> Fact
         }
         RawBody::Meeting { meeting_kind, attendees } => FactBody::Meeting {
             meeting_kind: meeting_kind.clone(),
-            attendees: attendees.iter().map(&mut person).collect(),
+            attendees: attendees.iter().map(|n| resolve(reg, EntityKind::Person, n, None, ck, p)).collect(),
         },
         RawBody::Idea { op, text, to_status } => {
             FactBody::Idea { op: *op, text: text.clone(), to_status: *to_status }
@@ -259,7 +329,14 @@ fn build_fact(
 ) -> (Fact, Vec<String>) {
     let note_folded = fold(&prep.note.text);
     let owner_mentions: Vec<String> = prep.owner_mentions.iter().map(|m| fold(m)).collect();
-    let ck = Checks { keys: &prep.ticket_keys, note: &note_folded, owner_mentions: &owner_mentions, known_fact };
+    let ck = Checks {
+        prepared: prep,
+        note_facts,
+        state,
+        note: &note_folded,
+        owner_mentions: &owner_mentions,
+        known_fact,
+    };
     let body = convert(&run.reg, &raw.body, &ck, p);
     let line = locate(prep, &raw.quote).map(|i| &prep.lines[i]);
 
@@ -273,7 +350,7 @@ fn build_fact(
         }
     }
     let speaker_name = chat_speaker.or_else(|| raw.speaker.clone());
-    let speaker = speaker_name.map(|n| resolve(&run.reg, EntityKind::Person, &n, &ck, p));
+    let speaker = speaker_name.map(|n| resolve(&run.reg, EntityKind::Person, &n, None, &ck, p));
 
     // Dates: chat timestamp, then code-resolved relative date, then the model.
     let captured = prep.note.captured_at.naive_local();
@@ -396,7 +473,19 @@ pub fn validate(
             let op = match (c.op.as_str(), &c.with) {
                 ("retract", _) => CorrectionOp::Retract { fact: c.fact.clone() },
                 ("replace", Some(w)) => {
-                    CorrectionOp::Replace { fact: c.fact.clone(), with: convert(&run.reg, &w.body, &Checks { keys: &prep.ticket_keys, note: &fold(&prep.note.text), owner_mentions: &prep.owner_mentions.iter().map(|m| fold(m)).collect::<Vec<_>>(), known_fact: &known_target }, &mut p), when: w.when.clone() }
+                    let checks = Checks {
+                        prepared: prep,
+                        note_facts: &[],
+                        state,
+                        note: &fold(&prep.note.text),
+                        owner_mentions: &prep.owner_mentions.iter().map(|m| fold(m)).collect::<Vec<_>>(),
+                        known_fact: &known_target,
+                    };
+                    CorrectionOp::Replace {
+                        fact: c.fact.clone(),
+                        with: convert(&run.reg, &w.body, &checks, &mut p),
+                        when: w.when.clone(),
+                    }
                 }
                 ("replace", None) => {
                     run.reject(&ne.note, "replace without a replacement fact");

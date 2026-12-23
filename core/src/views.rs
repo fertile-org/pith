@@ -1,6 +1,7 @@
 //! Markdown views of the current state: `state/…` and `index.md`.
 //! Pure functions of the facts: sorted, no timestamps of generation.
 
+use crate::assertions::EdgeKind;
 use crate::entities::{EntityKind, Registry};
 use crate::ids::{EntityId, FactId, NoteId};
 use crate::inbox::Note;
@@ -220,6 +221,10 @@ fn render(state: &State, reg: &Registry, notes: &[Note]) -> BTreeMap<String, Str
         if let Some(d) = st.since {
             let _ = writeln!(out, "- Since: {d}");
         }
+        if let Some(subtype) = reg.subtype(st.project.as_ref(), id) {
+            let _ = writeln!(out, "- Subtype: {subtype}");
+        }
+        item_relationships(&mut out, &cx, id, &items);
         out.push_str("\n## History\n\n");
         let mut facts: Vec<&Fact> = st.facts.iter().filter_map(|f| state.facts.get(f)).collect();
         facts.sort_by(|a, b| (cx.fact_date(a), &a.id).cmp(&(cx.fact_date(b), &b.id)));
@@ -319,8 +324,55 @@ fn render(state: &State, reg: &Registry, notes: &[Note]) -> BTreeMap<String, Str
     for (year, rows) in &years {
         let _ = writeln!(out, "- [Shipped in {year}](state/shipped/{year}.md) ({})", rows.len());
     }
+    if !state.graph.conflicts.is_empty() {
+        out.push_str("\n## Relationship conflicts\n\n");
+        for conflict in &state.graph.conflicts {
+            let scope = conflict.project.as_ref().map(|id| cx.name(id));
+            let assertions = conflict.assertions.iter().map(|id| id.as_str()).collect::<Vec<_>>().join(", ");
+            let title = if conflict.confirmed { "Parent cycle" } else { "Inferred parent cycle" };
+            let _ = writeln!(out, "- {title}{} ({assertions})",
+                scope.map(|name| format!(" in {name}")).unwrap_or_default());
+        }
+    }
     files.insert("index.md".into(), out);
     files
+}
+
+fn item_relationships(out: &mut String, cx: &Ctx<'_>, id: &EntityId, items: &BTreeMap<EntityId, String>) {
+    let link = |other: &EntityId| {
+        let name = cx.name(other);
+        items.get(other).map(|s| format!("[{name}]({s}.md)")).unwrap_or(name)
+    };
+    for (confirmed, title) in [(true, "Confirmed links"), (false, "Inferred links")] {
+        let mut lines = BTreeSet::new();
+        for edge in cx.state.graph.edges.values().filter(|e| e.confirmed == confirmed) {
+            let label = match (edge.kind, &edge.from == id) {
+                (EdgeKind::PartOf, true) => "Part of",
+                (EdgeKind::PartOf, false) => "Contains",
+                (EdgeKind::RelatedTo, _) => "Related to",
+                (EdgeKind::DependsOn, true) => "Depends on",
+                (EdgeKind::DependsOn, false) => "Required by",
+                (EdgeKind::BlockedBy, true) => "Blocked by",
+                (EdgeKind::BlockedBy, false) => "Blocks",
+            };
+            let other = if &edge.from == id {
+                edge.to.as_ref().map(link).or_else(|| edge.reason.as_ref().map(|reason| format!("“{}”", reason.split_whitespace().collect::<Vec<_>>().join(" "))))
+            } else if edge.to.as_ref() == Some(id) {
+                Some(link(&edge.from))
+            } else {
+                None
+            };
+            if let Some(other) = other {
+                lines.insert(format!("- {label}: {other}"));
+            }
+        }
+        if !lines.is_empty() {
+            let _ = write!(out, "\n## {title}\n\n");
+            for line in lines {
+                let _ = writeln!(out, "{line}");
+            }
+        }
+    }
 }
 
 fn item_title(cx: &Ctx, st: &crate::state::ItemState) -> Option<String> {

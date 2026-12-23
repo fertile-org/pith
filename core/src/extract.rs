@@ -175,6 +175,30 @@ pub fn gather(
             matched.insert(e.id.clone(), summary(e));
         }
     }
+    if k.scoped_identity {
+        // Scope learned aliases to projects named in the same note.
+        for p in &notes {
+            let text = fold(&p.note.text);
+            let projects: Vec<_> = matched.values()
+                .filter(|e| e.kind == EntityKind::Project)
+                .filter(|e| std::iter::once(&e.name).chain(&e.aliases)
+                    .any(|name| appears(&text, &fold(name))))
+                .map(|e| e.id.clone()).collect();
+            for e in reg.all() {
+                let aliases: BTreeSet<_> = projects.iter().map(Some).chain(std::iter::once(None))
+                    .flat_map(|project| reg.scoped_aliases(project, &e.id))
+                    .filter(|alias| appears(&text, &fold(alias))).collect();
+                if !aliases.is_empty() {
+                    let entry = matched.entry(e.id.clone()).or_insert_with(|| summary(e));
+                    for alias in aliases {
+                        if !entry.aliases.iter().any(|existing| existing == alias) {
+                            entry.aliases.push(alias.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut key_items: BTreeSet<EntityId> = BTreeSet::new();
     for p in &notes {
         for m in &p.mentions {
