@@ -1,0 +1,6 @@
+
+For knowledge format 2, split temporal claims into separate facts. Use one exact, contiguous verbatim clause as each fact's quote. A quote for current status must exclude another clause's planned restart or deadline. An item with a prior due date keeps that date until an explicit deadline update.
+
+For each observed event, plan, or deadline, give an event object with role, basis, when, date_text, condition, and reason. Copy date_text, condition, and reason verbatim from that fact's own quote, or use null. Use explicit for a written absolute date and relative for a phrase anchored to the note's local capture time. Preserve ranges as {"from":"YYYY-MM-DD","to":"YYYY-MM-DD"}. Use capture_inferred for an undated observed status and unknown for an undated plan. Never use an effective date from another clause. Ambiguous numeric dates will be reviewed.
+
+Use planned for intentions, schedules, or events contingent on a condition, including a restart after clearance. Use item op plan to describe a planned item change. Use due only for an actual deadline and item op due for that deadline. The planned date does not change an item's actual status or deadline. An observed restart must have evidence that work already resumed. A quoted blocker reason belongs to the blocked status clause.

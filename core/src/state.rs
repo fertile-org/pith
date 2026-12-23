@@ -1,6 +1,7 @@
 //! Current state computed by code from facts: corrections applied, entities
 //! merged, facts folded in effective order. Output is deterministic.
 
+use crate::assertions::{AssertionBody, EventRole};
 use crate::entities::Registry;
 use crate::ids::{BatchId, EntityId, FactId, NoteId};
 use crate::inbox::Note;
@@ -8,7 +9,7 @@ use crate::records::*;
 use crate::store::Knowledge;
 use crate::text::fold;
 use chrono::NaiveDate;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ItemState {
@@ -176,7 +177,11 @@ fn effective_facts(k: &Knowledge) -> (BTreeMap<FactId, Fact>, Vec<Fact>, BTreeMa
 }
 
 pub(crate) fn is_work(body: &FactBody) -> bool {
-    matches!(body, FactBody::Item { .. } | FactBody::Shipped { .. })
+    match body {
+        FactBody::Item { op, .. } => *op != ItemOp::Plan,
+        FactBody::Shipped { .. } => true,
+        _ => false,
+    }
 }
 
 struct Ctx<'a> {
@@ -483,6 +488,31 @@ pub fn compute(k: &Knowledge, notes: &[Note], reg: &Registry) -> State {
     state
 }
 
+pub(crate) fn compute_on(k: &Knowledge, notes: &[Note], reg: &Registry, day: NaiveDate) -> State {
+    let (mut facts, mut retracted, work_merges) = effective_facts(k);
+    let captured: HashMap<_, _> = notes.iter().map(|note| (&note.id, note.captured_at.date_naive())).collect();
+    let mentioned: HashSet<_> = k.assertions.iter().filter_map(|assertion| match &assertion.body {
+        AssertionBody::Event { fact, .. } => Some(fact),
+        _ => None,
+    }).collect();
+    let active: HashSet<_> = crate::relationships::active_assertions(&k.assertions, day).into_iter()
+        .filter_map(|(assertion, _)| match &assertion.body {
+            AssertionBody::Event { fact, .. } => Some(fact),
+            _ => None,
+        }).collect();
+    let included = |fact: &Fact| {
+        let event_date = fact.when.as_ref().map(start_of)
+            .or_else(|| captured.get(&fact.note).copied()).unwrap_or_else(|| fact.at.date_naive());
+        (!mentioned.contains(&fact.id) || active.contains(&fact.id))
+            && (event_date <= day || matches!(fact.body, FactBody::Item { op: ItemOp::Plan, .. }))
+    };
+    facts.retain(|_, fact| included(fact));
+    retracted.retain(included);
+    let mut state = fold_effective(k, notes, reg, facts, retracted, work_merges);
+    state.graph = crate::relationships::Graph::at(k, reg, &state.items, day);
+    state
+}
+
 impl State {
     fn update_graph(&mut self, k: &Knowledge, reg: &Registry) {
         self.graph = crate::relationships::Graph::at(
@@ -505,6 +535,10 @@ fn fold_effective(
         _ => None,
     }).collect();
     let captured: HashMap<&NoteId, _> = notes.iter().map(|n| (&n.id, n.captured_at)).collect();
+    let planned: HashSet<_> = k.assertions.iter().filter_map(|assertion| match &assertion.body {
+        AssertionBody::Event { fact, role: EventRole::Planned, .. } => Some(fact),
+        _ => None,
+    }).collect();
 
     let mut ordered: Vec<(NaiveDate, chrono::DateTime<chrono::FixedOffset>, &Fact)> = facts
         .values()
@@ -529,6 +563,9 @@ fn fold_effective(
 
     for (date, _, f) in &ordered {
         let date = *date;
+        if planned.contains(&f.id) || matches!(f.body, FactBody::Item { op: ItemOp::Plan, .. }) {
+            continue;
+        }
         if !facts.contains_key(&f.id) {
             attach_retracted(f, &ctx, &mut items, &mut decisions, &mut metrics);
             continue;

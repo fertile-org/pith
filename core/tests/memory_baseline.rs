@@ -194,6 +194,8 @@ fn lookup(idx: &Index, st: &state::State, reg: &Registry, query: &str) -> Vec<St
         types: vec![],
         from: None,
         to: None,
+        known_at: None,
+        effective_on: None,
         mode: Mode::Search,
         terms: vec![query.to_owned()],
     };

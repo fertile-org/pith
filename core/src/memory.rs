@@ -82,6 +82,13 @@ impl Memory {
     pub fn load(kb: &Kb) -> Result<Self> {
         Ok(Arc::unwrap_or_clone(Self::shared(kb)?))
     }
+    pub fn known_at(kb: &Kb, cutoff: chrono::DateTime<chrono::FixedOffset>) -> Result<Self> {
+        let mut notes = inbox::read_all(kb)?;
+        notes.retain(|note| note.captured_at <= cutoff);
+        let k = store::load_known_at(kb, &notes, cutoff)?;
+        Ok(Self::from_parts(notes, k))
+    }
+
     pub fn from_parts(notes: Vec<Note>, k: Knowledge) -> Self {
         let reg = Registry::from_knowledge(&k);
         let st = state::compute(&k, &notes, &reg);
@@ -105,7 +112,33 @@ impl Memory {
         extract::gather(&self.k, &self.notes, batch, &self.reg, &self.st, cfg)
     }
     pub fn retrieve(&self, idx: &Index, plan: &QueryPlan, budget: usize) -> Result<Bundle> {
-        ask::try_retrieve(idx, &self.st, &self.reg, plan, &self.waiting(), budget)
+        anyhow::ensure!(plan.known_at.is_none(), "use Memory::retrieve_history for a recorded-time cutoff");
+        self.retrieve_snapshot(idx, plan, budget)
+    }
+
+    pub fn retrieve_history(kb: &Kb, idx: &Index, plan: &QueryPlan, budget: usize) -> Result<Bundle> {
+        let cutoff = plan.known_at.ok_or_else(|| anyhow::anyhow!("historical retrieval requires known_at"))?;
+        Self::known_at(kb, cutoff)?.retrieve_snapshot(idx, plan, budget)
+    }
+
+    fn retrieve_snapshot(&self, idx: &Index, plan: &QueryPlan, budget: usize) -> Result<Bundle> {
+        if !self.k.scoped_identity && plan.known_at.is_none() && plan.effective_on.is_none() {
+            return ask::try_retrieve(idx, &self.st, &self.reg, plan, &self.waiting(), budget);
+        }
+        let snapshot;
+        let state = if let Some(day) = plan.effective_on {
+            snapshot = state::compute_on(&self.k, &self.notes, &self.reg, day);
+            &snapshot
+        } else {
+            &self.st
+        };
+        // A current SQLite projection cannot supply past winners or corrections.
+        let waiting = if plan.known_at.is_some() || plan.effective_on.is_some() {
+            Vec::new()
+        } else {
+            self.waiting()
+        };
+        ask::try_retrieve_temporal(idx, state, &self.reg, plan, &waiting, budget, &self.k)
     }
 }
 

@@ -60,6 +60,8 @@ fn plan(entities: &[&str], types: &[&str], mode: Mode) -> QueryPlan {
         types: types.iter().map(|s| s.to_string()).collect(),
         from: None,
         to: None,
+        known_at: None,
+        effective_on: None,
         mode,
         terms: vec![],
     }

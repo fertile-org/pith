@@ -225,6 +225,9 @@ fn date_prompt(f: &Fact, reg: &Registry) -> String {
             }
             return format!("Was {name} updated on {when} and due on {due}?");
         }
+        if *op == ItemOp::Plan && f.when.is_some() {
+            return format!("Was the plan for {name} scheduled for {when}?");
+        }
         if let (ItemOp::Status, Some(status)) = (op, to_status) {
             let status = crate::ask::tag(status).replace('_', " ");
             return format!("Was {name} {status} on {when}?");

@@ -1,6 +1,7 @@
 //! The accuracy gate: every fact the model proposes is checked by code
 //! (quote, entities, speaker, dates, conflicts) before anything is stored.
 
+use crate::assertions::{Assertion, EventRole};
 use crate::conflicts;
 use crate::dates::{chat_timestamp_prefix, explicit_dates, resolve_relative};
 use crate::entities::{entity_id, EntityKind, EntityOp, EntityRecord, Registry, Resolution};
@@ -9,6 +10,7 @@ use crate::ids::{new_fact_id, BatchId, EntityId, FactId, NoteId};
 use crate::prep::Prepared;
 use crate::records::*;
 use crate::state::State;
+use crate::temporal::Event;
 use crate::text::{fold, quote_in};
 use chrono::{DateTime, Datelike, FixedOffset};
 use regex::Regex;
@@ -19,6 +21,7 @@ use std::sync::OnceLock;
 pub struct Validated {
     pub records: Vec<Record>,
     pub entities: Vec<EntityRecord>,
+    pub assertions: Vec<Assertion>,
     pub rejected: Vec<(NoteId, String)>,
     pub no_facts: Vec<NoteId>,
     /// Why each conflicting fact conflicts; later turned into questions.
@@ -326,6 +329,7 @@ fn build_fact(
     same_batch: &[Fact],
     known_fact: &dyn Fn(&FactId) -> bool,
     p: &mut Pending,
+    event: Option<&Event>,
 ) -> (Fact, Vec<String>) {
     let note_folded = fold(&prep.note.text);
     let owner_mentions: Vec<String> = prep.owner_mentions.iter().map(|m| fold(m)).collect();
@@ -337,7 +341,16 @@ fn build_fact(
         owner_mentions: &owner_mentions,
         known_fact,
     };
-    let body = convert(&run.reg, &raw.body, &ck, p);
+    let mut body = convert(&run.reg, &raw.body, &ck, p);
+    if let Some(event) = event {
+        event.apply_to(&mut body);
+        if event.date_doubt {
+            p.doubt(Doubt::RelativeDate);
+        }
+        if event.evidence_doubt {
+            p.doubt(Doubt::ModelUnsure);
+        }
+    }
     let line = locate(prep, &raw.quote).map(|i| &prep.lines[i]);
 
     // Speaker: the chat line decides; the model's name only fills the gap.
@@ -354,7 +367,14 @@ fn build_fact(
 
     // Dates: chat timestamp, then code-resolved relative date, then the model.
     let captured = prep.note.captured_at.naive_local();
-    let when = if let Some(at) = line.and_then(|l| l.at) {
+    let when = if let Some(event) = event {
+        if event.role == EventRole::Due {
+            // The due date lives in the body. The update was observed at capture.
+            Some(When::Day(line.and_then(|l| l.at).map_or(captured.date(), |at| at.date())))
+        } else {
+            event.when.clone()
+        }
+    } else if let Some(at) = line.and_then(|l| l.at) {
         Some(When::Day(at.date()))
     } else {
         let text = raw.when_text.as_deref().unwrap_or(&raw.quote);
@@ -394,7 +414,7 @@ fn build_fact(
     }
     match &raw.body {
         RawBody::Metric { value, .. } if !number_in(&raw.quote, *value) => p.doubt(Doubt::ModelUnsure),
-        RawBody::Item { due: Some(due), .. } if !due_supported(due, raw, &prep.note.text, captured) => {
+        RawBody::Item { due: Some(due), .. } if event.is_none() && !due_supported(due, raw, &prep.note.text, captured) => {
             p.doubt(Doubt::RelativeDate)
         }
         _ => {}
@@ -406,7 +426,7 @@ fn build_fact(
         batch: run.batch.clone(),
         body,
         when,
-        when_text: raw.when_text.clone(),
+        when_text: event.map_or_else(|| raw.when_text.clone(), |event| event.date_text.clone()),
         quote: raw.quote.clone(),
         speaker,
         status: Status::Confirmed,
@@ -414,7 +434,11 @@ fn build_fact(
         by: by.to_string(),
         at: run.now,
     };
-    let reasons = conflicts::check(&fact, &prep.note, state, same_batch);
+    let reasons = if event.is_some_and(|event| event.role == EventRole::Planned) {
+        Vec::new()
+    } else {
+        conflicts::check(&fact, &prep.note, state, same_batch)
+    };
     if !reasons.is_empty() {
         p.doubt(Doubt::Conflict);
     }
@@ -434,6 +458,26 @@ pub fn validate(
     batch: &BatchId,
     now: DateTime<FixedOffset>,
 ) -> Validated {
+    validate_for_device(out, ctx, reg, state, by, batch, now, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_for_device(
+    out: ExtractOutput,
+    ctx: &BatchContext,
+    reg: &Registry,
+    state: &State,
+    by: &str,
+    batch: &BatchId,
+    now: DateTime<FixedOffset>,
+    device: Option<&str>,
+) -> Validated {
+    let interpret = |raw: &RawFact, prep: &Prepared| {
+        ctx.temporal.then(|| Event::interpret(
+            raw, prep.note.captured_at.naive_local(),
+            locate(prep, &raw.quote).and_then(|i| prep.lines[i].at).map(|at| at.date()),
+        ))
+    };
     let mut run = Run { reg: reg.clone(), now, batch, out: Validated::default(), created: HashSet::new() };
     let mut accepted: Vec<Fact> = Vec::new();
     let known_target = |id: &FactId| {
@@ -449,12 +493,31 @@ pub fn validate(
             run.out.no_facts.push(ne.note.clone());
         }
         for raw in &ne.facts {
-            if !quote_in(&prep.note.text, &raw.quote) {
+            if !quote_in(&prep.note.text, &raw.quote)
+                || (ctx.temporal && !prep.note.text.contains(&raw.quote))
+            {
                 run.reject(&ne.note, "quote not in note");
                 continue;
             }
+            if ctx.temporal && !crate::temporal::is_event_clause(&raw.quote) {
+                run.reject(&ne.note, "quote spans more than one event clause");
+                continue;
+            }
+            if !ctx.temporal && matches!(raw.body, RawBody::Item { op: ItemOp::Plan, .. }) {
+                run.reject(&ne.note, "planned facts require knowledge format 2");
+                continue;
+            }
             let mut p = Pending::default();
-            let (fact, reasons) = build_fact(&run, raw, &ne.facts, prep, state, by, &accepted, &known_target, &mut p);
+            let mut event = interpret(raw, prep);
+            if let Some(event) = &mut event {
+                event.suppress_borrowed_date(raw, &ne.facts, prep.note.captured_at.naive_local());
+            }
+            let (fact, reasons) = build_fact(
+                &run, raw, &ne.facts, prep, state, by, &accepted, &known_target, &mut p, event.as_ref(),
+            );
+            if let Some((event, device)) = event.as_ref().zip(device) {
+                run.out.assertions.push(event.assertion(&fact, device));
+            }
             run.commit(p);
             run.out.conflicts.extend(reasons.into_iter().map(|r| (fact.id.clone(), r)));
             accepted.push(fact.clone());
@@ -481,11 +544,32 @@ pub fn validate(
                         owner_mentions: &prep.owner_mentions.iter().map(|m| fold(m)).collect::<Vec<_>>(),
                         known_fact: &known_target,
                     };
-                    CorrectionOp::Replace {
-                        fact: c.fact.clone(),
-                        with: convert(&run.reg, &w.body, &checks, &mut p),
-                        when: w.when.clone(),
+                    let mut body = convert(&run.reg, &w.body, &checks, &mut p);
+                    let mut when = w.when.clone();
+                    if ctx.temporal {
+                        if !c.quote.contains(&w.quote) || w.quote.trim().is_empty()
+                            || !crate::temporal::is_event_clause(&w.quote)
+                        {
+                            run.reject(&ne.note, "replacement clause is outside its source quote");
+                            continue;
+                        }
+                        if let Some(event) = interpret(w, prep) {
+                            if event.role == EventRole::Planned {
+                                run.reject(&ne.note, "a plan cannot replace an observation");
+                                continue;
+                            }
+                            event.apply_to(&mut body);
+                            when = match (event.role, event.basis) {
+                                (EventRole::Observed, crate::assertions::EventBasis::Explicit | crate::assertions::EventBasis::Relative)
+                                    if !event.date_doubt => event.when,
+                                _ => None,
+                            };
+                        }
+                    } else if matches!(w.body, RawBody::Item { op: ItemOp::Plan, .. }) {
+                        run.reject(&ne.note, "planned facts require knowledge format 2");
+                        continue;
                     }
+                    CorrectionOp::Replace { fact: c.fact.clone(), with: body, when }
                 }
                 ("replace", None) => {
                     run.reject(&ne.note, "replace without a replacement fact");

@@ -1,6 +1,7 @@
 //! Ask: plan the lookup, retrieve a small bundle, answer with citations, then
 //! verify every citation and every number or date against what was cited.
 
+use crate::assertions::{Assertion, AssertionBody, EventBasis, EventRole};
 use crate::config::Config;
 use crate::entities::{EntityKind, Registry, Resolution};
 use crate::ids::{EntityId, FactId};
@@ -10,9 +11,10 @@ use crate::kb::Kb;
 use crate::llm::{JsonRequest, Model};
 use crate::records::{Fact, FactBody, When};
 use crate::state::State;
+use crate::store::Knowledge;
 use crate::text::fold;
 use anyhow::{anyhow, bail, Context, Result};
-use chrono::{DateTime, Datelike, FixedOffset, NaiveDate};
+use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, TimeZone};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -34,6 +36,10 @@ pub struct QueryPlan {
     pub types: Vec<String>,
     pub from: Option<NaiveDate>,
     pub to: Option<NaiveDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_at: Option<DateTime<FixedOffset>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_on: Option<NaiveDate>,
     pub mode: Mode,
     pub terms: Vec<String>,
 }
@@ -58,6 +64,10 @@ impl QueryPlan {
         if !v.is_object() {
             bail!("malformed query plan: not a JSON object");
         }
+        Self::from_value_in(v, FixedOffset::east_opt(0).expect("UTC offset"))
+    }
+
+    fn from_value_in(v: &Value, offset: FixedOffset) -> Result<QueryPlan> {
         let mode = match v.get("mode").and_then(Value::as_str) {
             Some("history") => Mode::History,
             Some("search") => Mode::Search,
@@ -68,6 +78,13 @@ impl QueryPlan {
             types: strings(v, "types").into_iter().filter(|t| FACT_TYPES.contains(&t.as_str())).collect(),
             from: date_of(v, "from"),
             to: date_of(v, "to"),
+            known_at: v.get("known_at").and_then(Value::as_str).and_then(|text| {
+                DateTime::parse_from_rfc3339(text).ok().or_else(|| {
+                    let day = text.parse::<NaiveDate>().ok()?;
+                    offset.from_local_datetime(&day.and_hms_nano_opt(23, 59, 59, 999_999_999)?).single()
+                })
+            }),
+            effective_on: date_of(v, "effective_on"),
             mode,
             terms: strings(v, "terms"),
         })
@@ -155,6 +172,22 @@ pub fn plan_request(question: &str, reg: &Registry, today: NaiveDate) -> JsonReq
 pub fn plan(model: &dyn Model, question: &str, reg: &Registry, today: NaiveDate) -> Result<QueryPlan> {
     let v = model.complete_json(&plan_request(question, reg, today))?;
     QueryPlan::from_value(&v)
+}
+
+fn plan_temporal(
+    model: &dyn Model, question: &str, reg: &Registry, now: DateTime<FixedOffset>,
+) -> Result<QueryPlan> {
+    let mut req = plan_request(question, reg, now.date_naive());
+    req.system.push_str(
+        "\nFor historical questions, known_at is the latest recorded time the owner wants to consider (RFC3339 or a local YYYY-MM-DD day). effective_on is the YYYY-MM-DD day to evaluate the effective history. Omit each unless asked. Use history for event sequences and current for the state as of a day.",
+    );
+    req.schema["properties"]["known_at"] = json!({"type": "string"});
+    req.schema["properties"]["effective_on"] = json!({"type": "string", "format": "date"});
+    let v = model.complete_json(&req)?;
+    if !v.is_object() {
+        bail!("malformed query plan: not a JSON object");
+    }
+    QueryPlan::from_value_in(&v, *now.offset())
 }
 
 // ---- retrieve ----
@@ -451,6 +484,108 @@ fn history_items(
     Ok(out)
 }
 
+struct Events<'a> {
+    active: BTreeMap<&'a FactId, (&'a Assertion, bool)>,
+    known: BTreeSet<&'a FactId>,
+}
+
+impl<'a> Events<'a> {
+    fn new(k: &'a Knowledge, plan: &QueryPlan) -> Self {
+        let day = plan.effective_on.unwrap_or_else(|| {
+            crate::relationships::projection_day(k)
+        });
+        let known = k.assertions.iter().filter_map(|assertion| match &assertion.body {
+            AssertionBody::Event { fact, .. } => Some(fact),
+            _ => None,
+        }).collect();
+        let mut active = BTreeMap::new();
+        let mut assertions = crate::relationships::active_assertions(&k.assertions, day);
+        assertions.sort_by_key(|(a, _)| (a.at, &a.id));
+        for (assertion, confirmed) in assertions {
+            if let AssertionBody::Event { fact, .. } = &assertion.body {
+                active.insert(fact, (assertion, confirmed));
+            }
+        }
+        Self { active, known }
+    }
+
+    fn item(&self, fact: &Fact, reg: &Registry, plan: &QueryPlan) -> Option<BundleItem> {
+        let mut item = fact_item(fact, reg);
+        let mut effective = fact.when.as_ref();
+        if let Some((assertion, _)) = self.active.get(&fact.id) {
+            let AssertionBody::Event { role, basis, when, condition, reason, .. } = &assertion.body else {
+                unreachable!("event map contains event assertions");
+            };
+            let adjusted = match (&fact.body, role) {
+                (FactBody::Item { due, .. }, EventRole::Due) => due.as_ref(),
+                (_, EventRole::Observed) => fact.when.as_ref(),
+                (_, EventRole::Planned | EventRole::Due) => when.as_ref(),
+            };
+            effective = adjusted;
+            let basis = if adjusted != when.as_ref() && adjusted.is_some() {
+                "corrected"
+            } else {
+                match basis {
+                    EventBasis::Explicit => "explicit",
+                    EventBasis::Relative => "relative",
+                    EventBasis::CaptureInferred => "capture inferred",
+                    EventBasis::Unknown => "unknown",
+                }
+            };
+            let date = adjusted.map_or_else(|| "unknown effective time".into(), when_text);
+            let label = match role {
+                EventRole::Observed => "observed",
+                EventRole::Planned => "planned",
+                EventRole::Due => "deadline",
+            };
+            item.text = format!("{label} — {} ({date}, {basis})", item.text);
+            if let Some(condition) = condition {
+                item.text.push_str(&format!("; condition: {condition}"));
+            }
+            if let Some(reason) = reason {
+                item.text.push_str(&format!("; reason: {reason}"));
+            }
+            item.date = adjusted.map(when_start);
+            item.quote = assertion.sources.iter()
+                .find(|source| source.fact.as_ref() == Some(&fact.id))
+                .map(|source| source.quote.clone())
+                .or(item.quote);
+        } else if self.known.contains(&fact.id) {
+            return None;
+        } else if effective.is_none() {
+            item.text.push_str(" (unknown effective time)");
+            item.date = None;
+        }
+        if let Some(date) = effective {
+            let start = when_start(date);
+            let end = match date {
+                When::Day(day) => *day,
+                When::Range { to, .. } => *to,
+            };
+            if plan.effective_on.is_some_and(|day| start > day)
+                || plan.from.is_some_and(|from| end < from)
+                || plan.to.is_some_and(|to| start > to)
+            {
+                return None;
+            }
+        }
+        Some(item)
+    }
+
+    fn history(
+        &self, state: &State, reg: &Registry, plan: &QueryPlan, ents: &BTreeSet<EntityId>,
+        types: &[String],
+    ) -> Vec<(BundleItem, Option<(String, String)>)> {
+        let mut items: Vec<_> = state.facts.values().filter(|fact| {
+            (types.is_empty() || types.iter().any(|kind| kind == fact.body.type_name()))
+                && (plan.entities.is_empty()
+                    || fact.body.entities().iter().any(|id| ents.contains(&reg.canon(id))))
+        }).filter_map(|fact| self.item(fact, reg, plan)).map(|item| (item, None)).collect();
+        items.sort_by(|(a, _), (b, _)| (a.date, &a.id).cmp(&(b.date, &b.id)));
+        items
+    }
+}
+
 /// Retrieve the bundle; any index failure is an error, never an empty bundle.
 pub fn try_retrieve(
     idx: &Index,
@@ -460,19 +595,59 @@ pub fn try_retrieve(
     unfiled: &[Note],
     budget_tokens: usize,
 ) -> Result<Bundle> {
+    anyhow::ensure!(plan.known_at.is_none(), "use Memory::retrieve_history for a recorded-time cutoff");
+    try_retrieve_inner(idx, state, reg, plan, unfiled, budget_tokens, None)
+}
+
+pub(crate) fn try_retrieve_temporal(
+    idx: &Index, state: &State, reg: &Registry, plan: &QueryPlan, unfiled: &[Note], budget: usize,
+    knowledge: &Knowledge,
+) -> Result<Bundle> {
+    try_retrieve_inner(idx, state, reg, plan, unfiled, budget, Some(Events::new(knowledge, plan)))
+}
+
+fn try_retrieve_inner(
+    idx: &Index, state: &State, reg: &Registry, plan: &QueryPlan, unfiled: &[Note],
+    budget_tokens: usize, events: Option<Events<'_>>,
+) -> Result<Bundle> {
     let (ents, unknown) = resolve_names(reg, &plan.entities);
+    let history = |types: &[String]| {
+        match &events {
+            Some(events) => Ok(events.history(state, reg, plan, &ents, types)),
+            None => history_items(idx, state, reg, plan, &ents, types),
+        }
+    };
     let mut raw: Vec<(BundleItem, Option<(String, String)>)> = Vec::new();
     match plan.mode {
         Mode::Current => {
-            raw.extend(current_rows(state, reg, plan, &ents).into_iter().map(|i| (i, None)));
+            let rows = current_rows(state, reg, plan, &ents);
+            if let Some(events) = &events {
+                let supporting: BTreeSet<_> = rows.iter().flat_map(|row| &row.facts).collect();
+                raw.extend(supporting.into_iter().filter_map(|id| state.facts.get(id))
+                    .filter_map(|fact| events.item(fact, reg, plan)).map(|item| (item, None)));
+            }
+            raw.extend(rows.into_iter().map(|i| (i, None)));
             // Kinds with no state row come from the facts.
             let hist: Vec<String> =
                 plan.types.iter().filter(|t| ["shipped", "meeting", "idea"].contains(&t.as_str())).cloned().collect();
             if !hist.is_empty() {
-                raw.extend(history_items(idx, state, reg, plan, &ents, &hist)?);
+                raw.extend(history(&hist)?);
             }
         }
-        Mode::History => raw.extend(history_items(idx, state, reg, plan, &ents, &plan.types)?),
+        Mode::History => raw.extend(history(&plan.types)?),
+        Mode::Search if plan.known_at.is_some() || plan.effective_on.is_some() => {
+            let terms: Vec<_> = plan.terms.iter().chain(plan.entities.iter())
+                .map(|term| fold(term)).filter(|term| !term.is_empty()).collect();
+            if let Some(events) = &events {
+                raw.extend(state.facts.values()
+                    .filter_map(|fact| events.item(fact, reg, plan))
+                    .filter(|item| {
+                        let quoted = item.quote.as_deref().map(fold).unwrap_or_default();
+                        let body = fold(&item.text);
+                        terms.iter().any(|term| quoted.contains(term) || body.contains(term))
+                    }).map(|item| (item, None)));
+            }
+        }
         Mode::Search => {
             let mut terms: Vec<String> = plan.terms.iter().chain(unknown.iter()).cloned().collect();
             if terms.is_empty() {
@@ -486,7 +661,11 @@ pub fn try_retrieve(
                     }
                     if hit.kind == "fact" {
                         if let Some(f) = state.facts.get(&FactId::new(hit.id.clone())) {
-                            raw.push((fact_item(f, reg), None));
+                            if let Some(item) = events.as_ref().map_or_else(
+                                || Some(fact_item(f, reg)), |events| events.item(f, reg, plan),
+                            ) {
+                                raw.push((item, None));
+                            }
                         }
                     } else if let Some(text) = idx.note_text(&hit.id)? {
                         raw.push((
@@ -752,13 +931,20 @@ pub fn ask(
     let mut m = crate::memory::Memory::shared(kb)?;
     let mut retried = false;
     let bundle = loop {
-        let planned = plan(model, question, &m.reg, now.date_naive()).context("planning the lookup")?;
+        let planned = if m.k.scoped_identity {
+            plan_temporal(model, question, &m.reg, now)
+        } else {
+            plan(model, question, &m.reg, now.date_naive())
+        }.context("planning the lookup")?;
         let (current, idx) = crate::memory::consistent(kb)?;
         if std::sync::Arc::ptr_eq(&m, &current)
             || crate::index::source_id(&m.k, &m.notes)? == crate::index::source_id(&current.k, &current.notes)?
         {
-            break current.retrieve(&idx, &planned, cfg.bundle_budget_tokens)
-                .context("retrieving from the index")?;
+            break if planned.known_at.is_some() {
+                crate::memory::Memory::retrieve_history(kb, &idx, &planned, cfg.bundle_budget_tokens)
+            } else {
+                current.retrieve(&idx, &planned, cfg.bundle_budget_tokens)
+            }.context("retrieving evidence")?;
         }
         drop(idx);
         anyhow::ensure!(!retried, "memory changed during planning, retry");

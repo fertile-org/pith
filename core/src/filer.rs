@@ -11,7 +11,7 @@ use crate::kb::Kb;
 use crate::llm::{JsonRequest, Model, ModelError};
 use crate::records::{CorrectionSource, FiledLine, Outcome, Record, Status};
 use crate::store::{self, Knowledge};
-use crate::validate::{validate, Validated};
+use crate::validate::{validate_for_device, Validated};
 use crate::{index, state, views};
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Duration, FixedOffset};
@@ -215,7 +215,7 @@ fn file_batch_locked(
             return finish(kb, m, batch, id, 0, 0, failed, 0);
         }
     };
-    let v1 = validate(first, &ctx, reg, st, &by, &id, now);
+    let v1 = validate_for_device(first, &ctx, reg, st, &by, &id, now, Some(&kb.device));
 
     let needs_retry: Vec<&Note> = batch
         .iter()
@@ -242,7 +242,7 @@ fn file_batch_locked(
         let ctx2 = m.filing(&subset, cfg);
         match ask(model, &retry_request(&ctx2, &reasons)) {
             Ok(out) => {
-                v2 = validate(first_entries(out), &ctx2, reg, st, &by, &id, now);
+                v2 = validate_for_device(first_entries(out), &ctx2, reg, st, &by, &id, now, Some(&kb.device));
                 records.extend(v2.records.iter().cloned());
                 for e in &v2.entities {
                     if !entities.iter().any(|x| x.op == e.op) {
@@ -291,7 +291,9 @@ fn file_batch_locked(
         .iter()
         .filter(|r| matches!(r, Record::Fact(f) if f.status == Status::Unconfirmed))
         .count();
-    store::append_batch(kb, &id, &records, &entities, &lines, now)?;
+    let mut assertions = v1.assertions;
+    assertions.extend(v2.assertions);
+    store::append_batch_with_assertions(kb, &id, &records, &entities, &lines, &assertions, now)?;
     finish(kb, m, batch, id, filed_n, no_facts_n, failed, unconfirmed)
 }
 

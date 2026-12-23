@@ -1,6 +1,7 @@
 //! Extraction request: gather the context a batch needs, build the model
 //! request, and define the shape the model must answer in.
 
+use crate::assertions::{EventBasis, EventRole};
 use crate::config::Config;
 use crate::entities::{entity_id, EntityKind, Registry, Resolution};
 use crate::ids::{EntityId, FactId, NoteId};
@@ -30,6 +31,7 @@ pub struct EntitySummary {
 #[derive(Debug, Clone)]
 pub struct BatchContext {
     pub notes: Vec<Prepared>,
+    pub temporal: bool,
     pub entities: Vec<EntitySummary>,
     pub open_items: Vec<(EntityId, ItemState)>,
     pub recent: Vec<(Note, Vec<Fact>)>,
@@ -107,6 +109,19 @@ pub struct RawFact {
     pub speaker: Option<String>,
     #[serde(default)]
     pub unsure: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<RawEvent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawEvent {
+    pub role: EventRole,
+    pub basis: EventBasis,
+    pub when: Option<When>,
+    pub date_text: Option<String>,
+    pub condition: Option<String>,
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -309,11 +324,11 @@ pub fn gather(
         Some(t) => (t.date_naive(), *t.offset()),
         None => (Utc::now().date_naive(), FixedOffset::east_opt(0).expect("utc")),
     };
-    BatchContext { notes, entities: matched.into_values().collect(), open_items, recent, today, tz }
+    BatchContext { notes, temporal: k.scoped_identity, entities: matched.into_values().collect(), open_items, recent, today, tz }
 }
 
-fn schema() -> Value {
-    let fact = json!({
+fn schema(temporal: bool) -> Value {
+    let mut fact = json!({
         "type": "object",
         "required": ["type", "quote"],
         "properties": {
@@ -341,6 +356,30 @@ fn schema() -> Value {
             "unsure": {"type": "boolean"}
         }
     });
+    if temporal {
+        fact["properties"]["event"] = json!({
+            "type": "object",
+            "required": ["role", "basis"],
+            "properties": {
+                "role": {"enum": ["observed", "planned", "due"]},
+                "basis": {"enum": ["explicit", "relative", "capture_inferred", "unknown"]},
+                "when": {
+                    "oneOf": [
+                        {"type": "string", "format": "date"},
+                        {"type": "object", "required": ["from", "to"], "properties": {
+                            "from": {"type": "string", "format": "date"},
+                            "to": {"type": "string", "format": "date"}
+                        }},
+                        {"type": "null"}
+                    ]
+                },
+                "date_text": {"type": ["string", "null"]},
+                "condition": {"type": ["string", "null"]},
+                "reason": {"type": ["string", "null"]}
+            },
+            "additionalProperties": false
+        });
+    }
     json!({
         "type": "object",
         "required": ["notes"],
@@ -415,9 +454,13 @@ pub fn request(ctx: &BatchContext) -> JsonRequest {
         "open_items": open_items,
         "recent": recent,
     });
+    let mut system = include_str!("../prompts/extract.md").to_string();
+    if ctx.temporal {
+        system.push_str(include_str!("../prompts/extract-temporal.md"));
+    }
     JsonRequest {
-        system: include_str!("../prompts/extract.md").to_string(),
+        system,
         user: user.to_string(),
-        schema: schema(),
+        schema: schema(ctx.temporal),
     }
 }

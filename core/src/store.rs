@@ -6,7 +6,7 @@ use crate::entities::{EntityOp, EntityRecord};
 use crate::ids::{AssertionId, BatchId, FactId, NoteId};
 use crate::inbox::{self, Note};
 use crate::kb::Kb;
-use crate::records::{Fact, FactBody, FiledLine, ItemOp, Outcome, Record};
+use crate::records::{Correction, CorrectionOp, Fact, FactBody, FiledLine, ItemOp, Outcome, Record};
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, FixedOffset};
 use regex::bytes::Regex;
@@ -138,6 +138,14 @@ fn write_batch(
     end_marker: bool,
 ) -> Result<()> {
     let format = crate::knowledge_format::version(&kb.root)?;
+    if format != crate::assertions::VERSION {
+        ensure!(!records.iter().any(|record| match record {
+            Record::Fact(Fact { body, .. }) | Record::Correction(Correction {
+                op: CorrectionOp::Replace { with: body, .. }, ..
+            }) => matches!(body, FactBody::Item { op: ItemOp::Plan, .. }),
+            _ => false,
+        }), "planned facts require knowledge format 2");
+    }
     if format == crate::assertions::VERSION {
         ensure!(
             !entities.iter().any(|entity| matches!(entity.op, EntityOp::Merge { .. })),
@@ -262,17 +270,26 @@ type AssertionHistory = BTreeMap<AssertionId, Assertion>;
 
 /// Read every device folder and apply the completeness and dedupe rules.
 pub fn load(kb: &Kb) -> Result<Knowledge> {
-    load_snapshot(kb, None, None).map(|(knowledge, _)| knowledge)
+    load_snapshot(kb, None, None, None).map(|(knowledge, _)| knowledge)
 }
 
 pub(crate) fn load_with_notes(kb: &Kb, notes: &[Note]) -> Result<Knowledge> {
-    load_snapshot(kb, Some(notes), None).map(|(knowledge, _)| knowledge)
+    load_snapshot(kb, Some(notes), None, None).map(|(knowledge, _)| knowledge)
+}
+
+pub(crate) fn load_known_at(
+    kb: &Kb,
+    notes: &[Note],
+    known_at: DateTime<FixedOffset>,
+) -> Result<Knowledge> {
+    load_snapshot(kb, Some(notes), None, Some(known_at)).map(|(knowledge, _)| knowledge)
 }
 
 fn load_snapshot(
     kb: &Kb,
     notes: Option<&[Note]>,
     new_batch: Option<&BatchId>,
+    known_at: Option<DateTime<FixedOffset>>,
 ) -> Result<(Knowledge, AssertionHistory)> {
     let format = crate::knowledge_format::version(&kb.root)?;
     let mut records = Vec::new();
@@ -335,6 +352,14 @@ fn load_snapshot(
         );
     }
 
+    // Historical winners and corrections are resolved over complete batches
+    // visible at the requested recorded time.
+    let all_ends = known_at.map(|cutoff| {
+        let all = ends.clone();
+        ends.retain(|_, at| *at <= cutoff);
+        all
+    });
+
     // Per note, the complete batch with the earliest end marker wins; failed
     // lines never take part.
     let mut winner: HashMap<NoteId, (DateTime<FixedOffset>, BatchId)> = HashMap::new();
@@ -359,7 +384,7 @@ fn load_snapshot(
             .chain(records.iter().map(record_batch))
             .collect();
         for log in memory_logs {
-            log.read(format, &ends, &winner, &legacy_batches, &mut history, &mut candidates)?;
+            log.read(format, all_ends.as_ref().unwrap_or(&ends), known_at, &winner, &legacy_batches, &mut history, &mut candidates)?;
         }
         let decision_batches: HashSet<_> = history.values()
             .filter(|a| matches!(a.body, AssertionBody::Decision { .. }))
@@ -421,6 +446,7 @@ impl MemoryLog {
         &self,
         format: u32,
         all_ends: &HashMap<BatchId, DateTime<FixedOffset>>,
+        known_at: Option<DateTime<FixedOffset>>,
         winner: &HashMap<NoteId, (DateTime<FixedOffset>, BatchId)>,
         legacy_batches: &HashSet<&BatchId>,
         history: &mut AssertionHistory,
@@ -464,7 +490,9 @@ impl MemoryLog {
                 "{}: assertion has a foreign batch marker",
                 context()
             );
-            if !eligible(complete, None) {
+            if !eligible(complete, None)
+                || known_at.is_some_and(|cutoff| all_ends[&batch] > cutoff)
+            {
                 continue;
             }
             let result = (|| {
@@ -715,7 +743,7 @@ fn validate_append(
     assertions: &[Assertion],
 ) -> Result<()> {
     let notes = inbox::read_all(kb)?;
-    let (prior, mut history) = load_snapshot(kb, Some(&notes), Some(batch))?;
+    let (prior, mut history) = load_snapshot(kb, Some(&notes), Some(batch), None)?;
     ensure!(
         records.iter().all(|record| record_batch(record) == batch)
             && entities.iter().all(|entity| &entity.batch == batch)

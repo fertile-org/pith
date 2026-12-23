@@ -325,6 +325,8 @@ fn phase_one(case: &Case, f: &Fixture) -> Prediction {
             types: vec![],
             from: None,
             to: None,
+            known_at: None,
+            effective_on: None,
             mode: Mode::Search,
             terms: vec![case.text.clone()],
         };

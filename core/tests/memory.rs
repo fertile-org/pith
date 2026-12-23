@@ -41,6 +41,8 @@ fn cross_device_waiting_is_visible_to_ask() {
         types: vec![],
         from: None,
         to: None,
+        known_at: None,
+        effective_on: None,
     };
     let b = m.retrieve(&Index::open(&kb).unwrap(), &p, 6000).unwrap();
     assert!(b

@@ -1391,3 +1391,312 @@ fn ordinary_project_link_preflight_rejects_a_new_parent_cycle() {
     assert!(format!("{error:#}").contains("parent cycle"));
     assert!(!store::load(&kb).unwrap().batch_ends.contains_key(&batch));
 }
+
+#[test]
+fn conditional_restart_stays_separate_through_filing_questions_and_ask() {
+    use pith_core::{
+        ask::{self, Mode, QueryPlan},
+        assertions::{EventBasis, EventRole},
+        config::Config,
+        llm::{JsonRequest, Model, ModelError},
+        questions,
+        records::{Correction, CorrectionOp, CorrectionSource, Doubt, ItemOp, ItemStatus, When},
+    };
+
+    let (dir, kb) = common::setup();
+    format_two(&kb);
+    let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap();
+    let dec_22 = at("2026-12-22T00:30:00+07:00");
+    let jan_1 = at("2027-01-01T10:00:00+07:00");
+    let jan_3 = at("2027-01-03T10:00:00+07:00");
+    let add_filed = |text: &str, when, facts: Vec<serde_json::Value>| {
+        let note = common::add(&kb, text, when);
+        let reply = json!({"notes":[{"note":note.id,"facts":facts}]});
+        let report = common::file(&kb, &dir.path().join("temporal-replies"), &[note.clone()], reply, when);
+        assert_eq!(report.filed, 1);
+        note
+    };
+
+    let older = dec_22 - chrono::Duration::days(1);
+    let seed = new_batch_id();
+    let item = item_id("topup-voucher-feature");
+    store::append_batch(&kb, &seed, &[], &[pith_core::entities::EntityRecord {
+        batch: seed.clone(), at: older - common::secs(1), status: Status::Confirmed,
+        op: pith_core::entities::EntityOp::Create {
+            id: item.clone(), kind: pith_core::entities::EntityKind::Item,
+            name: "Topup voucher feature".into(),
+        },
+    }], &[], older - common::secs(1)).unwrap();
+    let due_quote = "Topup voucher feature is due Dec 30.";
+    add_filed(due_quote, older, vec![json!({
+        "type":"item","op":"plan","item":"Topup voucher feature","quote":due_quote,
+        "event":{"role":"planned","basis":"explicit","when":"2026-12-30","date_text":"Dec 30"}
+    })]);
+    let dropped_quote = "Topup legacy voucher was dropped.";
+    add_filed(dropped_quote, older + common::secs(1), vec![json!({
+        "type":"item","op":"status","item":"Topup legacy voucher","to_status":"dropped","quote":dropped_quote
+    })]);
+
+    let blocked = "Topup voucher feature is stopped by compliance";
+    let planned = "we will continue to run it again in 1/1/2027 after unblock";
+    let update = add_filed(&format!("{blocked}, {planned}."), dec_22, vec![
+        json!({"type":"item","op":"status","item":"Topup voucher feature","to_status":"blocked",
+            "quote":blocked,"when":"2027-01-01","when_text":"1/1/2027",
+            "event":{"role":"observed","basis":"capture_inferred","reason":"stopped by compliance"}}),
+        json!({"type":"item","op":"status","item":"Topup voucher feature","to_status":"in_progress",
+            "quote":planned,"event":{"role":"planned","basis":"explicit","when":"2027-01-01",
+                "date_text":"1/1/2027","condition":"after unblock"}}),
+    ]);
+    let memory = memory::Memory::load(&kb).unwrap();
+    let status = &memory.st.items[&item];
+    assert_eq!(status.status, ItemStatus::Blocked);
+    assert_eq!(status.since, Some(dec_22.date_naive()));
+    assert_eq!(status.due, Some(When::Day("2026-12-30".parse().unwrap())));
+    assert!(memory.k.assertions.iter().any(|assertion| matches!(
+        assertion.body, AssertionBody::Event { role: EventRole::Due, .. }
+    ) && assertion.sources.iter().any(|source| source.quote == due_quote)));
+    assert!(memory.st.items.values().any(|state| state.status == ItemStatus::Dropped));
+    let status_fact = memory.st.facts.values().find(|fact| fact.note == update.id
+        && matches!(fact.body, FactBody::Item { op: ItemOp::Status, .. })).unwrap();
+    assert!(status_fact.doubts.iter().all(|doubt| *doubt != Doubt::RelativeDate));
+    assert!(!questions::derive(&memory.k, &memory.reg, &memory.st).iter().any(|question| {
+        question.kind == Doubt::RelativeDate && question.facts.contains(&status_fact.id)
+    }));
+    assert!(memory.k.assertions.iter().any(|assertion| matches!(
+        &assertion.body, AssertionBody::Event {
+            role: EventRole::Observed, basis: EventBasis::CaptureInferred, reason: Some(reason),
+            when: Some(When::Day(day)), ..
+        } if reason == "stopped by compliance" && *day == dec_22.date_naive()
+    )));
+    assert!(memory.k.assertions.iter().any(|assertion| matches!(
+        &assertion.body, AssertionBody::Event {
+            role: EventRole::Planned, condition: Some(condition), when: Some(When::Day(day)), ..
+        } if condition == "after unblock" && *day == jan_1.date_naive() &&
+            assertion.sources.iter().any(|source| source.quote == planned)
+    )));
+
+    let ambiguous = "Topup voucher feature check-in is planned for 1/2 after approval.";
+    let review = add_filed(ambiguous, dec_22 + common::secs(1), vec![json!({
+        "type":"item","op":"plan","item":"Topup voucher feature","quote":ambiguous,
+        "event":{"role":"planned","basis":"explicit","when":"2027-02-01",
+            "date_text":"1/2","condition":"after approval"}
+    })]);
+    let review_memory = memory::Memory::load(&kb).unwrap();
+    let ambiguity = review_memory.st.facts.values().find(|fact| fact.note == review.id).unwrap();
+    assert!(questions::derive(&review_memory.k, &review_memory.reg, &review_memory.st).iter().any(|question| {
+        question.kind == Doubt::RelativeDate && question.facts.contains(&ambiguity.id)
+    }));
+
+    let range = "Tính năng voucher của Topup dự kiến chạy lại vào tuần sau nếu được duyệt";
+    add_filed(range, dec_22 + common::secs(1), vec![json!({
+        "type":"item","op":"plan","item":"Topup voucher feature","quote":range,
+        "event":{"role":"planned","basis":"relative","when":{"from":"2026-12-28","to":"2027-01-03"},
+            "date_text":"tuần sau","condition":"nếu được duyệt"}
+    })]);
+    let unknown = "Tính năng voucher của Topup dự kiến chạy lại sau khi được duyệt";
+    add_filed(unknown, dec_22 + common::secs(2), vec![json!({
+        "type":"item","op":"plan","item":"Topup voucher feature","quote":unknown,
+        "event":{"role":"planned","basis":"unknown","condition":"sau khi được duyệt"}
+    })]);
+    let restart = "Tính năng voucher của Topup đã chạy lại ngày 3 tháng 1.";
+    add_filed(restart, jan_3, vec![json!({
+        "type":"item","op":"status","item":"Topup voucher feature","to_status":"in_progress","quote":restart,
+        "event":{"role":"observed","basis":"explicit","when":"2027-01-03","date_text":"3 tháng 1"}
+    })]);
+    assert_eq!(memory::Memory::load(&kb).unwrap().st.items[&item].since, Some(jan_3.date_naive()));
+
+    let (current, idx) = memory::consistent(&kb).unwrap();
+    let mut plan = QueryPlan {
+        entities: vec!["Topup voucher feature".into()], types: vec!["item".into()],
+        mode: Mode::Current, terms: vec![], from: None, to: None, known_at: None,
+        effective_on: Some(jan_1.date_naive()),
+    };
+    let bundle = current.retrieve(&idx, &plan, 8000).unwrap();
+    assert!(bundle.items.iter().any(|item| item.kind == "row" && item.text.contains("blocked")));
+    assert!(!bundle.items.iter().any(|item| item.quote.as_deref() == Some(restart)));
+
+    drop(idx);
+    let correction_batch = new_batch_id();
+    let corrected_day: chrono::NaiveDate = "2026-12-21".parse().unwrap();
+    store::append_batch(&kb, &correction_batch, &[Record::Correction(Correction {
+        id: new_fact_id(), batch: correction_batch.clone(), at: jan_3,
+        source: CorrectionSource::Owner, status: Status::Confirmed, resolves: None,
+        op: CorrectionOp::Replace { fact: status_fact.id.clone(), with: status_fact.body.clone(),
+            when: Some(When::Day(corrected_day)) },
+    })], &[], &[], jan_3).unwrap();
+
+    struct HistoryAsk(serde_json::Value);
+    impl Model for HistoryAsk {
+        fn complete_json(&self, req: &JsonRequest) -> Result<serde_json::Value, ModelError> {
+            if req.schema["properties"].get("known_at").is_some() {
+                return Ok(self.0.clone());
+            }
+            Ok(json!({"summary":"", "claims":[]}))
+        }
+        fn label(&self) -> String { "temporal-test".into() }
+    }
+    let look_up = |known_at| {
+        let model = HistoryAsk(json!({"entities":["Topup voucher feature"],"types":["item"],
+            "mode":"history","terms":[],"known_at":known_at,"effective_on":"2027-01-01"}));
+        ask::ask(&kb, &model, &Config::default(), "What was known about the restart?", jan_3).unwrap().1
+    };
+    let old = look_up(dec_22 + common::secs(2));
+    let newer = look_up(jan_3);
+    for (bundle, day) in [(&old, dec_22.date_naive()), (&newer, corrected_day)] {
+        assert!(bundle.items.iter().any(|i| i.quote.as_deref() == Some(blocked) && i.date == Some(day)));
+        assert!(bundle.items.iter().any(|i| i.quote.as_deref() == Some(planned) && i.text.contains("after unblock")));
+        assert!(bundle.items.iter().any(|i| i.quote.as_deref() == Some(range) && i.text.contains("2026-12-28 to 2027-01-03")));
+        assert!(bundle.items.iter().any(|i| i.quote.as_deref() == Some(unknown) && i.date.is_none()));
+        assert!(!bundle.items.iter().any(|i| i.quote.as_deref() == Some(restart)));
+    }
+    plan.mode = Mode::History;
+    plan.effective_on = Some(jan_3.date_naive());
+    let (current, idx) = memory::consistent(&kb).unwrap();
+    plan.known_at = Some(dec_22);
+    assert!(current.retrieve(&idx, &plan, 8000).is_err());
+    assert!(ask::try_retrieve(&idx, &current.st, &current.reg, &plan, &[], 8000).is_err());
+    let prior = memory::Memory::retrieve_history(&kb, &idx, &plan, 8000).unwrap();
+    assert!(prior.items.iter().any(|i| i.quote.as_deref() == Some(blocked) && i.date == Some(dec_22.date_naive())));
+    plan.known_at = None;
+    assert!(current.retrieve(&idx, &plan, 8000).unwrap().items.iter().any(|i| {
+        i.quote.as_deref() == Some(restart) && i.date == Some(jan_3.date_naive())
+    }));
+}
+
+#[test]
+fn mixed_whole_note_quotes_do_not_file_as_temporal_status() {
+    use pith_core::{
+        config::Config,
+        llm::{JsonRequest, Model, ModelError},
+    };
+
+    struct WholeNoteReply(serde_json::Value);
+    impl Model for WholeNoteReply {
+        fn complete_json(&self, _: &JsonRequest) -> Result<serde_json::Value, ModelError> {
+            Ok(self.0.clone())
+        }
+        fn label(&self) -> String { "whole-note-test".into() }
+    }
+
+    let (_dir, kb) = common::setup();
+    format_two(&kb);
+    let notes = [
+        "Topup is blocked; plan to restart Jan 1 after unblock",
+        "Topup is blocked. Restart Jan 1 after unblock.",
+        "Topup voucher feature is stopped by compliance, we will continue to run it again in 1/1/2027 after unblock.",
+    ].into_iter().enumerate().map(|(i, text)| common::add(&kb, text, common::t0() + common::secs(i as i64)))
+        .collect::<Vec<_>>();
+    let reply = json!({"notes":notes.iter().map(|note| json!({"note":note.id,"facts":[{
+        "type":"item","op":"status","item":"Topup","to_status":"blocked","quote":note.text,
+        "event":{"role":"observed","basis":"explicit","when":"2027-01-01"}
+    }]})).collect::<Vec<_>>()});
+    let report = filer::file_batch(
+        &kb, &WholeNoteReply(reply), &Config::default(), &notes, common::t0() + common::secs(2),
+    ).unwrap();
+    assert_eq!(report.filed, 0);
+    assert_eq!(report.failed.len(), notes.len());
+    assert!(report.failed.iter().all(|(_, reason)| reason.contains("more than one event clause")));
+    let memory = memory::Memory::load(&kb).unwrap();
+    assert!(memory.st.items.is_empty());
+    assert!(memory.k.assertions.is_empty());
+}
+
+#[test]
+fn future_language_cannot_set_actual_status_or_borrow_a_replacement_date() {
+    use pith_core::{assertions::EventRole, records::{CorrectionOp, ItemStatus, When}};
+
+    let (dir, kb) = common::setup();
+    format_two(&kb);
+    let clock = common::t0();
+    let initial = common::add(&kb, "TOPUP-1 is blocked.", clock);
+    let reply = json!({"notes":[{"note":initial.id,"facts":[{
+        "type":"item","op":"status","item":"TOPUP-1","to_status":"blocked","quote":initial.text
+    }]}]});
+    common::file(&kb, &dir.path().join("before"), &[initial.clone()], reply, clock);
+    let initial_id = memory::Memory::load(&kb).unwrap().st.facts.values()
+        .find(|fact| fact.note == initial.id).unwrap().id.clone();
+
+    let notes = [
+        "We will restart TOPUP-1 after unblock.",
+        "Chúng tôi sẽ chạy lại TOPUP-1 sau khi được duyệt.",
+        "Restart TOPUP-1 after unblock.",
+        "Chạy lại TOPUP-1 sau khi được duyệt.",
+        "Restart TOPUP-1 on 1.1.2027 after unblock.",
+        "TOPUP-1 can restart after unblock.",
+        "TOPUP-1 will restart on Jan 1.",
+    ].into_iter().enumerate().map(|(i, text)| common::add(&kb, text, clock + common::secs(1 + i as i64)))
+        .collect::<Vec<_>>();
+    let reply = json!({"notes":notes.iter().map(|note| json!({"note":note.id,"facts":[{
+        "type":"item","op":if note.text.contains("will restart on") { "due" } else { "status" },
+        "item":"TOPUP-1","to_status":"in_progress","quote":note.text,
+        "event":{"role":"observed","basis":"capture_inferred"}
+    }]})).collect::<Vec<_>>()});
+    common::file(&kb, &dir.path().join("future"), &notes, reply, clock + common::secs(8));
+    let memory = memory::Memory::load(&kb).unwrap();
+    assert_eq!(memory.st.items[&item_id("topup-1")].status, ItemStatus::Blocked);
+    assert_eq!(memory.st.items[&item_id("topup-1")].due, None);
+    assert_eq!(memory.k.assertions.iter().filter(|assertion| matches!(
+        assertion.body, AssertionBody::Event { role: EventRole::Planned, .. }
+    )).count(), notes.len());
+    assert!(memory.k.assertions.iter().any(|assertion| matches!(&assertion.body,
+        AssertionBody::Event { role: EventRole::Planned, condition: Some(condition), when: Some(When::Day(day)), .. }
+            if condition == "after unblock" && *day == "2027-01-01".parse().unwrap()
+    )));
+
+    let correction = common::add(&kb, "Correction: TOPUP-1 remained blocked.", clock + common::secs(9));
+    let reply = json!({"notes":[{"note":correction.id,"corrections":[{
+        "op":"replace","fact":initial_id,"quote":correction.text,
+        "with":{"type":"item","op":"status","item":"TOPUP-1","to_status":"blocked",
+            "quote":"TOPUP-1 remained blocked.","when":"2027-01-01",
+            "event":{"role":"observed","basis":"capture_inferred"}}
+    }]}]});
+    let report = common::file(&kb, &dir.path().join("replace"), &[correction], reply, clock + common::secs(9));
+    assert_eq!(report.filed, 1);
+    let memory = memory::Memory::load(&kb).unwrap();
+    assert!(memory.k.records.iter().any(|record| {
+        matches!(record, Record::Correction(c) if matches!(&c.op, CorrectionOp::Replace {
+            fact, when: None, ..
+        } if fact == &initial_id))
+    }));
+    assert_eq!(memory.st.facts[&initial_id].when, Some(When::Day(clock.date_naive())));
+}
+
+#[test]
+fn temporal_dates_use_whole_clauses_and_review_unrelated_days() {
+    use pith_core::{assertions::{EventBasis, EventRole}, records::{Doubt, When}};
+
+    let (dir, kb) = common::setup();
+    format_two(&kb);
+    let clock = chrono::DateTime::parse_from_rfc3339("2026-12-22T10:00:00+07:00").unwrap();
+    let cases = [
+        ("TOPUP-1 was blocked on 2026-12-20.", "observed", "blocked", "capture_inferred"),
+        ("TOPUP-1 was blocked from Dec 19 to 2026-12-20.", "observed", "Dec 19 to 2026-12-20", "explicit"),
+        ("TOPUP-1 was blocked on Dec 19 or Dec 20.", "observed", "Dec 19", "explicit"),
+    ];
+    let notes: Vec<_> = cases.iter().enumerate().map(|(i, (text, ..))| {
+        common::add(&kb, text, clock + common::secs(i as i64))
+    }).collect();
+    let reply = json!({"notes":notes.iter().zip(cases).map(|(note, (_, role, excerpt, basis))| {
+        json!({"note":note.id,"facts":[{
+            "type":"item","op":"status","item":"TOPUP-1","to_status":"blocked","quote":note.text,
+            "event":{"role":role,"basis":basis,"date_text":excerpt}
+        }]})
+    }).collect::<Vec<_>>()});
+    let report = common::file(&kb, &dir.path().join("date-clauses"), &notes, reply, clock + common::secs(3));
+    assert_eq!(report.filed, notes.len());
+    let memory = memory::Memory::load(&kb).unwrap();
+    let facts: BTreeMap<_, _> = memory.st.facts.values().map(|fact| (&fact.note, fact)).collect();
+    let day = |date: &str| date.parse().unwrap();
+    assert_eq!(facts[&notes[0].id].when, Some(When::Day(day("2026-12-20"))));
+    assert!(facts[&notes[0].id].doubts.contains(&Doubt::RelativeDate));
+    assert_eq!(facts[&notes[1].id].when, Some(When::Range {
+        from: day("2026-12-19"), to: day("2026-12-20"),
+    }));
+    assert!(!facts[&notes[1].id].doubts.contains(&Doubt::RelativeDate));
+    assert_eq!(facts[&notes[2].id].when, None);
+    assert!(facts[&notes[2].id].doubts.contains(&Doubt::RelativeDate));
+    assert!(memory.k.assertions.iter().any(|assertion| matches!(
+        &assertion.body, AssertionBody::Event { fact, role: EventRole::Observed, basis: EventBasis::Unknown, .. }
+            if fact == &facts[&notes[2].id].id
+    )));
+}

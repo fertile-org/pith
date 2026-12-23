@@ -37,6 +37,7 @@ fn note(id: &str, text: &str) -> Note {
 }
 fn ctx(notes: &[Note]) -> BatchContext {
     BatchContext {
+        temporal: false,
         notes: notes.iter().map(|n| prepare(n, true)).collect(),
         entities: vec![],
         open_items: vec![],

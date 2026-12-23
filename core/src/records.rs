@@ -37,6 +37,7 @@ pub enum ItemOp {
     Due,
     LinkProject,
     Comment,
+    Plan,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
