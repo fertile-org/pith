@@ -58,6 +58,7 @@ fn is_filed(l: &FiledLine) -> bool {
 
 /// Drop and recreate the index from `k`, `notes` and the computed `state`.
 pub fn rebuild(kb: &Kb, k: &Knowledge, notes: &[Note], state: &State) -> Result<()> {
+    crate::knowledge_format::check(&kb.root)?;
     std::fs::create_dir_all(kb.pith_dir())?;
     let dest = path(kb);
     // Build beside the live index and rename over it, so a failure keeps the old one.
@@ -91,6 +92,7 @@ pub fn refresh_locked(
     notes: &[Note],
     state: &State,
 ) -> Result<Option<usize>> {
+    crate::knowledge_format::check(&kb.root)?;
     let file = path(kb);
     if !file.try_exists()? {
         rebuild(kb, k, notes, state)?;

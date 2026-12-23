@@ -74,6 +74,7 @@ fn write_batch(
     at: DateTime<FixedOffset>,
     end_marker: bool,
 ) -> Result<()> {
+    crate::knowledge_format::check(&kb.root)?;
     let dir = kb.facts_dir();
     fs::create_dir_all(&dir)?;
     append_lines(&dir.join(ENTITIES), entities)?;

@@ -233,6 +233,7 @@ pub fn append_locked(
 ) -> Result<Option<usize>> {
     use crate::records::{FactBody, Record};
     use rusqlite::OptionalExtension;
+    crate::knowledge_format::check(&kb.root)?;
     let Some(Record::Fact(f)) = after.k.records.last() else {
         return Ok(None);
     };

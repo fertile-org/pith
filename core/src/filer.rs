@@ -164,11 +164,13 @@ fn first_line(text: &str) -> String {
 /// Exclusive, blocking lock serialising everything that writes facts or
 /// derived files. Held until the returned file is dropped.
 pub(crate) fn write_lock(kb: &Kb) -> Result<File> {
+    crate::knowledge_format::check(&kb.root)?;
     std::fs::create_dir_all(kb.pith_dir())?;
     let path = kb.pith_dir().join("write.lock");
     let f = OpenOptions::new().create(true).truncate(false).write(true).open(&path)
         .with_context(|| format!("opening {}", path.display()))?;
     FileExt::lock(&f).with_context(|| format!("locking {}", path.display()))?;
+    crate::knowledge_format::check(&kb.root)?;
     Ok(f)
 }
 
@@ -390,6 +392,7 @@ pub fn run_once(
 
 /// Hold `.pith/worker.lock` for as long as the returned file lives.
 pub fn acquire_worker_lock(kb: &Kb) -> Result<File> {
+    crate::knowledge_format::check(&kb.root)?;
     std::fs::create_dir_all(kb.pith_dir())?;
     let path = kb.pith_dir().join("worker.lock");
     let f = OpenOptions::new().create(true).truncate(false).write(true).open(&path)

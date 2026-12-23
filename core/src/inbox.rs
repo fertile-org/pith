@@ -41,6 +41,7 @@ fn escape(text: &str) -> String {
 
 /// Append a note to this device's inbox file for `now`'s local date.
 pub fn append(kb: &Kb, text: &str, now: DateTime<FixedOffset>) -> Result<Note> {
+    crate::knowledge_format::check(&kb.root)?;
     if text.trim().is_empty() {
         bail!("note text is empty");
     }
@@ -48,7 +49,6 @@ pub fn append(kb: &Kb, text: &str, now: DateTime<FixedOffset>) -> Result<Note> {
     let id = new_note_id(now.naive_local());
     let entry = format!("## {} · {}\n{}\n\n", now.format("%H:%M:%S%:z"), id, escape(&text));
 
-    fs::create_dir_all(kb.inbox_dir())?;
     fs::create_dir_all(kb.pith_dir())?;
     let path = kb.inbox_dir().join(format!("{}.md", now.format("%Y-%m-%d")));
 
@@ -60,6 +60,8 @@ pub fn append(kb: &Kb, text: &str, now: DateTime<FixedOffset>) -> Result<Note> {
         .context("opening inbox lock")?;
     FileExt::lock(&lock).context("locking inbox")?;
     let result = (|| -> Result<()> {
+        crate::knowledge_format::check(&kb.root)?;
+        fs::create_dir_all(kb.inbox_dir())?;
         let mut f = OpenOptions::new().create(true).read(true).append(true).open(&path)?;
         // A torn tail must not swallow the new header.
         let len = f.metadata()?.len();

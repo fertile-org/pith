@@ -2,6 +2,7 @@ pub mod config;
 pub mod git;
 pub mod ids;
 pub mod kb;
+mod knowledge_format;
 pub mod text;
 pub mod inbox;
 pub mod entities;

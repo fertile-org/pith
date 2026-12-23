@@ -33,6 +33,7 @@ pub fn consistent(kb: &Kb) -> Result<(Arc<Memory>, Index)> {
     use anyhow::Context;
     use fs4::{FileExt, TryLockError};
 
+    crate::knowledge_format::check(&kb.root)?;
     let m = Memory::shared(kb)?;
     match Index::checked(kb, &m.k, &m.notes) {
         Ok(idx) => return Ok((m, idx)),

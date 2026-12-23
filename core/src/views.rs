@@ -350,6 +350,7 @@ fn item_line(cx: &Ctx, id: &EntityId, st: &crate::state::ItemState, up: &str) ->
 /// Write every view, then delete files under `state/` that are no longer produced.
 pub fn write_all(kb: &Kb, state: &State, reg: &Registry, notes: &[Note]) -> Result<()> {
     let files = render(state, reg, notes);
+    crate::knowledge_format::check(&kb.root)?;
     for (rel, content) in &files {
         let path = kb.root.join(rel);
         if let Some(dir) = path.parent() {

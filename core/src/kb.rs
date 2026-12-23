@@ -65,6 +65,7 @@ impl Kb {
     }
 
     pub fn open(root: &Path) -> Result<Kb> {
+        crate::knowledge_format::check(root)?;
         if !root.join("facts").is_dir() {
             bail!("{} is not a knowledge base (run `pith init`)", root.display());
         }
@@ -110,6 +111,7 @@ impl Kb {
 
     /// Append new aliases for `person/me` (trim, NFC, skip empties/dupes). Name stays read-only.
     pub fn add_owner_aliases(&self, aliases: &[String]) -> Result<usize> {
+        let _lock = crate::filer::write_lock(self)?;
         let info = self.owner_info()?;
         let mut seen: HashSet<String> = std::iter::once(fold(&info.name))
             .chain(info.aliases.iter().map(|a| fold(a)))
