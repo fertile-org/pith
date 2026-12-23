@@ -2,6 +2,8 @@
 //! Shared helpers: a throwaway KB, notes, and recorded model replies built
 //! through the same request path the filer uses.
 
+pub mod personal;
+
 use chrono::{DateTime, Duration, FixedOffset};
 use pith_core::config::Config;
 use pith_core::entities::Registry;
