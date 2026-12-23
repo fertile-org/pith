@@ -359,6 +359,40 @@ fn append_rejects_divergence_and_missing_checkpoint() {
     }
 }
 
+#[test]
+fn narrow_append_declines_assertion_changes() {
+    use pith_core::assertions::Assertion;
+
+    let (_dir, kb, mut before, mut after) = append_fixture();
+    std::fs::write(kb.facts_root().join("FORMAT"), "2\n").unwrap();
+    let mut assertion: Assertion = serde_json::from_value(json!({
+        "v":2, "id":"a_ui", "device":kb.device, "batch":"b_alias",
+        "at":t0(), "origin":"inference", "status":"unconfirmed", "kind":"alias",
+        "subject":"item/proj-12", "value":"Project task",
+        "sources":[{"note":before.notes[0].id, "quote":before.notes[0].text}]
+    }))
+    .unwrap();
+    before.k.assertions.push(assertion.clone());
+    let before_state = projection(&kb);
+    for value in ["Project task", "Revised task"] {
+        assertion.at = assertion
+            .at
+            .with_timezone(&chrono::FixedOffset::east_opt(0).unwrap());
+        if let pith_core::assertions::AssertionBody::Alias { value: name, .. } = &mut assertion.body
+        {
+            *name = value.into();
+        }
+        after.k.assertions = vec![assertion.clone()];
+        index::rebuild(&kb, &before.k, &before.notes, &before.st).unwrap();
+        let predecessor = projection(&kb);
+        assert_ne!(predecessor, before_state);
+        assert_eq!(index::append_locked(&kb, &before, &after).unwrap(), None);
+        assert_eq!(projection(&kb), predecessor);
+    }
+    after.k.assertions.clone_from(&before.k.assertions);
+    assert_eq!(index::append_locked(&kb, &before, &after).unwrap(), Some(3));
+}
+
 // Restore the on-disk pair as if the writer died after spilling dirty pages.
 fn interrupt_refresh(kb: &Kb) {
     let path = kb.pith_dir().join("index.sqlite");

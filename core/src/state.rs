@@ -262,6 +262,7 @@ pub(crate) fn append_isolated(
 ) -> Option<Knowledge> {
     use std::collections::HashSet;
     if k.records.len() != old.k.records.len() + 1
+        || !crate::assertions::same_history(&old.k.assertions, &k.assertions)
         || k.entities != old.k.entities
         || old.k.entities.iter().zip(&k.entities).any(|(a, b)| a.at.offset() != b.at.offset())
         || !notes.starts_with(&old.notes)

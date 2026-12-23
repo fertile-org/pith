@@ -16,6 +16,7 @@ fn same_inputs(old: &Memory, notes: &[Note], k: &Knowledge) -> bool {
             .iter()
             .zip(&k.records)
             .all(|(a, b)| a.same_source(b))
+        && crate::assertions::same_history(&old.k.assertions, &k.assertions)
         && old.k.entities == k.entities
         && old.k.filed == k.filed
         && old.k.batch_ends == k.batch_ends

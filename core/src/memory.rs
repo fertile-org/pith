@@ -70,7 +70,9 @@ pub fn consistent(kb: &Kb) -> Result<(Arc<Memory>, Index)> {
 
 impl Memory {
     pub fn shared(kb: &Kb) -> Result<Arc<Self>> {
-        Self::observe(kb, inbox::read_all(kb)?, store::load(kb)?)
+        let notes = inbox::read_all(kb)?;
+        let knowledge = store::load_with_notes(kb, &notes)?;
+        Self::observe(kb, notes, knowledge)
     }
 
     pub(crate) fn observe(kb: &Kb, notes: Vec<Note>, k: Knowledge) -> Result<Arc<Self>> {

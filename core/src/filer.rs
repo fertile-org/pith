@@ -322,7 +322,7 @@ pub fn rebuild(kb: &Kb) -> Result<()> {
 
 fn rebuild_locked(kb: &Kb) -> Result<()> {
     let notes = inbox::read_all(kb)?;
-    let k = store::load(kb)?;
+    let k = store::load_with_notes(kb, &notes)?;
     let reg = Registry::from_knowledge(&k);
     let st = state::compute(&k, &notes, &reg);
     views::write_all(kb, &st, &reg, &notes)?;
@@ -365,7 +365,7 @@ pub fn run_once(
 ) -> Result<Option<BatchReport>> {
     let _lock = write_lock(kb)?;
     let notes = inbox::read_all(kb)?;
-    let k = store::load(kb)?;
+    let k = store::load_with_notes(kb, &notes)?;
     let waiting = unfiled(kb, &k, &notes, now);
     // A note that already failed is filed on its own, so one poison note cannot
     // keep failing the notes that arrived with it.

@@ -82,8 +82,7 @@ fn knowledge_from(facts: Vec<Fact>, ents: Vec<EntityRecord>, filed: Vec<FiledLin
         records: facts.into_iter().map(Record::Fact).collect(),
         entities: ents,
         filed,
-        batch_ends: Default::default(),
-        warnings: vec![],
+        ..Knowledge::default()
     }
 }
 

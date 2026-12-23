@@ -14,6 +14,11 @@ pub(super) fn source(k: &Knowledge, notes: &[Note]) -> Result<Vec<u8>> {
         &mut h,
         &(1u32, &k.records, &k.entities, &k.filed, &k.batch_ends),
     )?;
+    if !k.assertions.is_empty() {
+        let mut assertions: Vec<_> = k.assertions.iter().collect();
+        assertions.sort_by(|a, b| a.id.cmp(&b.id));
+        serde_json::to_writer(&mut h, &assertions)?;
+    }
     for n in notes {
         serde_json::to_writer(&mut h, &(&n.id, &n.device, n.captured_at, &n.text))?;
     }
