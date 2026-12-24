@@ -61,7 +61,7 @@ impl Graph {
         let mut graph = Self::default();
         let assertions: BTreeSet<_> = k.assertions.iter().map(|a| &a.id).collect();
         let replay = decision_replay(&k.assertions, day);
-        for (a, confirmed) in active_assertions_for_reg(k, reg, day) {
+        for (a, confirmed) in active_assertions_for_reg_in(k, reg, day, Some(items)) {
             use AssertionBody::*;
             let project = a.project.as_ref().map(|id| reg.canon(id));
             if project.as_ref().is_some_and(|id| reg.is_retracted(id)) {
@@ -657,15 +657,43 @@ fn quote_names_entity(reg: &Registry, project: Option<&EntityId>, entity: &Entit
     names.iter().any(|n| crate::extract::appears(&hay, &crate::text::fold(n)))
 }
 
+fn claim_project(
+    a: &Assertion,
+    reg: &Registry,
+    items: Option<&BTreeMap<EntityId, ItemState>>,
+) -> Option<EntityId> {
+    if let Some(project) = a.project.as_ref() {
+        return Some(reg.canon(project));
+    }
+    let items = items?;
+    let (from, to) = match &a.body {
+        AssertionBody::PartOf { from, to }
+        | AssertionBody::RelatedTo { from, to }
+        | AssertionBody::DependsOn { from, to } => (from, Some(to)),
+        AssertionBody::BlockedBy { from, to, .. } => (from, to.as_ref()),
+        _ => return None,
+    };
+    let scopes: BTreeSet<_> = std::iter::once(from)
+        .chain(to)
+        .filter_map(|id| items.get(id).and_then(|item| item.project.as_ref()).map(|project| reg.canon(project)))
+        .collect();
+    (scopes.len() == 1).then(|| scopes.into_iter().next().expect("one project"))
+}
+
 /// Whether a surviving source quote still semantically supports `a` on its own.
-fn source_supports_claim(a: &Assertion, s: &crate::assertions::AssertionSource, reg: Option<&Registry>) -> bool {
+fn source_supports_claim(
+    a: &Assertion,
+    s: &crate::assertions::AssertionSource,
+    reg: Option<&Registry>,
+    items: Option<&BTreeMap<EntityId, ItemState>>,
+) -> bool {
     match &a.body {
         AssertionBody::Event { fact, .. } => s.fact.as_ref() == Some(fact),
         AssertionBody::PartOf { from, to } => {
             if let Some(reg) = reg.filter(|r| r.get(from).is_some() && r.get(to).is_some()) {
-                let project = a.project.as_ref();
-                quote_names_entity(reg, project, from, &s.quote)
-                    && quote_names_entity(reg, project, to, &s.quote)
+                let project = claim_project(a, reg, items);
+                quote_names_entity(reg, project.as_ref(), from, &s.quote)
+                    && quote_names_entity(reg, project.as_ref(), to, &s.quote)
             } else {
                 // Synthetic assertions without registered endpoints fall back to source-note support.
                 true
@@ -681,6 +709,7 @@ fn active_assertions_inner<'a>(
     retracted_facts: &BTreeSet<FactId>,
     reg: Option<&Registry>,
     registry_exclusions: &[(Correction, BeliefExclusion)],
+    items: Option<&BTreeMap<EntityId, ItemState>>,
 ) -> (Vec<(&'a Assertion, bool)>, DecisionReplay) {
     let mut replay = decision_replay(assertions, day);
     let by_id: BTreeMap<&AssertionId, &Assertion> =
@@ -821,7 +850,7 @@ fn active_assertions_inner<'a>(
                 }
                 live_sources(a, retracted_facts)
                     .iter()
-                    .any(|s| !tainted.contains(&s.note) && source_supports_claim(a, s, reg))
+                    .any(|s| !tainted.contains(&s.note) && source_supports_claim(a, s, reg, items))
             };
             if add {
                 supported.insert((*id).clone());
@@ -863,7 +892,18 @@ pub(crate) fn active_assertions_for_reg<'a>(
     reg: &Registry,
     day: NaiveDate,
 ) -> Vec<(&'a Assertion, bool)> {
-    active_assertions_inner(&k.assertions, day, &retracted_fact_ids(&k.records), Some(reg), &registry_alias_exclusions(&k.records)).0
+    active_assertions_for_reg_in(k, reg, day, None)
+}
+
+pub(crate) fn active_assertions_for_reg_in<'a>(
+    k: &'a Knowledge,
+    reg: &Registry,
+    day: NaiveDate,
+    items: Option<&BTreeMap<EntityId, ItemState>>,
+) -> Vec<(&'a Assertion, bool)> {
+    active_assertions_inner(
+        &k.assertions, day, &retracted_fact_ids(&k.records), Some(reg), &registry_alias_exclusions(&k.records), items,
+    ).0
 }
 
 /// Select claims after applying active owner decisions in causal order.
@@ -871,7 +911,7 @@ pub fn active_assertions(
     assertions: &[Assertion],
     day: NaiveDate,
 ) -> Vec<(&Assertion, bool)> {
-    active_assertions_inner(assertions, day, &BTreeSet::new(), None, &[]).0
+    active_assertions_inner(assertions, day, &BTreeSet::new(), None, &[], None).0
 }
 
 /// Exclusions from decisions still active on `day`. Withdrawn exclusions drop out.
@@ -884,7 +924,7 @@ pub fn unresolved_successors(
     assertions: &[Assertion],
     day: NaiveDate,
 ) -> Vec<BTreeSet<AssertionId>> {
-    active_assertions_inner(assertions, day, &BTreeSet::new(), None, &[]).1.unresolved
+    active_assertions_inner(assertions, day, &BTreeSet::new(), None, &[], None).1.unresolved
 }
 
 /// Synced decisions quarantined because of dependency cycles (and their dependents).

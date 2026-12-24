@@ -147,6 +147,51 @@ fn fact_project(reg: &Registry, body: &FactBody, state: &State) -> Option<Entity
     }
 }
 
+fn same_note_item_project(reg: &Registry, raw: &RawFact, ck: &Checks, p: &mut Pending) -> Option<EntityId> {
+    let RawBody::Item { item, .. } = &raw.body else { return None };
+    let title = fold(item);
+    ck.note_facts.iter().find_map(|fact| {
+        let RawBody::Item { op: crate::records::ItemOp::Create, item: created, project: Some(scope), .. } = &fact.body else {
+            return None;
+        };
+        if fold(created) != title || !quote_in(&ck.prepared.note.text, &fact.quote) {
+            return None;
+        }
+        Some(resolve(reg, EntityKind::Project, scope, None, ck, p))
+    })
+}
+
+fn speaker_scopes(
+    reg: &Registry,
+    body: &FactBody,
+    raw: &RawFact,
+    state: &State,
+    ck: &Checks,
+) -> Vec<EntityId> {
+    let mut scopes = Vec::new();
+    let mut push = |project: EntityId| {
+        let project = reg.canon(&project);
+        if !scopes.contains(&project) {
+            scopes.push(project);
+        }
+    };
+    if let Some(project) = fact_project(reg, body, state) {
+        push(project);
+    }
+    if let FactBody::Item { item, .. } = body {
+        if let Some(project) = state.items.get(&reg.canon(item)).and_then(|item| item.project.as_ref()) {
+            push(project.clone());
+        }
+    }
+    if let Some(project) = same_note_item_project(reg, raw, ck, &mut Pending::default()) {
+        push(project);
+    }
+    for project in crate::extract::named_projects(reg, ck.note) {
+        push(project);
+    }
+    scopes
+}
+
 fn resolve(
     reg: &Registry, kind: EntityKind, name: &str, project: Option<&EntityId>,
     ck: &Checks, p: &mut Pending,
@@ -445,8 +490,25 @@ fn build_fact(
         }
     }
     let speaker_name = chat_speaker.or_else(|| raw.speaker.clone());
-    let speaker_project = fact_project(&run.reg, &body, state);
-    let speaker = speaker_name.map(|n| resolve(&run.reg, EntityKind::Person, &n, speaker_project.as_ref(), &ck, p));
+    let speaker_scopes = speaker_scopes(&run.reg, &body, raw, state, &ck);
+    let speaker_project = speaker_scopes.first().cloned();
+    let speaker = speaker_name.as_ref().map(|n| {
+        let resolved = resolve(&run.reg, EntityKind::Person, n, speaker_project.as_ref(), &ck, p);
+        if speaker_scopes.iter().any(|project| excluded_alias_match(&run.reg, &resolved, n, Some(project))) {
+            p.doubt(Doubt::AmbiguousEntity);
+            let id = if run.reg.uses_scoped_identity() {
+                Registry::captured_entity_id(EntityKind::Person, n, &ck.prepared.note.id, speaker_project.as_ref())
+            } else {
+                entity_id(EntityKind::Person, n)
+            };
+            if run.reg.get(&id).is_none() {
+                p.creates.push((id.clone(), EntityKind::Person, n.trim().to_string(), Status::Unconfirmed));
+            }
+            id
+        } else {
+            resolved
+        }
+    });
 
     // Dates: chat timestamp, then code-resolved relative date, then the model.
     let captured = prep.note.captured_at.naive_local();

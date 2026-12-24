@@ -168,7 +168,7 @@ pub(crate) fn appears(hay: &str, needle: &str) -> bool {
     false
 }
 
-fn named_projects(reg: &Registry, text: &str) -> Vec<EntityId> {
+pub(crate) fn named_projects(reg: &Registry, text: &str) -> Vec<EntityId> {
     reg.all()
         .filter(|e| e.kind == EntityKind::Project)
         .filter(|e| {
@@ -192,6 +192,9 @@ fn mention_allowed(reg: &Registry, id: &EntityId, name: &str, projects: &[Entity
     if projects.is_empty() {
         return e.aliases.iter().any(|alias| fold(alias) == fold(name))
             || reg.scoped_aliases(None, id).any(|alias| fold(alias) == fold(name));
+    }
+    if projects.iter().any(|project| reg.alias_excluded_in_scope(id, name, Some(project))) {
+        return false;
     }
     projects.iter().any(|project| {
         usable_aliases(reg, e, std::slice::from_ref(project)).iter().any(|alias| fold(alias) == fold(name))
@@ -354,7 +357,9 @@ pub fn gather(
             for e in reg.all() {
                 let aliases: BTreeSet<_> = projects.iter().map(Some).chain(std::iter::once(None))
                     .flat_map(|project| reg.scoped_aliases(project, &e.id))
-                    .filter(|alias| appears(&text, &fold(alias))).collect();
+                    .filter(|alias| appears(&text, &fold(alias)))
+                    .filter(|alias| alias_usable(reg, e, alias, &projects))
+                    .collect();
                 if !aliases.is_empty() {
                     remember(&mut matched, e, reg, &projects);
                     let entry = matched.get_mut(&e.id).expect("remembered");
@@ -481,10 +486,7 @@ pub fn gather(
     // even if another note in the same batch still allows that alias.
     for entry in matched.values_mut() {
         if let Some(e) = reg.get(&entry.id) {
-            entry.aliases.retain(|alias| {
-                !e.aliases.iter().any(|known| known == alias)
-                    || alias_usable(reg, e, alias, &batch_projects)
-            });
+            entry.aliases.retain(|alias| alias_usable(reg, e, alias, &batch_projects));
         }
     }
 

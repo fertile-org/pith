@@ -288,12 +288,22 @@ impl Registry {
     }
 
     fn merge_recorded(&mut self, from: &EntityId, into: &EntityId, batch: &BatchId, at: DateTime<FixedOffset>) {
+        let from_id = self.canon(from);
         let before = self.get(into).map(|e| e.aliases.clone()).unwrap_or_default();
+        let moved: Vec<_> = self.alias_history.iter()
+            .filter(|((id, _), _)| id == &from_id)
+            .map(|((_, alias), history)| (alias.clone(), history.clone()))
+            .collect();
         self.merge(from, into);
         let id = self.canon(into);
         if let Some(e) = self.entities.get(&id) {
             for alias in e.aliases.iter().filter(|a| !before.contains(a)) {
-                self.alias_history.insert((id.clone(), fold(alias)), (batch.clone(), at));
+                let folded = fold(alias);
+                if let Some((_, history)) = moved.iter().find(|(name, _)| name == &folded) {
+                    self.alias_history.insert((id.clone(), folded), history.clone());
+                } else {
+                    self.alias_history.entry((id.clone(), folded)).or_insert((batch.clone(), at));
+                }
             }
         }
     }
