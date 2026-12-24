@@ -64,3 +64,62 @@ fn questions_reads_one_choice_per_question() {
     let reg = Registry::from_knowledge(&store::load(&kb).unwrap());
     assert_eq!(reg.resolve(EntityKind::Person, "Quân"), Resolution::Known(EntityId::new("person/nhật-quân")));
 }
+
+#[test]
+fn memory_preview_save_stale_cancel_and_undo() {
+    use pith_core::assertions::AssertionSource;
+    use pith_core::feedback::{self, MemoryFilter};
+    use pith_core::memory::Memory;
+    use serde_json::Value;
+
+    let dir = tempfile::tempdir().unwrap();
+    let kb = Kb::init(&dir.path().join("kb"), "Minh", &[]).unwrap();
+    std::fs::write(kb.facts_root().join("FORMAT"), "2\n").unwrap();
+    let at = DateTime::parse_from_rfc3339("2026-12-11T09:00:00+07:00").unwrap();
+    let note = pith_core::inbox::append(&kb, "Prefer compact lists", at).unwrap();
+    let proposal = feedback::propose_preference(&kb, &EntityId::new("person/minh"), None, &note.text,
+        vec![AssertionSource { note: note.id, quote: note.text.clone(), fact: None }], at).unwrap();
+    feedback::save_assertion(&kb, &proposal).unwrap();
+
+    let run = |args: &[&str], input: &[u8]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_pith"))
+            .args(["--kb", kb.root.to_str().unwrap(), "memory"]).args(args)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let read = || Memory::load(&kb).unwrap();
+    let id = proposal.id.as_str();
+    let found = run(&["list", "--kind", "preference", "--confirmed", "false", "--search", "compact"], b"");
+    assert!(found.status.success(), "{:?}", found);
+    let entries: Value = serde_json::from_slice(&found.stdout).unwrap();
+    assert_eq!(entries[0]["assertion"], id);
+    let initial = read().decision_revision();
+
+    let preview = run(&["preview", id], b"");
+    assert!(preview.status.success(), "{:?}", preview);
+    let preview: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(preview["preview"]["revision"], initial);
+    assert_eq!(read().decision_revision(), initial);
+
+    let decide = ["decide", "--revision", &initial, "--candidate", id, "--confirm", id];
+    let canceled = run(&decide, b"\n");
+    assert!(canceled.status.success() && String::from_utf8_lossy(&canceled.stdout).contains("nothing saved"));
+    assert_eq!(read().decision_revision(), initial);
+
+    let saved = run(&decide, b"save\n");
+    assert!(saved.status.success(), "{:?}", saved);
+    let saved = String::from_utf8(saved.stdout).unwrap();
+    let batch = saved.lines().last().unwrap();
+    let confirmed = read();
+    assert!(confirmed.memory_entries(&MemoryFilter::default())[0].confirmed);
+
+    let stale = run(&decide, b"save\n");
+    assert!(!stale.status.success() && String::from_utf8_lossy(&stale.stderr).contains("Refresh required"));
+    assert_eq!(read().decision_revision(), confirmed.decision_revision());
+
+    let undo = run(&["undo", batch], b"save\n");
+    assert!(undo.status.success(), "{:?}", undo);
+    assert!(!read().memory_entries(&MemoryFilter::default())[0].confirmed);
+    assert_eq!(read().notes.len(), 1);
+}

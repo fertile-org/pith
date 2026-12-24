@@ -792,7 +792,11 @@ pub fn revision(k: &Knowledge, reg: &Registry) -> String {
             hasher.update(bytes);
         }
     }
-    if let Ok(extra) = serde_json::to_vec(&(k.scoped_identity, &retracted, &canon_map)) {
+    // Merge previews describe status, project, date and alias changes. Ordinary
+    // filing and corrections can change those without adding any assertions.
+    if let Ok(extra) =
+        serde_json::to_vec(&(k.scoped_identity, &retracted, &canon_map, &k.records, &k.entities))
+    {
         hasher.update(extra);
     }
     hex::encode(hasher.finalize())
@@ -956,7 +960,7 @@ fn candidate_entries(
 /// Write all selected confirmations, explicit rejections, dismissals and forgets in
 /// one completed decision batch, re-reading under the writer lease first.
 pub fn decide(kb: &Kb, request: &DecisionRequest, now: DateTime<FixedOffset>) -> Result<BatchId> {
-    decide_inner(kb, request, now, |_, _| Vec::new())
+    decide_inner(kb, request, now, |_, _| Ok(Vec::new()))
 }
 
 /// Like `decide`, also appending companion owner `Correction` records in the same
@@ -968,7 +972,7 @@ pub(crate) fn decide_with_corrections<F>(
     build_records: F,
 ) -> Result<BatchId>
 where
-    F: FnOnce(&Memory, &BatchId) -> Vec<Record>,
+    F: FnOnce(&Memory, &BatchId) -> Result<Vec<Record>>,
 {
     decide_inner(kb, request, now, build_records)
 }
@@ -980,7 +984,7 @@ fn decide_inner<F>(
     build_records: F,
 ) -> Result<BatchId>
 where
-    F: FnOnce(&Memory, &BatchId) -> Vec<Record>,
+    F: FnOnce(&Memory, &BatchId) -> Result<Vec<Record>>,
 {
     validate_request_shape(request)?;
     let _lease = crate::filer::write_lock(kb)?;
@@ -992,6 +996,9 @@ where
     let by_id: BTreeMap<&AssertionId, &Assertion> =
         m.k.assertions.iter().map(|a| (&a.id, a)).collect();
     let requested_candidates = sorted_ids(&request.candidate_ids);
+    if requested_candidates.len() != request.candidate_ids.len() {
+        return Err(stale("candidate set contains duplicates; reload the question"));
+    }
 
     let all_selected = sorted_ids(
         &request
@@ -1005,7 +1012,7 @@ where
     );
     let candidate_set: BTreeSet<&AssertionId> = request.candidate_ids.iter().collect();
     if all_selected.iter().any(|id| !candidate_set.contains(id)) {
-        bail!("selection is outside the offered candidates");
+        return Err(stale("selection is outside the offered candidates"));
     }
 
     // Recompute the actual valid candidate set from current state under the lease,
@@ -1102,7 +1109,7 @@ where
         _ => (0, vec![]),
     });
 
-    let records = build_records(&m, &batch_id);
+    let records = build_records(&m, &batch_id)?;
     store::append_batch_with_assertions(kb, &batch_id, &records, &[], &[], &decisions, now)?;
     crate::filer::after_write_locked(kb, &format!("pith: record {} owner decision(s)", decisions.len()))?;
     Ok(batch_id)
@@ -1129,8 +1136,8 @@ pub struct EditRequest {
 
 /// Edit a claim by appending a confirmed owner successor with `replaces = [prior]`.
 pub fn edit(kb: &Kb, request: &EditRequest, now: DateTime<FixedOffset>) -> Result<BatchId> {
-    if matches!(request.body, AssertionBody::Decision { .. }) {
-        bail!("cannot edit an assertion into an owner decision");
+    if matches!(request.body, AssertionBody::Decision { .. } | AssertionBody::Event { .. }) {
+        bail!("cannot edit an assertion into an owner decision or event");
     }
     let _lease = crate::filer::write_lock(kb)?;
     let m = Memory::load(kb)?;
@@ -1372,14 +1379,10 @@ fn build_entries(k: &Knowledge, reg: &Registry, st: &State) -> Vec<MemoryEntry> 
         let (belief, affected) = describe_body(&a.body, reg);
         let kind = entry_kind(a).to_string();
         let confirmed = active.get(&a.id).copied().unwrap_or(false);
-        let project = edge_scope(a, reg, st).map(|s| s.0).or_else(|| {
-            match &a.body {
-                AssertionBody::Alias { .. } | AssertionBody::Subtype { .. } | AssertionBody::Preference { .. } => {
-                    a.project.as_ref().map(|p| reg.canon(p))
-                }
-                _ => None,
-            }
-        });
+        let edge = st.graph.edges.get(&a.id);
+        let project = edge.and_then(|e| e.project.clone())
+            .or_else(|| edge_scope(a, reg, st).map(|s| s.0))
+            .or_else(|| a.project.as_ref().map(|p| reg.canon(p)));
         let offer_exclusion = exclusion_scope(a, reg, st).is_some();
         let reason = match &a.body {
             AssertionBody::BlockedBy { reason, .. } => reason.clone(),
@@ -1394,7 +1397,12 @@ fn build_entries(k: &Knowledge, reg: &Registry, st: &State) -> Vec<MemoryEntry> 
             reason,
             project,
             confirmed,
-            active: active.contains_key(&a.id),
+            active: match a.body {
+                AssertionBody::PartOf { .. } | AssertionBody::RelatedTo { .. }
+                | AssertionBody::DependsOn { .. } | AssertionBody::BlockedBy { .. } => edge.is_some(),
+                AssertionBody::Supersedes { .. } => st.graph.supersessions.contains_key(&a.id),
+                _ => active.contains_key(&a.id),
+            },
             origin: Some(a.origin),
             basis: Some(proposal_basis(a).to_string()),
             excerpts: a.sources.iter().map(|s| SourceExcerpt {
@@ -1529,7 +1537,7 @@ pub fn preview_decision(
     let present: BTreeSet<&AssertionId> = k.assertions.iter().map(|a| &a.id).collect();
     for id in &ids {
         if !present.contains(id) {
-            bail!("unknown memory candidate {id}");
+            return Err(stale(&format!("unknown memory candidate {id}")));
         }
     }
     let candidates = candidate_entries(k, reg, st, &ids);

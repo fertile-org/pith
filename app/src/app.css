@@ -433,6 +433,22 @@ html.capture-window body {
 }
 .dialog h2 { font-size: 16px; font-weight: 600; }
 
+.owner-review {
+  width: min(540px, calc(100% - 28px));
+  max-height: calc(100dvh - 28px);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 20px;
+  background: var(--surface);
+  color: var(--ink);
+}
+.owner-review[open] { display: flex; flex-direction: column; gap: 12px; }
+.owner-review::backdrop { background: rgb(28 27 24 / 35%); }
+.owner-review h2 { font-size: 16px; }
+.owner-review ul { margin: 0; padding-inline-start: 22px; }
+
 @media (max-width: 900px) {
   .body-ask {
     grid-template-columns: minmax(0, 1fr);

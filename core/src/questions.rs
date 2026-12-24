@@ -683,11 +683,59 @@ fn answer_link(kb: &Kb, q: &Question, choice: &AnswerOption, now: DateTime<Fixed
         AnswerOption::LinkDismiss => (Vec::new(), Vec::new(), all),
         _ => bail!("that answer is not offered for this question"),
     };
+    save_link_answer(kb, &q.id, link, confirm, reject, dismiss, now)
+}
+
+/// Re-check that the displayed revision and every displayed candidate still
+/// describe this exact grouped question.
+pub fn link_answer_preview(
+    m: &Memory, question_id: &str, revision: &str, candidate_ids: &[AssertionId],
+) -> Result<LinkQuestion> {
+    let refresh = || feedback::RefreshRequired("The link question changed; reload before saving.".into());
+    let link = derive(&m.k, &m.reg, &m.st).into_iter()
+        .find(|q| q.id == question_id)
+        .and_then(|q| q.link)
+        .ok_or_else(refresh)?;
+    let ids: BTreeSet<_> = candidate_ids.iter().collect();
+    if link.revision != revision || ids.len() != candidate_ids.len()
+        || ids != link.candidate_ids.iter().collect()
+    {
+        return Err(refresh().into());
+    }
+    Ok(link)
+}
+
+/// Save an arbitrary subset of the previewed assertion IDs, not indices into a
+/// menu or entity IDs shared by multiple assertions.
+pub fn answer_link_subset(
+    kb: &Kb, question_id: &str, revision: &str, candidate_ids: &[AssertionId],
+    picked: &[AssertionId], dismiss: bool, now: DateTime<FixedOffset>,
+) -> Result<BatchId> {
+    let m = Memory::shared(kb)?;
+    let link = link_answer_preview(&m, question_id, revision, candidate_ids)?;
+    let chosen: BTreeSet<_> = picked.iter().collect();
+    if chosen.len() != picked.len()
+        || (dismiss && !chosen.is_empty())
+        || !chosen.iter().all(|id| link.candidate_ids.contains(id))
+    {
+        return Err(feedback::RefreshRequired("That selection is not part of this question.".into()).into());
+    }
+    if dismiss {
+        return save_link_answer(kb, question_id, &link, vec![], vec![], link.candidate_ids.clone(), now);
+    }
+    let (confirm, reject) = link.candidate_ids.iter().cloned().partition(|id| chosen.contains(id));
+    save_link_answer(kb, question_id, &link, confirm, reject, vec![], now)
+}
+
+fn save_link_answer(
+    kb: &Kb, question_id: &str, link: &LinkQuestion, confirm: Vec<AssertionId>,
+    reject: Vec<AssertionId>, dismiss: Vec<AssertionId>, now: DateTime<FixedOffset>,
+) -> Result<BatchId> {
     // Confirming any link to this parent affirms the parent entity itself. In every
     // terminal outcome the bundled NewEntity doubt on parent facts is settled so it
     // never re-emerges as a separate question; parent facts are never retracted and
     // identity is not confirmed by reject/dismiss.
-    let confirm_parent = matches!(choice, AnswerOption::LinkBoth | AnswerOption::LinkSubset(_));
+    let confirm_parent = !confirm.is_empty();
     let parent = link.parent.clone();
     feedback::decide_with_corrections(
         kb,
@@ -702,6 +750,7 @@ fn answer_link(kb: &Kb, q: &Question, choice: &AnswerOption, now: DateTime<Fixed
         },
         now,
         move |m, batch_id| {
+            link_answer_preview(m, question_id, &link.revision, &link.candidate_ids)?;
             let parent_canon = m.reg.canon(&parent);
             let mut fact_ids: Vec<FactId> = m.st.facts.values()
                 .filter(|f| f.doubts.contains(&Doubt::NewEntity) && matches!(&f.body,
@@ -728,7 +777,7 @@ fn answer_link(kb: &Kb, q: &Question, choice: &AnswerOption, now: DateTime<Fixed
             for fid in fact_ids {
                 push(CorrectionOp::Confirm { fact: fid }, Some(vec![Doubt::NewEntity]));
             }
-            records
+            Ok(records)
         },
     )
 }
@@ -804,7 +853,41 @@ pub fn answer(kb: &Kb, q: &Question, choice: &AnswerOption, now: DateTime<FixedO
     ) {
         return answer_link(kb, q, choice, now);
     }
-    let w = Memory::shared(kb)?;
+    let _lease = filer::write_lock(kb)?;
+    let w = Memory::load(kb)?;
+    answer_non_link_locked(kb, &w, q, choice, now)
+}
+
+/// A new-entity answer actually merges identities; ambiguity answers instead
+/// repoint particular facts and must not be presented as a whole-identity merge.
+pub fn answer_identity_pair<'a>(q: &'a Question, choice: &'a AnswerOption) -> Option<(&'a EntityId, &'a EntityId)> {
+    match (q.kind, &q.entity, choice) {
+        (Doubt::NewEntity, Some(from), AnswerOption::PickEntity(into)) => Some((from, into)),
+        _ => None,
+    }
+}
+
+pub fn answer_identity(
+    kb: &Kb, question_id: &str, from: &EntityId, into: &EntityId, revision: &str,
+    now: DateTime<FixedOffset>,
+) -> Result<BatchId> {
+    let _lease = filer::write_lock(kb)?;
+    let m = Memory::load(kb)?;
+    let refresh = || feedback::RefreshRequired("The question changed; preview the merge again.".into());
+    if m.decision_revision() != revision {
+        return Err(refresh().into());
+    }
+    let q = derive(&m.k, &m.reg, &m.st).into_iter().find(|q| q.id == question_id).ok_or_else(refresh)?;
+    let choice = q.options.iter().find(|choice| answer_identity_pair(&q, choice) == Some((from, into)))
+        .ok_or_else(refresh)?;
+    let impact = m.identity_impact(from, into)?;
+    if !impact.compatible || impact.cycle_risk {
+        bail!("this identity merge is not safe to apply");
+    }
+    answer_non_link_locked(kb, &m, &q, choice, now)
+}
+
+fn answer_non_link_locked(kb: &Kb, w: &Memory, q: &Question, choice: &AnswerOption, now: DateTime<FixedOffset>) -> Result<BatchId> {
     let mut b = Batch::new(now);
     let ambiguous = q.kind == Doubt::AmbiguousEntity;
     // The generic "Please check" question has no entity: its prompt showed the whole interpretation.
@@ -829,7 +912,7 @@ pub fn answer(kb: &Kb, q: &Question, choice: &AnswerOption, now: DateTime<FixedO
     }
     // The doubt this answer settles on `f`: only when no other entity of `f` is open.
     let resolves_for = |f: &FactId| {
-        let settled = !entity_q || w.st.facts.get(f).is_none_or(|f| others_settled(&w, &preview, f, &skip));
+        let settled = !entity_q || w.st.facts.get(f).is_none_or(|f| others_settled(w, &preview, f, &skip));
         Some(if settled { vec![q.kind] } else { vec![] })
     };
     let entity = |q: &Question| q.entity.clone().context("question has no entity");
@@ -892,7 +975,7 @@ pub fn answer(kb: &Kb, q: &Question, choice: &AnswerOption, now: DateTime<FixedO
         }
         _ => bail!("that answer is not offered for this question"),
     }
-    b.commit(kb, &format!("answer question {}", q.id))
+    b.commit_locked(kb, &format!("answer question {}", q.id))
 }
 
 /// Owner Retract of one fact.

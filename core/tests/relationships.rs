@@ -1896,7 +1896,25 @@ fn grouped_links_subset_confirm_reject_and_undo_redo() {
     let sort_prop = link.candidates.iter().find(|c| c.child == sort).unwrap().assertion.clone();
 
     let before_ends = w.k.batch_ends.len();
-    let batch = questions::answer(&f.kb, &q, &AnswerOption::LinkSubset(vec![ui.clone()]), case_time(1)).unwrap();
+    let before_log = fs::read(log_path(&f.kb)).unwrap();
+    let preview = questions::link_answer_preview(&w, &q.id, &link.revision, &link.candidate_ids).unwrap();
+    assert_eq!(&preview, link);
+    assert_eq!(fs::read(log_path(&f.kb)).unwrap(), before_log, "leaving the preview writes nothing");
+    let save = |ids: &[pith_core::ids::AssertionId], picked: &[pith_core::ids::AssertionId]| {
+        questions::answer_link_subset(&f.kb, &q.id, &preview.revision, ids, picked, false, case_time(1))
+    };
+    for (ids, picked) in [
+        (std::slice::from_ref(&ui_prop), std::slice::from_ref(&ui_prop)),
+        (preview.candidate_ids.as_slice(), &[ui_prop.clone(), ui_prop.clone()]),
+    ] {
+        assert!(save(ids, picked).unwrap_err().downcast_ref::<feedback::RefreshRequired>().is_some());
+    }
+    assert_eq!(fs::read(log_path(&f.kb)).unwrap(), before_log, "invalid selections write nothing");
+    let batch = save(&preview.candidate_ids, std::slice::from_ref(&ui_prop)).unwrap();
+    let saved_log = fs::read(log_path(&f.kb)).unwrap();
+    assert!(save(&preview.candidate_ids, std::slice::from_ref(&sort_prop))
+        .unwrap_err().downcast_ref::<feedback::RefreshRequired>().is_some());
+    assert_eq!(fs::read(log_path(&f.kb)).unwrap(), saved_log, "stale preview writes nothing");
     let after = memory::Memory::load(&f.kb).unwrap();
     assert_eq!(after.k.batch_ends.len(), before_ends + 1, "one decision batch");
 
@@ -3696,8 +3714,10 @@ fn endpoint_exclusions_apply_full_scope_without_suppressing_unrelated_retrieval(
     };
     let e_alpha = make_edge(&alpha);
     let e_beta = make_edge(&beta);
+    let e_alpha_sibling = make_edge(&alpha);
     feedback::save_assertion(&kb, &e_alpha).unwrap();
     feedback::save_assertion(&kb, &e_beta).unwrap();
+    feedback::save_assertion(&kb, &e_alpha_sibling).unwrap();
 
     let w = memory::Memory::load(&kb).unwrap();
     assert_eq!(w.st.items[&retry].project.as_ref(), Some(&payment));
@@ -3720,6 +3740,10 @@ fn endpoint_exclusions_apply_full_scope_without_suppressing_unrelated_retrieval(
     assert_eq!(excl[0].to, alpha);
     assert!(!w2.st.graph.edges.contains_key(&e_alpha.id), "excluded edge removed");
     assert!(w2.st.graph.edges.contains_key(&e_beta.id), "non-excluded sibling edge survives");
+    let shown = w2.memory_entries(&feedback::MemoryFilter::default());
+    let sibling = shown.iter().find(|e| e.assertion.as_ref() == Some(&e_alpha_sibling.id)).unwrap();
+    assert!(sibling.confirmed, "an exclusion does not erase the sibling confirmation");
+    assert!(!sibling.active, "the inspector must not say an excluded sibling is in use");
 
     // 1. Topic-similarity retrieval of Payment retry for an unrelated retry note must NOT be suppressed.
     let n1 = common::add(&kb, "Payment failed retry after gateway timeout", t0 + common::secs(200));

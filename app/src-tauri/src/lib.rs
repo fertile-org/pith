@@ -6,8 +6,10 @@ use anyhow::{Context, Result};
 use coppice_connectors::probe::{self, ProbeEnv};
 use coppice_connectors::sign_in::{self, Readiness};
 use pith_core::ask::Answer;
+use pith_core::assertions::AssertionBody;
 use pith_core::config::{Config, Provider};
-use pith_core::ids::{BatchId, EntityId, FactId, NoteId};
+use pith_core::feedback::{self, DecisionPreview, DecisionRequest, EditRequest, IdentityImpact, MemoryEntry, MemoryFilter};
+use pith_core::ids::{AssertionId, BatchId, EntityId, FactId, NoteId};
 use pith_core::index::Hit;
 use pith_core::kb::Kb;
 use pith_core::library::{
@@ -90,6 +92,9 @@ struct AskOut {
 #[derive(Serialize)]
 struct OptionOut {
     label: String,
+    picked: Option<Vec<AssertionId>>,
+    dismiss: bool,
+    merge_into: Option<EntityId>,
 }
 
 #[derive(Serialize)]
@@ -102,6 +107,37 @@ struct QuestionOut {
     facts: Vec<FactId>,
     editable: bool,
     options: Vec<OptionOut>,
+    link: Option<questions::LinkQuestion>,
+}
+
+#[derive(Serialize)]
+struct MemoryListOut {
+    entries: Vec<MemoryEntry>,
+    entities: EntityLists,
+    undoable: Vec<BatchId>,
+    writable: bool,
+}
+
+#[derive(Serialize)]
+struct MemoryPreviewOut {
+    #[serde(flatten)]
+    decision: DecisionPreview,
+    body: Option<AssertionBody>,
+}
+
+#[derive(serde::Deserialize)]
+struct MergeRequest {
+    from: EntityId,
+    into: EntityId,
+    revision: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum MemoryWrite {
+    Decide { request: DecisionRequest },
+    Edit { request: EditRequest },
+    Merge { request: MergeRequest },
 }
 
 #[derive(Serialize)]
@@ -548,6 +584,19 @@ async fn block<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'sta
     }
 }
 
+async fn save_batch(
+    app: AppHandle,
+    state: &AppState,
+    work: impl FnOnce() -> Result<BatchId> + Send + 'static,
+) -> Result<BatchOut, String> {
+    let inner = state.inner.clone();
+    block(move || {
+        let batch = work()?;
+        emit_status(&app, &inner);
+        Ok(BatchOut { batch: batch.to_string() })
+    }).await
+}
+
 async fn opened(state: &AppState, app: &AppHandle, kb: Kb) -> Result<KbInfo, String> {
     let root = kb.root.clone();
     let device = kb.device.clone();
@@ -635,24 +684,125 @@ async fn questions_list(state: State<'_, AppState>) -> Result<Vec<QuestionOut>, 
         let out = listed
             .into_iter()
             .map(|question| QuestionOut {
-                editable: question.entity.is_none() && question.facts.len() == 1
+                editable: question.link.is_none() && question.entity.is_none() && question.facts.len() == 1
                     && m.st.facts.contains_key(&question.facts[0]),
+                options: question
+                    .options
+                    .iter()
+                    .map(|option| {
+                        use questions::AnswerOption::*;
+                        let picked = question.link.as_ref().and_then(|link| match option {
+                            LinkBoth => Some(link.candidate_ids.clone()),
+                            LinkNeither | LinkDismiss => Some(vec![]),
+                            LinkSubset(children) => Some(link.candidates.iter()
+                                .filter(|c| children.contains(&c.child))
+                                .map(|c| c.assertion.clone()).collect()),
+                            _ => None,
+                        });
+                        OptionOut {
+                            label: option.label(&m.reg, question.link.as_ref()),
+                            picked,
+                            dismiss: matches!(option, LinkDismiss),
+                            merge_into: questions::answer_identity_pair(&question, option).map(|(_, into)| into.clone()),
+                        }
+                    })
+                    .collect(),
                 id: question.id,
                 kind: question.kind,
                 prompt: question.prompt,
                 entity: question.entity,
                 name: question.name,
                 facts: question.facts,
-                options: question
-                    .options
-                    .iter()
-                    .map(|option| OptionOut { label: option.label(&m.reg, question.link.as_ref()) })
-                    .collect(),
+                link: question.link,
             })
             .collect();
         Ok(out)
     })
     .await
+}
+
+#[tauri::command]
+async fn memory_list(state: State<'_, AppState>, filter: MemoryFilter) -> Result<MemoryListOut, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        let m = Memory::shared(&kb)?;
+        let entries = m.memory_entries(&filter);
+        let undoable = if entries.iter().any(|e| e.kind == "exclusion") {
+            questions::list_batches(&m.k, &m.notes, &m.reg, &m.st).into_iter()
+                .filter(|b| b.can_undo).map(|b| b.batch).collect()
+        } else {
+            Vec::new()
+        };
+        Ok(MemoryListOut {
+            entries,
+            entities: library::list_entities(&m.reg, &m.st),
+            undoable,
+            writable: m.k.scoped_identity,
+        })
+    }).await
+}
+
+#[tauri::command]
+async fn memory_preview(state: State<'_, AppState>, candidate_ids: Vec<AssertionId>) -> Result<MemoryPreviewOut, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        let m = Memory::shared(&kb)?;
+        let decision = m.decision_preview(&candidate_ids)?;
+        anyhow::ensure!(!candidate_ids.is_empty() && decision.candidate_ids.len() == candidate_ids.len(),
+            "Refresh required: the memory candidate set changed.");
+        let body = if let [id] = decision.candidate_ids.as_slice() {
+            m.k.assertions.iter().find(|a| &a.id == id).map(|a| a.body.clone())
+        } else {
+            None
+        };
+        Ok(MemoryPreviewOut { decision, body })
+    }).await
+}
+
+#[tauri::command]
+async fn memory_identity_preview(
+    state: State<'_, AppState>, from: EntityId, into: EntityId,
+) -> Result<IdentityImpact, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        let m = Memory::shared(&kb)?;
+        m.identity_impact(&from, &into)
+    }).await
+}
+
+#[tauri::command]
+async fn memory_decide(app: AppHandle, state: State<'_, AppState>, write: MemoryWrite) -> Result<BatchOut, String> {
+    let kb = open_kb(&state)?;
+    save_batch(app, &state, move || {
+        let now = chrono::Local::now().fixed_offset();
+        match write {
+            MemoryWrite::Decide { request } => feedback::decide(&kb, &request, now),
+            MemoryWrite::Edit { request } => feedback::edit(&kb, &request, now),
+            MemoryWrite::Merge { request } => feedback::apply_identity_merge(&kb, &request.from, &request.into, &request.revision, now),
+        }
+    }).await
+}
+
+#[tauri::command]
+async fn questions_link_preview(
+    state: State<'_, AppState>, question_id: String, revision: String, candidate_ids: Vec<AssertionId>,
+) -> Result<questions::LinkQuestion, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        let m = Memory::shared(&kb)?;
+        questions::link_answer_preview(&m, &question_id, &revision, &candidate_ids)
+    }).await
+}
+
+#[tauri::command]
+async fn questions_link_save(
+    app: AppHandle, state: State<'_, AppState>, question_id: String, revision: String,
+    candidate_ids: Vec<AssertionId>, picked: Vec<AssertionId>, dismiss: bool,
+) -> Result<BatchOut, String> {
+    let kb = open_kb(&state)?;
+    save_batch(app, &state, move || questions::answer_link_subset(
+        &kb, &question_id, &revision, &candidate_ids, &picked, dismiss, chrono::Local::now().fixed_offset(),
+    )).await
 }
 
 type Edits = std::collections::BTreeMap<String, String>;
@@ -738,22 +888,27 @@ async fn suggest_edits(prompt: String, instruction: String) -> Result<Edits, Str
 }
 
 #[tauri::command]
-async fn approve_edits(state: State<'_, AppState>, question_id: String, prompt: String, edits: Edits) -> Result<BatchOut, String> {
+async fn approve_edits(app: AppHandle, state: State<'_, AppState>, question_id: String, prompt: String, edits: Edits) -> Result<BatchOut, String> {
     let kb = open_kb(&state)?;
-    block(move || {
-        let batch = questions::approve_edits(&kb, &question_id, &prompt, &edits, chrono::Local::now().fixed_offset())?;
-        Ok(BatchOut { batch: batch.to_string() })
+    save_batch(app, &state, move || {
+        questions::approve_edits(&kb, &question_id, &prompt, &edits, chrono::Local::now().fixed_offset())
     }).await
 }
 
 #[tauri::command]
 async fn questions_answer(
+    app: AppHandle,
     state: State<'_, AppState>,
     question_id: String,
     option_index: usize,
+    merge: Option<MergeRequest>,
 ) -> Result<BatchOut, String> {
     let kb = open_kb(&state)?;
-    block(move || {
+    save_batch(app, &state, move || {
+        let now = chrono::Local::now().fixed_offset();
+        if let Some(preview) = merge {
+            return questions::answer_identity(&kb, &question_id, &preview.from, &preview.into, &preview.revision, now);
+        }
         let m = Memory::shared(&kb)?;
         let listed = questions::derive(&m.k, &m.reg, &m.st);
         let question = listed
@@ -764,8 +919,9 @@ async fn questions_answer(
             .options
             .get(option_index)
             .context("that option is gone; reload the list")?;
-        let batch = questions::answer(&kb, question, choice, chrono::Local::now().fixed_offset())?;
-        Ok(BatchOut { batch: batch.to_string() })
+        anyhow::ensure!(question.link.is_none() && questions::answer_identity_pair(question, choice).is_none(),
+            "Preview this answer before saving.");
+        questions::answer(&kb, question, choice, now)
     })
     .await
 }
@@ -802,11 +958,10 @@ async fn fact_replace(
 }
 
 #[tauri::command]
-async fn undo_batch(state: State<'_, AppState>, batch_id: String) -> Result<BatchOut, String> {
+async fn undo_batch(app: AppHandle, state: State<'_, AppState>, batch_id: String) -> Result<BatchOut, String> {
     let kb = open_kb(&state)?;
-    block(move || {
-        let batch = questions::undo_batch(&kb, &BatchId::new(batch_id), chrono::Local::now().fixed_offset())?;
-        Ok(BatchOut { batch: batch.to_string() })
+    save_batch(app, &state, move || {
+        questions::undo_batch(&kb, &BatchId::new(batch_id), chrono::Local::now().fixed_offset())
     })
     .await
 }
@@ -1109,6 +1264,12 @@ pub fn run() {
             ask,
             questions_list,
             questions_answer,
+            questions_link_preview,
+            questions_link_save,
+            memory_list,
+            memory_preview,
+            memory_decide,
+            memory_identity_preview,
             answer_targets,
             interpret_followup,
             correct_facts,

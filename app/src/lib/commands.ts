@@ -76,7 +76,97 @@ export type Question = {
   entity: string | null;
   name: string | null;
   facts: string[];
-  options: { label: string }[];
+  options: QuestionOption[];
+  link?: LinkQuestion | null;
+};
+
+export type QuestionOption = {
+  label: string;
+  picked?: string[] | null;
+  dismiss?: boolean;
+  merge_into?: string | null;
+};
+
+export type SourceExcerpt = { note: string; quote: string; fact: string | null };
+export type LinkCandidate = {
+  assertion: string;
+  child: string;
+  child_name: string;
+  parent: string;
+  parent_name: string;
+  explicit: boolean;
+  facts: string[];
+  excerpts: SourceExcerpt[];
+};
+export type LinkQuestion = {
+  project: string | null;
+  parent: string;
+  revision: string;
+  candidate_ids: string[];
+  candidates: LinkCandidate[];
+};
+
+export type MemoryFilter = { project?: string; kind?: string; confirmed?: boolean; search?: string };
+export type MemoryEntry = {
+  key: string;
+  assertion: string | null;
+  batch: string | null;
+  kind: string;
+  belief: string;
+  reason: string | null;
+  project: string | null;
+  confirmed: boolean;
+  active: boolean;
+  origin: string | null;
+  basis: string | null;
+  excerpts: SourceExcerpt[];
+  at: string;
+  affected: string[];
+  offer_exclusion: boolean;
+};
+export type MemoryList = {
+  entries: MemoryEntry[];
+  entities: EntityLists;
+  undoable: string[];
+  writable: boolean;
+};
+export type AssertionBody =
+  | { kind: "alias" | "subtype" | "preference"; subject: string; value: string }
+  | { kind: "part_of" | "related_to" | "depends_on" | "supersedes"; from: string; to: string }
+  | { kind: "blocked_by"; from: string; to: string | null; reason?: string | null };
+export type DecisionPreview = {
+  revision: string;
+  candidate_ids: string[];
+  candidates: MemoryEntry[];
+  offer_exclusion: boolean;
+  body: AssertionBody | null;
+};
+export type DecisionRequest = {
+  expected_revision: string;
+  candidate_ids: string[];
+  confirm?: string[];
+  reject?: string[];
+  dismiss?: string[];
+  forget?: string[];
+  exclude?: boolean;
+};
+type MergeRequest = { from: string; into: string; revision: string };
+export type IdentityImpact = MergeRequest & {
+  from_name: string;
+  into_name: string;
+  compatible: boolean;
+  reversible: boolean;
+  cycle_risk: boolean;
+  aliases_added: string[];
+  affected_facts: string[];
+  affected_relationships: string[];
+  status_before: string | null;
+  status_after: string | null;
+  project_before: string | null;
+  project_after: string | null;
+  due_before: string | { from: string; to: string } | null;
+  due_after: string | { from: string; to: string } | null;
+  warnings: string[];
 };
 
 export type Batch = { batch: string };
@@ -142,8 +232,42 @@ export function questionsList(): Promise<Question[]> {
   return invoke("questions_list");
 }
 
-export function questionsAnswer(questionId: string, optionIndex: number): Promise<Batch> {
-  return invoke("questions_answer", { questionId, optionIndex });
+export function questionsAnswer(questionId: string, optionIndex: number, merge?: MergeRequest): Promise<Batch> {
+  return invoke("questions_answer", { questionId, optionIndex, merge });
+}
+
+export function questionsLinkPreview(questionId: string, link: LinkQuestion): Promise<LinkQuestion> {
+  return invoke("questions_link_preview", { questionId, revision: link.revision, candidateIds: [...link.candidate_ids] });
+}
+
+export function questionsLinkSave(questionId: string, link: LinkQuestion, picked: string[], dismiss: boolean): Promise<Batch> {
+  return invoke("questions_link_save", {
+    questionId, revision: link.revision, candidateIds: [...link.candidate_ids], picked: [...picked], dismiss,
+  });
+}
+
+export function memoryList(filter: MemoryFilter): Promise<MemoryList> {
+  return invoke("memory_list", { filter });
+}
+
+export function memoryPreview(candidateIds: string[]): Promise<DecisionPreview> {
+  return invoke("memory_preview", { candidateIds });
+}
+
+export function memoryDecide(request: DecisionRequest): Promise<Batch> {
+  return invoke("memory_decide", { write: { action: "decide", request } });
+}
+
+export function memoryEdit(expected_revision: string, target: string, body: AssertionBody): Promise<Batch> {
+  return invoke("memory_decide", { write: { action: "edit", request: { expected_revision, target, body } } });
+}
+
+export function memoryIdentityPreview(from: string, into: string): Promise<IdentityImpact> {
+  return invoke("memory_identity_preview", { from, into });
+}
+
+export function memoryMerge({ from, into, revision }: MergeRequest): Promise<Batch> {
+  return invoke("memory_decide", { write: { action: "merge", request: { from, into, revision } } });
 }
 
 export function factRetract(factId: string): Promise<Batch> {
