@@ -1694,7 +1694,7 @@ fn topup_format_two_groups_parent_links_and_preserves_children_and_plan() {
     assert!(active_ids.len() >= 2);
 
     let q = only_link_question(&w);
-    assert_eq!(q.prompt, "Are the UI and sorting tasks part of this feature?");
+    assert_eq!(q.prompt, "Are the Voucher sorting and Voucher UI tasks part of Topup voucher feature?");
     let link = q.link.as_ref().unwrap();
     assert_eq!(link.parent, feature);
     assert_eq!(link.project.as_ref(), Some(&topup));
@@ -1702,6 +1702,7 @@ fn topup_format_two_groups_parent_links_and_preserves_children_and_plan() {
     assert_eq!(children, std::collections::BTreeSet::from([ui.clone(), sort.clone()]));
     assert!(link.candidates.iter().all(|c| c.child != gift));
     assert!(q.options.contains(&AnswerOption::LinkBoth));
+    assert_eq!(AnswerOption::LinkBoth.label(&w.reg, Some(link)), "Yes, both");
     assert!(q.options.contains(&AnswerOption::LinkNeither));
     assert!(q.options.contains(&AnswerOption::LinkSubset(vec![ui.clone()])));
     assert!(q.options.contains(&AnswerOption::LinkSubset(vec![sort.clone()])));
@@ -3198,6 +3199,8 @@ fn questions_answer_does_not_reoffer_contested_candidate_and_coexists_with_decid
     assert_eq!(qs.len(), 1, "one open group remains for uncontested candidate: {qs:?}");
     let q_sort = &qs[0];
     assert_eq!(q_sort.link.as_ref().unwrap().candidate_ids, vec![sort_prop.id.clone()]);
+    assert_eq!(q_sort.prompt, "Is Voucher sorting part of Topup voucher feature?");
+    assert_eq!(AnswerOption::LinkBoth.label(&w1.reg, q_sort.link.as_ref()), "Yes");
 
     // questions::answer resolves sort normally through decide and leaves ui conflict untouched.
     questions::answer(kb, q_sort, &AnswerOption::LinkBoth, case_time(211)).unwrap();

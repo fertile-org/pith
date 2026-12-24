@@ -979,10 +979,13 @@ fn link_questions_never_route_to_pick_entity_and_validate_subsets() {
     let link_qs: Vec<_> = qs.iter().filter(|q| q.link.is_some()).collect();
     assert_eq!(link_qs.len(), 1, "{qs:?}");
     let q = &link_qs[0];
-    assert_eq!(q.prompt, "Are the UI and sorting tasks part of this feature?");
+    // Candidate order is by child ID (api, sort, ui), not by display name.
+    assert_eq!(q.prompt, "Are the Child 2, Child 1 and Child 0 tasks part of Topup voucher feature?");
     assert_eq!(q.link.as_ref().unwrap().parent, parent);
     assert!(q.options.contains(&AnswerOption::LinkBoth));
     assert!(q.options.contains(&AnswerOption::LinkNeither));
+    let labels: Vec<_> = q.options.iter().map(|o| o.label(&reg, q.link.as_ref())).collect();
+    assert_eq!(labels, ["Yes, all", "Only Child 2", "Only Child 1", "Only Child 0", "Neither", "Dismiss for now"]);
     assert!(q.options.iter().all(|o| !matches!(o, AnswerOption::PickEntity(_))));
     assert!(!qs.iter().any(|other| other.id != q.id && other.entity.as_ref() == Some(&parent)),
         "no redundant NewEntity question for link parent");

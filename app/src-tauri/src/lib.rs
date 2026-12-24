@@ -646,7 +646,7 @@ async fn questions_list(state: State<'_, AppState>) -> Result<Vec<QuestionOut>, 
                 options: question
                     .options
                     .iter()
-                    .map(|option| OptionOut { label: option.label(&m.reg) })
+                    .map(|option| OptionOut { label: option.label(&m.reg, question.link.as_ref()) })
                     .collect(),
             })
             .collect();

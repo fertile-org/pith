@@ -34,8 +34,8 @@ pub enum AnswerOption {
 }
 
 impl AnswerOption {
-    /// Text for a menu line.
-    pub fn label(&self, reg: &Registry) -> String {
+    /// Text for a menu line, with the question's link context if present.
+    pub fn label(&self, reg: &Registry, link: Option<&LinkQuestion>) -> String {
         match self {
             AnswerOption::Yes => "Yes".into(),
             AnswerOption::NoNewEntity => "No, someone new".into(),
@@ -45,7 +45,11 @@ impl AnswerOption {
             AnswerOption::Drop => "Drop it".into(),
             AnswerOption::KeepDate => "Date is right".into(),
             AnswerOption::SetDate(w) => format!("Set date {}", fmt_when(w)),
-            AnswerOption::LinkBoth => "Yes, both".into(),
+            AnswerOption::LinkBoth => match link.map(|q| q.candidates.len()) {
+                Some(1) => "Yes".into(),
+                Some(2) => "Yes, both".into(),
+                _ => "Yes, all".into(),
+            },
             AnswerOption::LinkSubset(ids) => {
                 let names: Vec<String> = ids.iter().map(|id| reg.get(id).map_or_else(|| id.as_str().to_string(), |e| e.name.clone())).collect();
                 if ids.len() == 1 {
@@ -355,6 +359,14 @@ pub fn derive(k: &Knowledge, reg: &Registry, state: &State) -> Vec<Question> {
                     });
                 }
                 candidates.sort_by(|a, b| a.child.cmp(&b.child).then_with(|| a.assertion.cmp(&b.assertion)));
+                let (last, preceding) = candidates.split_last().expect("nonempty link group");
+                let parent_name = &last.parent_name;
+                let prompt = if preceding.is_empty() {
+                    format!("Is {} part of {parent_name}?", last.child_name)
+                } else {
+                    let names = preceding.iter().map(|c| c.child_name.as_str()).collect::<Vec<_>>().join(", ");
+                    format!("Are the {names} and {} tasks part of {parent_name}?", last.child_name)
+                };
                 let child_ids: Vec<EntityId> = candidates.iter().map(|c| c.child.clone()).collect();
                 let mut options = vec![AnswerOption::LinkBoth];
                 for cid in &child_ids {
@@ -378,7 +390,7 @@ pub fn derive(k: &Knowledge, reg: &Registry, state: &State) -> Vec<Question> {
                     Question {
                         id: qid,
                         kind: Doubt::ModelUnsure,
-                        prompt: "Are the UI and sorting tasks part of this feature?".into(),
+                        prompt,
                         entity: Some(parent.clone()),
                         name: None,
                         facts: all_facts,

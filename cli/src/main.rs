@@ -146,7 +146,7 @@ fn run_questions(kb: &Kb, input: &mut dyn BufRead) -> Result<()> {
     for (i, q) in qs.iter().enumerate() {
         println!("{}/{}  {}", i + 1, qs.len(), q.prompt);
         for (n, o) in q.options.iter().enumerate() {
-            println!("  {}) {}", n + 1, o.label(&reg));
+            println!("  {}) {}", n + 1, o.label(&reg, q.link.as_ref()));
         }
         let mut line = String::new();
         if input.read_line(&mut line)? == 0 {
