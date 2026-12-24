@@ -221,7 +221,9 @@ impl SettledContext {
             let ids = support_ids(a);
             ctx.settled_keys
                 .insert((ep.0.clone(), ep.1, ep.2.clone(), ep.3.clone(), ids));
-            ctx.settled_endpoints.insert(ep.clone(), BTreeSet::new());
+            // Accumulate corroborating notes across every settled assertion on
+            // the endpoint: later settlements must not forget earlier evidence.
+            // `or_default` keeps the key present even without corroboration.
             let corr = corroborating_sources(&a.sources, &from, reg, &st.facts);
             ctx.settled_endpoints
                 .entry(ep)
@@ -922,7 +924,8 @@ fn validate_request_shape(request: &DecisionRequest) -> Result<()> {
 }
 
 /// Valid decision candidate entries among `ids` (shared by preview and decide).
-/// Decision and Event assertion rows are not owner memory-decision candidates.
+/// Decision and Event assertion rows are not owner memory-decision candidates,
+/// including exclusion entries attached to an owning Decision row.
 fn candidate_entries(
     k: &Knowledge,
     reg: &Registry,
@@ -930,9 +933,21 @@ fn candidate_entries(
     ids: &[AssertionId],
 ) -> Vec<MemoryEntry> {
     let wanted: BTreeSet<&AssertionId> = ids.iter().collect();
+    let non_candidates: BTreeSet<&AssertionId> = k
+        .assertions
+        .iter()
+        .filter(|a| {
+            matches!(
+                a.body,
+                AssertionBody::Decision { .. } | AssertionBody::Event { .. }
+            )
+        })
+        .map(|a| &a.id)
+        .collect();
     let mut out: Vec<MemoryEntry> = build_entries(k, reg, st)
         .into_iter()
         .filter(|e| e.assertion.as_ref().is_some_and(|id| wanted.contains(id)))
+        .filter(|e| e.assertion.as_ref().is_none_or(|id| !non_candidates.contains(id)))
         .collect();
     out.sort_by(|a, b| a.assertion.cmp(&b.assertion));
     out
@@ -1128,6 +1143,12 @@ pub fn edit(kb: &Kb, request: &EditRequest, now: DateTime<FixedOffset>) -> Resul
         .iter()
         .find(|a| a.id == request.target)
         .context("no such assertion to edit")?;
+    if matches!(
+        old.body,
+        AssertionBody::Decision { .. } | AssertionBody::Event { .. }
+    ) {
+        bail!("cannot edit an owner decision or event row");
+    }
     let batch_id = new_batch_id();
     let next = Assertion {
         v: VERSION,
@@ -1399,6 +1420,10 @@ fn build_entries(k: &Knowledge, reg: &Registry, st: &State) -> Vec<MemoryEntry> 
     }
     exclusion_scopes.sort_by(|a, b| (&b.0, &b.1.id).cmp(&(&a.0, &a.1.id)));
     for (_, a, scope) in exclusion_scopes {
+        // The entry stays inspectable as an undo handle for its owning decision,
+        // but only reports active/confirmed while the scope still governs: a
+        // later Confirm on the excluded link drops it out of current replay.
+        let governs = replay.exclusions.contains(scope);
         let belief = format!(
             "Exclude {} {} {}",
             entity_name(reg, &scope.from),
@@ -1413,8 +1438,8 @@ fn build_entries(k: &Knowledge, reg: &Registry, st: &State) -> Vec<MemoryEntry> 
             belief,
             reason: Some("Owner exclusion".into()),
             project: Some(reg.canon(&scope.project)),
-            confirmed: true,
-            active: true,
+            confirmed: governs,
+            active: governs,
             origin: Some(AssertionOrigin::Owner),
             basis: Some("owner".into()),
             excerpts: vec![],

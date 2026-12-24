@@ -841,9 +841,17 @@ pub(crate) fn causal_predecessor_heads(
     day: NaiveDate,
     targets: &[AssertionId],
 ) -> Vec<AssertionId> {
+    // The same eligible decision pool `decision_replay` uses: owner origin,
+    // confirmed and within its validity interval. Rows outside it never bridge
+    // causal reachability between live decisions.
     let decisions: BTreeMap<&AssertionId, &Assertion> = assertions
         .iter()
-        .filter(|a| matches!(a.body, AssertionBody::Decision { .. }))
+        .filter(|a| {
+            a.origin == AssertionOrigin::Owner
+                && a.status == Status::Confirmed
+                && within_interval(a, day)
+                && matches!(a.body, AssertionBody::Decision { .. })
+        })
         .map(|a| (&a.id, a))
         .collect();
     let replay = decision_replay(assertions, day);

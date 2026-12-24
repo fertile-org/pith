@@ -3051,6 +3051,18 @@ fn later_confirm_after_reject_exclusion_governs_its_scope() {
     }, case_time(120)).unwrap();
     assert!(!pith_core::relationships::active_exclusions(&memory::Memory::load(&f.kb).unwrap().k.assertions, case_time(120).date_naive()).is_empty());
 
+    // While it governs, the exclusion is an active, confirmed memory entry on its owning decision.
+    let mid = memory::Memory::load(&f.kb).unwrap();
+    let governing = mid.memory_entries(&feedback::MemoryFilter {
+        kind: Some("exclusion".into()), ..Default::default()
+    });
+    assert_eq!(governing.len(), 1);
+    let exclusion_decision = governing[0].assertion.clone().unwrap();
+    assert!(governing[0].active && governing[0].confirmed, "governing exclusion reports active");
+    assert!(mid.k.assertions.iter().any(|a| a.id == exclusion_decision
+        && matches!(&a.body, AssertionBody::Decision { exclusion: Some(_), .. })),
+        "the entry is attached to the real exclusion-carrying Decision row");
+
     // Owner later explicitly confirms that link on the same proposal: Confirm governs over the old exclusion.
     let cur = memory::Memory::load(&f.kb).unwrap();
     feedback::decide(&f.kb, &DecisionRequest {
@@ -3061,6 +3073,17 @@ fn later_confirm_after_reject_exclusion_governs_its_scope() {
     }, case_time(121)).unwrap();
     let after = memory::Memory::load(&f.kb).unwrap();
     assert_eq!(after.st.graph.parents(&ui, Some(&topup)).cloned().collect::<Vec<_>>(), [feature]);
+
+    // The historical exclusion stays inspectable as an undo handle but no longer
+    // reports itself as active or confirmed once the later Confirm governs.
+    let historical = after.memory_entries(&feedback::MemoryFilter {
+        kind: Some("exclusion".into()), ..Default::default()
+    });
+    assert_eq!(historical.len(), 1, "superseded exclusion remains listed for undo");
+    assert_eq!(historical[0].assertion.as_ref(), Some(&exclusion_decision));
+    assert!(!historical[0].active, "superseded exclusion is not active");
+    assert!(!historical[0].confirmed, "superseded exclusion is not confirmed");
+    assert!(pith_core::relationships::active_exclusions(&after.k.assertions, case_time(121).date_naive()).is_empty());
 }
 
 // ---- Spec review regression tests for task 2.5 ----
@@ -3715,4 +3738,166 @@ fn endpoint_exclusions_apply_full_scope_without_suppressing_unrelated_retrieval(
     let ids3: Vec<_> = ctx3.entities.iter().map(|e| e.id.clone()).collect();
     assert!(ids3.contains(&beta) && ids3.contains(&retry), "non-excluded link expansion unaffected: {ids3:?}");
     drop(dir);
+}
+
+#[test]
+fn repeated_rejection_across_assertions_keeps_old_evidence_settled() {
+    let (f, _update, feature) = topup_filed();
+    let ui = f.sources["ui"].item.clone();
+
+    // First rejection: the grouped answer rejects the ui and sort proposals.
+    let w = memory::Memory::load(&f.kb).unwrap();
+    let q = only_link_question(&w);
+    questions::answer(&f.kb, &q, &AnswerOption::LinkNeither, case_time(130)).unwrap();
+
+    // Second rejection on the same endpoint, carrying new explicit support.
+    let link_text = "Voucher UI is part of Topup voucher feature";
+    let support = common::add(&f.kb, link_text, case_time(131));
+    // The stored claim carries the maximum possible assertion ID, so it always
+    // replays after the first rejected proposal regardless of the random ID draw.
+    let mut a2 = claim(&f.kb, &new_batch_id(), vec![source(&support, None)]);
+    a2.id = pith_core::ids::AssertionId::new("a_zzzzzzzzzzzz");
+    a2.at = case_time(131);
+    a2.body = AssertionBody::PartOf { from: ui.clone(), to: feature.clone() };
+    store_claim(&f.kb, &a2).unwrap();
+
+    let w = memory::Memory::load(&f.kb).unwrap();
+    let q2 = only_link_question(&w);
+    let offered = q2.link.as_ref().unwrap().candidates.iter().find(|c| c.child == ui).unwrap();
+    assert_eq!(offered.assertion, a2.id);
+    questions::answer(&f.kb, &q2, &AnswerOption::LinkNeither, case_time(132)).unwrap();
+    let w = memory::Memory::load(&f.kb).unwrap();
+    assert!(recorded_actions_on(&w, &a2.id).contains(&DecisionAction::Reject));
+    assert_eq!(part_of_proposals(&w, &ui, &feature).len(), 2);
+
+    // A follow-up repeating only old feature evidence corroborates the ui link
+    // through the already-rejected history note: it must not re-offer the
+    // twice-rejected pair as a third proposal.
+    let follow_text = "Topup voucher feature is still stopped by compliance.";
+    let follow = common::add(&f.kb, follow_text, case_time(133));
+    let q_follow = follow_text.trim_end_matches('.').to_string();
+    common::personal::file_note(&f.kb, &f.dir.path().join("recheck"), &follow, vec![json!({
+        "type": "item", "op": "status", "item": feature.as_str(), "project": "Topup",
+        "to_status": "blocked", "quote": q_follow,
+        "event": { "role": "observed", "basis": "capture_inferred" }
+    })]);
+    let w = memory::Memory::load(&f.kb).unwrap();
+    assert!(link_questions(&w).is_empty(),
+        "old already-rejected evidence must not re-suggest the twice-rejected ui link");
+    assert_eq!(part_of_proposals(&w, &ui, &feature).len(), 2,
+        "no third proposal is created from old rejected evidence");
+}
+
+#[test]
+fn decision_and_event_rows_are_never_decision_candidates_or_edit_targets() {
+    let (f, _update, _feature) = topup_filed();
+    let kb = &f.kb;
+    let ui = f.sources["ui"].item.clone();
+    let sort = f.sources["sort"].item.clone();
+    let w = memory::Memory::load(kb).unwrap();
+    let q = only_link_question(&w);
+    let p_ui = q.link.as_ref().unwrap().candidates.iter().find(|c| c.child == ui).unwrap().assertion.clone();
+    let p_sort = q.link.as_ref().unwrap().candidates.iter().find(|c| c.child == sort).unwrap().assertion.clone();
+
+    // Produce a real exclusion-carrying owner Decision row through the public API.
+    let cur = memory::Memory::load(kb).unwrap();
+    let ex_batch = feedback::decide(kb, &DecisionRequest {
+        expected_revision: cur.decision_revision(),
+        candidate_ids: vec![p_ui.clone()],
+        reject: vec![p_ui.clone()],
+        exclude: true,
+        ..Default::default()
+    }, case_time(160)).unwrap();
+    let w = memory::Memory::load(kb).unwrap();
+    let d_id = w.k.assertions.iter().find(|a| a.batch == ex_batch && matches!(&a.body,
+        AssertionBody::Decision { exclusion: Some(_), .. })).unwrap().id.clone();
+    let event_id = w.k.assertions.iter().find(|a| matches!(a.body, AssertionBody::Event { .. })).unwrap().id.clone();
+
+    // A Decision row ID must not appear as a misleading preview candidate.
+    let preview = w.decision_preview(std::slice::from_ref(&d_id)).unwrap();
+    assert!(preview.candidates.is_empty() && preview.candidate_ids.is_empty(),
+        "exclusion-carrying Decision row is not a decision candidate: {:?}", preview.candidates);
+
+    // Decide and edit refuse the Decision row and the Event row without writing.
+    let cur = memory::Memory::load(kb).unwrap();
+    let log_before = fs::read(log_path(kb)).unwrap();
+    assert!(feedback::decide(kb, &DecisionRequest {
+        expected_revision: cur.decision_revision(),
+        candidate_ids: vec![d_id.clone()],
+        reject: vec![d_id.clone()],
+        ..Default::default()
+    }, case_time(161)).is_err(), "decide must not target a Decision row");
+    assert!(feedback::edit(kb, &EditRequest {
+        expected_revision: cur.decision_revision(),
+        target: d_id.clone(),
+        body: AssertionBody::Alias { subject: ui.clone(), value: "Voucher UI panel".into() },
+        sources: None,
+    }, case_time(162)).is_err(), "edit must not target a Decision row");
+    assert!(feedback::edit(kb, &EditRequest {
+        expected_revision: cur.decision_revision(),
+        target: event_id.clone(),
+        body: AssertionBody::Alias { subject: ui.clone(), value: "Voucher UI panel".into() },
+        sources: None,
+    }, case_time(163)).is_err(), "edit must not target an Event row");
+    assert_eq!(fs::read(log_path(kb)).unwrap(), log_before, "refused Decision/Event targets wrote nothing");
+
+    // Ordinary rows remain valid owner correction targets through edit.
+    let cur = memory::Memory::load(kb).unwrap();
+    let edit_ok = feedback::edit(kb, &EditRequest {
+        expected_revision: cur.decision_revision(),
+        target: p_sort.clone(),
+        body: AssertionBody::Alias { subject: sort, value: "Voucher sorting stage".into() },
+        sources: None,
+    }, case_time(164)).unwrap();
+    let fixed = memory::Memory::load(kb).unwrap();
+    assert!(fixed.k.assertions.iter().any(|a| a.batch == edit_ok && a.replaces == vec![p_sort.clone()]),
+        "ordinary assertion rows stay valid edit targets");
+}
+
+#[test]
+fn expired_decisions_do_not_bridge_causal_heads() {
+    let (f, _update, feature) = topup_filed();
+    let kb = &f.kb;
+    let ui = f.sources["ui"].item.clone();
+    let w0 = memory::Memory::load(kb).unwrap();
+    let ui_prop = part_of_proposals(&w0, &ui, &feature)[0].clone();
+
+    // Two live contradictory decisions on the same proposal, connected only
+    // through an expired decision outside its validity interval.
+    let d_conf = decision(kb, &ui_prop, DecisionAction::Confirm);
+    let mut d_mid = decision(kb, &ui_prop, DecisionAction::Reject);
+    d_mid.replaces = vec![d_conf.id.clone()];
+    d_mid.at = d_conf.at + common::secs(1);
+    d_mid.valid_until = Some(d_conf.at.date_naive() - chrono::Duration::days(1));
+    let mut d_new = decision(kb, &ui_prop, DecisionAction::Reject);
+    if let AssertionBody::Decision { predecessor_heads, .. } = &mut d_new.body {
+        *predecessor_heads = vec![d_mid.id.clone()];
+    }
+    d_new.at = d_mid.at + common::secs(1);
+    for d in [&d_conf, &d_mid, &d_new] {
+        simulate_synced_line(kb, d);
+        simulate_synced_end_marker(kb, &d.batch);
+    }
+
+    let w = memory::Memory::load(kb).unwrap();
+    let day = pith_core::relationships::projection_day(&w.k);
+    assert!(pith_core::relationships::unresolved_successors(&w.k.assertions, day)
+        .iter().any(|g| g.contains(&d_conf.id) && g.contains(&d_new.id)),
+        "the expired decision must not make the two live decisions causal");
+
+    // The resolver must reference every live head, not just the newest one
+    // reachable through the expired bridge.
+    let preview = w.decision_preview(std::slice::from_ref(&ui_prop.id)).unwrap();
+    let rev_batch = feedback::decide(kb, &DecisionRequest {
+        expected_revision: preview.revision,
+        candidate_ids: preview.candidate_ids.clone(),
+        confirm: vec![ui_prop.id.clone()],
+        ..Default::default()
+    }, case_time(150)).unwrap();
+    let w2 = memory::Memory::load(kb).unwrap();
+    assert!(w2.k.assertions.iter().filter(|a| a.batch == rev_batch).all(|d| match &d.body {
+        AssertionBody::Decision { predecessor_heads, .. } =>
+            predecessor_heads.contains(&d_conf.id) && predecessor_heads.contains(&d_new.id),
+        _ => false,
+    }), "resolver references every live head: expired decisions do not bridge reachability");
 }
