@@ -1,8 +1,1502 @@
 //! Grouped relationship proposals and owner decisions.
 
+use crate::assertions::{
+    Assertion, AssertionBody, AssertionOrigin, AssertionSource, DecisionAction, EdgeKind,
+    ScopeExclusion, VERSION,
+};
+use crate::entities::{Entity, EntityKind, Registry};
+use crate::ids::{
+    new_assertion_id, new_batch_id, new_fact_id, AssertionId, BatchId, EntityId, FactId, NoteId,
+};
+use crate::inbox::Note;
+use crate::kb::Kb;
+use crate::memory::Memory;
+use crate::records::{
+    Correction, CorrectionOp, CorrectionSource, Fact, FactBody, FiledLine, ItemStatus, Outcome,
+    Record, Status,
+};
+use crate::relationships::{
+    self, active_exclusions, active_assertions_for, causal_predecessor_heads, decision_replay,
+    is_excluded, projection_day,
+};
+use crate::state::{self, State};
+use crate::store::{self, Knowledge};
+use crate::text::fold;
+use anyhow::{bail, Context, Result};
+use chrono::{DateTime, FixedOffset, NaiveDate};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+
 /// A settled proposal needs new independent evidence. An exclusion always wins.
 pub fn suggest(excluded: bool, settled: bool, independent_new_support: bool) -> bool {
     !excluded && (!settled || independent_new_support)
+}
+
+/// Error returned when the KB changed after a question or preview was shown.
+/// Callers should reload and present the refreshed candidates to the owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefreshRequired(pub String);
+
+impl std::fmt::Display for RefreshRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Refresh required: {}", self.0)
+    }
+}
+
+impl std::error::Error for RefreshRequired {}
+
+fn stale(why: &str) -> anyhow::Error {
+    RefreshRequired(why.to_string()).into()
+}
+
+fn entity_name(reg: &Registry, id: &EntityId) -> String {
+    reg.get(id)
+        .map_or_else(|| id.as_str().to_string(), |e| e.name.clone())
+}
+
+/// Effective project of an item, including project context on status/due facts.
+pub(crate) fn item_project(st: &State, id: &EntityId, reg: &Registry) -> Option<EntityId> {
+    if let Some(p) = st.items.get(id).and_then(|s| s.project.as_ref()) {
+        return Some(reg.canon(p));
+    }
+    st.items.get(id).and_then(|s| {
+        s.facts.iter().rev().find_map(|fid| {
+            st.facts.get(fid).and_then(|f| match &f.body {
+                FactBody::Item { project, .. } => project.as_ref(),
+                _ => None,
+            })
+        })
+    }).map(|p| reg.canon(p))
+}
+
+fn topic_words(e: &Entity, project: Option<&Entity>, reg: &Registry) -> BTreeSet<String> {
+    let mut set = BTreeSet::new();
+    let proj_id = project.map(|p| p.id.clone());
+    let scoped: Vec<String> = reg
+        .scoped_aliases(proj_id.as_ref(), &e.id)
+        .map(str::to_owned)
+        .collect();
+    for name in std::iter::once(&e.name)
+        .chain(e.aliases.iter())
+        .chain(scoped.iter())
+    {
+        for word in fold(name).split(|c: char| !c.is_alphanumeric()) {
+            if word.chars().count() >= 3 {
+                let stem = word.strip_suffix('s').unwrap_or(word);
+                set.insert(stem.to_owned());
+            }
+        }
+    }
+    set
+}
+
+fn shared_topics(
+    child: &Entity,
+    parent: &Entity,
+    project: &Entity,
+    reg: &Registry,
+) -> BTreeSet<String> {
+    let mut shared = topic_words(child, Some(project), reg);
+    let parent_words = topic_words(parent, Some(project), reg);
+    let project_words = topic_words(project, None, reg);
+    let generic = [
+        "feature", "task", "item", "update", "updating", "project", "part", "work", "thing",
+    ];
+    shared.retain(|w| {
+        parent_words.contains(w)
+            && !project_words.contains(w)
+            && !generic.contains(&w.as_str())
+    });
+    shared
+}
+
+/// Edge kind and canonical endpoints + effective project for scope comparison.
+pub(crate) fn edge_scope(
+    a: &Assertion,
+    reg: &Registry,
+    st: &State,
+) -> Option<(EntityId, EdgeKind, EntityId, EntityId)> {
+    let (kind, from, to) = match &a.body {
+        AssertionBody::PartOf { from, to } => (EdgeKind::PartOf, from, to),
+        AssertionBody::RelatedTo { from, to } => (EdgeKind::RelatedTo, from, to),
+        AssertionBody::DependsOn { from, to } => (EdgeKind::DependsOn, from, to),
+        AssertionBody::BlockedBy { from, to: Some(to), .. } => (EdgeKind::BlockedBy, from, to),
+        _ => return None,
+    };
+    let mut from_c = reg.canon(from);
+    let mut to_c = reg.canon(to);
+    if kind == EdgeKind::RelatedTo && from_c > to_c {
+        std::mem::swap(&mut from_c, &mut to_c);
+    }
+    let project = a
+        .project
+        .as_ref()
+        .map(|p| reg.canon(p))
+        .or_else(|| {
+            let scopes: BTreeSet<EntityId> = std::iter::once(&from_c)
+                .chain(std::iter::once(&to_c))
+                .filter_map(|id| item_project(st, id, reg))
+                .collect();
+            if scopes.len() == 1 { scopes.into_iter().next() } else { None }
+        })?;
+    Some((project, kind, from_c, to_c))
+}
+
+/// Persistent exclusion scope (project, kind, canonical endpoints) — no support suffix.
+pub fn exclusion_scope(a: &Assertion, reg: &Registry, st: &State) -> Option<ScopeExclusion> {
+    let (project, kind, from, to) = edge_scope(a, reg, st)?;
+    Some(ScopeExclusion { project, kind, from, to })
+}
+
+/// Sorted independent support note IDs for a settled key.
+fn support_ids(a: &Assertion) -> Vec<NoteId> {
+    a.independent_supports().into_iter().cloned().collect()
+}
+
+type SupportTuple = (EntityId, &'static str, EntityId, EntityId, Vec<NoteId>);
+type EndpointKey = (EntityId, &'static str, EntityId, EntityId);
+
+fn corroborating_sources(
+    sources: &[AssertionSource],
+    child: &EntityId,
+    reg: &Registry,
+    facts: &BTreeMap<FactId, Fact>,
+) -> BTreeSet<NoteId> {
+    let names: Vec<String> = reg
+        .get(child)
+        .into_iter()
+        .flat_map(|e| std::iter::once(&e.name).chain(e.aliases.iter()))
+        .map(|n| fold(n))
+        .collect();
+    sources
+        .iter()
+        .filter(|s| {
+            let fact_names_child = s
+                .fact
+                .as_ref()
+                .and_then(|fid| facts.get(fid))
+                .is_some_and(|f| match &f.body {
+                    FactBody::Item { item, .. } => reg.canon(item) == *child,
+                    _ => f.body.entities().contains(child),
+                });
+            fact_names_child
+                || names
+                    .iter()
+                    .any(|n| crate::extract::appears(&fold(&s.quote), n))
+        })
+        .map(|s| s.note.clone())
+        .collect()
+}
+
+struct SettledContext {
+    exclusions: Vec<ScopeExclusion>,
+    settled_keys: BTreeSet<SupportTuple>,
+    settled_endpoints: BTreeMap<EndpointKey, BTreeSet<NoteId>>,
+}
+
+impl SettledContext {
+    fn new(k: &Knowledge, reg: &Registry, st: &State) -> Self {
+        let day = projection_day(k);
+        let exclusions = active_exclusions(&k.assertions, day);
+        let replay = decision_replay(&k.assertions, day);
+        let mut ctx = Self {
+            exclusions,
+            settled_keys: BTreeSet::new(),
+            settled_endpoints: BTreeMap::new(),
+        };
+        for a in &k.assertions {
+            if matches!(a.body, AssertionBody::Decision { .. }) {
+                continue;
+            }
+            let Some((project, kind, from, to)) = edge_scope(a, reg, st) else {
+                continue;
+            };
+            if !matches!(
+                replay.actions.get(&a.id),
+                Some(DecisionAction::Confirm) | Some(DecisionAction::Reject)
+            ) {
+                continue;
+            }
+            let ep = (project, kind.as_str(), from.clone(), to.clone());
+            let ids = support_ids(a);
+            ctx.settled_keys
+                .insert((ep.0.clone(), ep.1, ep.2.clone(), ep.3.clone(), ids));
+            ctx.settled_endpoints.insert(ep.clone(), BTreeSet::new());
+            let corr = corroborating_sources(&a.sources, &from, reg, &st.facts);
+            ctx.settled_endpoints
+                .entry(ep)
+                .or_default()
+                .extend(corr.into_iter());
+        }
+        ctx
+    }
+
+    fn decide(
+        &self,
+        reg: &Registry,
+        project: &EntityId,
+        kind: EdgeKind,
+        from: &EntityId,
+        to: &EntityId,
+        sources: &[AssertionSource],
+        facts: &BTreeMap<FactId, Fact>,
+    ) -> bool {
+        let from_c = reg.canon(from);
+        let to_c = reg.canon(to);
+        let project_c = reg.canon(project);
+        let excluded = is_excluded(
+            &self.exclusions,
+            reg,
+            Some(&project_c),
+            kind,
+            &from_c,
+            Some(&to_c),
+        );
+        let mut support: Vec<NoteId> = sources.iter().map(|s| s.note.clone()).collect();
+        support.sort();
+        support.dedup();
+        let exact = (project_c.clone(), kind.as_str(), from_c.clone(), to_c.clone(), support);
+        let ep = (project_c, kind.as_str(), from_c.clone(), to_c);
+        let settled = self.settled_keys.contains(&exact) || self.settled_endpoints.contains_key(&ep);
+        let corr = corroborating_sources(sources, &from_c, reg, facts);
+        let independent_new_support = self
+            .settled_endpoints
+            .get(&ep)
+            .is_none_or(|prior| corr.iter().any(|n| !prior.contains(n)));
+        suggest(excluded, settled, independent_new_support)
+    }
+}
+
+pub(crate) fn proposal_basis(a: &Assertion) -> &'static str {
+    match a.origin {
+        AssertionOrigin::Owner => "owner",
+        AssertionOrigin::Extraction => "explicit_quote",
+        AssertionOrigin::Inference => "inference",
+    }
+}
+
+/// True when a proposal rests on a verified explicit quote rather than topic inference.
+pub fn is_explicit_quote(a: &Assertion) -> bool {
+    a.origin == AssertionOrigin::Extraction
+        && !a.sources.is_empty()
+        && a.sources.iter().any(|s| !s.quote.trim().is_empty())
+}
+
+fn names_in_folded(reg: &Registry, id: &EntityId, hay: &str) -> bool {
+    let Some(e) = reg.get(id) else { return false };
+    std::iter::once(&e.name)
+        .chain(e.aliases.iter())
+        .any(|n| crate::extract::appears(hay, &fold(n)))
+}
+
+/// Child name precedes the link phrase and parent name follows it: "A part of B".
+fn explicit_link_names(reg: &Registry, child: &EntityId, parent: &EntityId, seg: &str) -> bool {
+    let hay = fold(seg);
+    let phrase = ["part of", "belongs to", "thuộc"]
+        .iter()
+        .filter_map(|p| hay.find(p).map(|pos| (pos, *p)))
+        .min_by_key(|(pos, _)| *pos);
+    let Some((pos, _)) = phrase else { return false };
+    let Some(before) = hay.get(..pos) else { return false };
+    let Some(after) = hay.get(pos..) else { return false };
+    names_in_folded(reg, child, before) && names_in_folded(reg, parent, after)
+}
+
+fn is_feature_like(e: &Entity, project: &EntityId, reg: &Registry) -> bool {
+    reg.subtype(Some(project), &e.id) == Some("feature")
+        || fold(&e.name).split(|c: char| !c.is_alphanumeric()).any(|w| w == "feature")
+        || fold(&e.name).contains("tính năng")
+}
+
+fn link_segments(text: &str) -> Vec<&str> {
+    let mut pos = 0;
+    let mut out = Vec::new();
+    for part in text.split(['\n', ';', '.']) {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() {
+            let folded = fold(trimmed);
+            if folded.contains("part of")
+                || folded.contains("belongs to")
+                || folded.contains("thuộc")
+            {
+                let s = pos + part.find(trimmed).unwrap_or(0);
+                if let Some(seg) = text.get(s..s + trimmed.len()).filter(|s| !s.is_empty()) {
+                    out.push(seg);
+                }
+            }
+        }
+        pos += part.len() + 1;
+    }
+    out
+}
+
+fn would_parent_cycle(edges: &[(EntityId, EntityId)], child: &EntityId, parent: &EntityId) -> bool {
+    if child == parent {
+        return true;
+    }
+    let mut stack = vec![parent];
+    let mut seen = BTreeSet::new();
+    while let Some(node) = stack.pop() {
+        if node == child {
+            return true;
+        }
+        if seen.insert(node) {
+            for (from, to) in edges {
+                if from == node {
+                    stack.push(to);
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Build unconfirmed parent proposals for one filing batch, applying exclusions and
+/// the settled-decision predicate before any proposal is added to the batch.
+pub(crate) fn filing_proposals(
+    k: &Knowledge,
+    notes: &[Note],
+    batch_notes: &[Note],
+    lines: &[FiledLine],
+    batch: &BatchId,
+    records: &[Record],
+    entities: &[crate::entities::EntityRecord],
+    batch_assertions: &[Assertion],
+    now: DateTime<FixedOffset>,
+    device: &str,
+) -> Vec<Assertion> {
+    if !k.scoped_identity {
+        return Vec::new();
+    }
+    let mut all_notes = notes.to_vec();
+    for n in batch_notes {
+        if !all_notes.iter().any(|existing| existing.id == n.id) {
+            all_notes.push(n.clone());
+        }
+    }
+    let note_text = |id: &NoteId| all_notes.iter().find(|n| &n.id == id).map(|n| n.text.as_str());
+    let filed_ok: BTreeSet<&NoteId> = lines
+        .iter()
+        .filter(|l| !matches!(l.outcome, Outcome::Failed { .. }))
+        .map(|l| &l.note)
+        .collect();
+
+    let mut next_k = k.clone();
+    next_k.records.extend_from_slice(records);
+    next_k.entities.extend_from_slice(entities);
+    next_k.assertions.extend_from_slice(batch_assertions);
+    next_k.filed.extend_from_slice(lines);
+    next_k.batch_ends.insert(batch.clone(), now);
+    let reg = Registry::from_knowledge(&next_k);
+    let st = state::compute(&next_k, &all_notes, &reg);
+    let settled = SettledContext::new(&next_k, &reg, &st);
+
+    // Already active PartOf pairs (confirmed or provisional) are reused, never duplicated.
+    let mut active_pairs: BTreeSet<(EntityId, EntityId)> = BTreeSet::new();
+    let mut partof_edges: Vec<(EntityId, EntityId)> = Vec::new();
+    for e in st.graph.edges.values().filter(|e| e.kind == EdgeKind::PartOf) {
+        if let Some(to) = &e.to {
+            active_pairs.insert((reg.canon(&e.from), reg.canon(to)));
+            partof_edges.push((reg.canon(&e.from), reg.canon(to)));
+        }
+    }
+
+    struct Candidate {
+        from: EntityId,
+        to: EntityId,
+        project: EntityId,
+        body: AssertionBody,
+        origin: AssertionOrigin,
+        generated_from: NoteId,
+        sources: Vec<AssertionSource>,
+    }
+    let mut candidates: Vec<Candidate> = Vec::new();
+
+    // 1. Verified explicit link statements in filed batch notes (Extraction origin).
+    let item_projects: BTreeMap<EntityId, EntityId> = st.items.keys()
+        .filter_map(|id| item_project(&st, id, &reg).map(|p| (reg.canon(id), p)))
+        .collect();
+    for n in batch_notes {
+        if !filed_ok.contains(&n.id) {
+            continue;
+        }
+        for seg in link_segments(&n.text) {
+            let seg_folded = fold(seg);
+            let mentioned: Vec<EntityId> = item_projects.keys()
+                .filter(|id| names_in_folded(&reg, id, &seg_folded))
+                .cloned()
+                .collect();
+            for child in &mentioned {
+                for parent in &mentioned {
+                    if child == parent || item_projects.get(child) != item_projects.get(parent) {
+                        continue;
+                    }
+                    if explicit_link_names(&reg, child, parent, seg) {
+                        let fact_id = records.iter().find_map(|r| match r {
+                            Record::Fact(f)
+                                if &f.note == &n.id && f.body.entities().contains(child) =>
+                            {
+                                Some(f.id.clone())
+                            }
+                            _ => None,
+                        });
+                        candidates.push(Candidate {
+                            from: child.clone(),
+                            to: parent.clone(),
+                            project: item_projects[child].clone(),
+                            body: AssertionBody::PartOf {
+                                from: child.clone(),
+                                to: parent.clone(),
+                            },
+                            origin: AssertionOrigin::Extraction,
+                            generated_from: n.id.clone(),
+                            sources: vec![AssertionSource {
+                                note: n.id.clone(),
+                                fact: fact_id,
+                                quote: seg.to_string(),
+                            }],
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Same-project topic evidence: parent subjects updated in this batch and
+    // prior compatible children sharing non-generic topic words with the parent.
+    let mut parent_facts: BTreeMap<EntityId, Vec<&Fact>> = BTreeMap::new();
+    for r in records {
+        if let Record::Fact(f) = r {
+            if !filed_ok.contains(&f.note) {
+                continue;
+            }
+            if let FactBody::Item { item, .. } = &f.body {
+                let canon_item = reg.canon(item);
+                if st.items.get(&canon_item).is_some_and(|s| {
+                    s.project.is_some() || item_project(&st, &canon_item, &reg).is_some()
+                }) {
+                    parent_facts.entry(canon_item).or_default().push(f);
+                }
+            }
+        }
+    }
+    let parent_subjects: BTreeSet<EntityId> = parent_facts.keys().cloned().collect();
+
+    for (parent_id, pfacts) in &parent_facts {
+        let Some(project_id) = item_project(&st, parent_id, &reg) else {
+            continue;
+        };
+        let (Some(parent_entity), Some(project_entity)) =
+            (reg.get(parent_id), reg.get(&project_id))
+        else {
+            continue;
+        };
+        if !is_feature_like(parent_entity, &project_id, &reg) {
+            continue;
+        }
+        for (child_id, _) in &st.items {
+            if child_id == parent_id || parent_subjects.contains(child_id) {
+                continue;
+            }
+            let child_canon = reg.canon(child_id);
+            let parent_canon = reg.canon(parent_id);
+            if child_canon == parent_canon || active_pairs.contains(&(child_canon.clone(), parent_canon.clone())) {
+                continue;
+            }
+            if item_project(&st, &child_canon, &reg).as_ref() != Some(&project_id) {
+                continue;
+            }
+            let Some(child_entity) = reg.get(&child_canon) else { continue };
+            if !child_entity.confirmed || reg.subtype(Some(&project_id), &child_canon) == Some("feature") {
+                continue;
+            }
+            if fold(&child_entity.name) == fold(&parent_entity.name) {
+                continue;
+            }
+            let topics = shared_topics(child_entity, parent_entity, project_entity, &reg);
+            if topics.is_empty() {
+                continue;
+            }
+            // Pick a deterministic generating fact whose quote carries the topic evidence.
+            let mut ordered: Vec<&&Fact> = pfacts.iter().collect();
+            ordered.sort_by_key(|f| (&f.at, &f.id));
+            let generating = ordered.into_iter().find(|f| {
+                let q = fold(&f.quote);
+                topics.iter().any(|t| crate::extract::appears(&q, t))
+            });
+            let Some(gen_fact) = generating else { continue };
+
+            let mut sources = vec![AssertionSource {
+                note: gen_fact.note.clone(),
+                fact: Some(gen_fact.id.clone()),
+                quote: gen_fact.quote.clone(),
+            }];
+            if let Some(child_state) = st.items.get(&child_canon) {
+                let mut child_facts: Vec<&Fact> = child_state
+                    .facts
+                    .iter()
+                    .filter_map(|fid| st.facts.get(fid))
+                    .collect();
+                child_facts.sort_by_key(|f| (&f.at, &f.id));
+                for cf in child_facts {
+                    if note_text(&cf.note).is_some_and(|t| t.contains(&cf.quote)) {
+                        sources.push(AssertionSource {
+                            note: cf.note.clone(),
+                            fact: Some(cf.id.clone()),
+                            quote: cf.quote.clone(),
+                        });
+                        break;
+                    }
+                }
+            }
+            candidates.push(Candidate {
+                from: child_canon.clone(),
+                to: parent_canon.clone(),
+                project: project_id.clone(),
+                body: AssertionBody::PartOf {
+                    from: child_canon,
+                    to: parent_canon,
+                },
+                origin: AssertionOrigin::Inference,
+                generated_from: gen_fact.note.clone(),
+                sources,
+            });
+        }
+    }
+
+    let mut out: Vec<Assertion> = Vec::new();
+    let mut seen_pairs: BTreeSet<(EntityId, EntityId)> = BTreeSet::new();
+    for c in candidates {
+        if c.from == c.to || active_pairs.contains(&(c.from.clone(), c.to.clone())) {
+            continue;
+        }
+        if !seen_pairs.insert((c.from.clone(), c.to.clone())) {
+            continue;
+        }
+        if !settled.decide(
+            &reg,
+            &c.project,
+            EdgeKind::PartOf,
+            &c.from,
+            &c.to,
+            &c.sources,
+            &st.facts,
+        ) {
+            continue;
+        }
+        if would_parent_cycle(&partof_edges, &c.from, &c.to) {
+            continue;
+        }
+        partof_edges.push((c.from.clone(), c.to.clone()));
+        let assertion = Assertion {
+            v: VERSION,
+            id: new_assertion_id(),
+            device: device.to_owned(),
+            batch: batch.clone(),
+            at: now,
+            origin: c.origin,
+            status: Status::Unconfirmed,
+            project: Some(c.project),
+            generated_from: Some(c.generated_from),
+            body: c.body,
+            valid_from: None,
+            valid_until: None,
+            sources: c.sources,
+            depends_on: vec![],
+            replaces: vec![],
+        };
+        if assertion.validate(device, batch).is_ok() {
+            out.push(assertion);
+        }
+    }
+
+    // Proposals must never make filing fail parent-cycle preflight, including
+    // cycles formed at non-current validity days with future/past interval edges.
+    if out.is_empty() {
+        return out;
+    }
+    let mut prior_k = k.clone();
+    prior_k.records.extend_from_slice(records);
+    prior_k.entities.extend_from_slice(entities);
+    prior_k.assertions.extend_from_slice(batch_assertions);
+    prior_k.filed.extend_from_slice(lines);
+    prior_k.batch_ends.insert(batch.clone(), now);
+    let before = Memory::from_parts(all_notes.clone(), prior_k.clone());
+    let valid_with = |candidate_set: &[Assertion]| -> bool {
+        let mut next_k = prior_k.clone();
+        next_k.assertions.extend_from_slice(candidate_set);
+        next_k.assertions.sort_by(|a, b| a.id.cmp(&b.id));
+        next_k.assertions.dedup_by(|a, b| a.id == b.id);
+        let after = Memory::from_parts(all_notes.clone(), next_k);
+        crate::relationships::validate_change(&before, &after).is_ok()
+    };
+    if valid_with(&out) {
+        return out;
+    }
+    let mut kept: Vec<Assertion> = Vec::new();
+    for candidate in out {
+        let mut trial = kept.clone();
+        trial.push(candidate.clone());
+        if valid_with(&trial) {
+            kept.push(candidate);
+        }
+    }
+    kept
+}
+
+// ---------------------------------------------------------------------------
+// Owner decisions
+// ---------------------------------------------------------------------------
+
+/// Digest of the decision-relevant history (preserving timestamp offsets), retractions and merges.
+pub fn revision(k: &Knowledge, reg: &Registry) -> String {
+    let mut assertions: Vec<&Assertion> = k.assertions.iter().collect();
+    assertions.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut canon_map: BTreeMap<EntityId, EntityId> = BTreeMap::new();
+    for e in reg.all() {
+        canon_map.insert(e.id.clone(), reg.canon(&e.id));
+    }
+    let retracted = relationships::retracted_fact_ids(&k.records);
+    let mut hasher = Sha256::new();
+    for a in assertions {
+        if let Ok(bytes) = serde_json::to_vec(a) {
+            hasher.update((bytes.len() as u64).to_be_bytes());
+            hasher.update(bytes);
+        }
+    }
+    if let Ok(extra) = serde_json::to_vec(&(k.scoped_identity, &retracted, &canon_map)) {
+        hasher.update(extra);
+    }
+    hex::encode(hasher.finalize())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct DecisionRequest {
+    pub expected_revision: String,
+    pub candidate_ids: Vec<AssertionId>,
+    #[serde(default)]
+    pub confirm: Vec<AssertionId>,
+    #[serde(default)]
+    pub reject: Vec<AssertionId>,
+    #[serde(default)]
+    pub dismiss: Vec<AssertionId>,
+    #[serde(default)]
+    pub forget: Vec<AssertionId>,
+    /// Also persist scoped exclusions on rejections/forgets to block relearning.
+    #[serde(default)]
+    pub exclude: bool,
+}
+
+fn sorted_ids(ids: &[AssertionId]) -> Vec<AssertionId> {
+    let mut v = ids.to_vec();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// The source decision context that produced a proposal: generating note when
+/// filed, otherwise its sorted supporting note set (or source batch if unsourced).
+fn source_decision_key(a: &Assertion) -> String {
+    if let Some(note) = &a.generated_from {
+        return format!("note:{}", note.as_str());
+    }
+    if !a.sources.is_empty() {
+        let mut notes: Vec<&NoteId> = a.sources.iter().map(|s| &s.note).collect();
+        notes.sort();
+        notes.dedup();
+        return format!("notes:{}", notes.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(","));
+    }
+    format!("batch:{}", a.batch.as_str())
+}
+
+/// Open link candidates grouped by `(project, parent, source decision context)`.
+/// At most one representative candidate per `(child, parent)` per group is returned.
+pub(crate) fn open_link_groups<'a>(
+    k: &'a Knowledge,
+    reg: &Registry,
+    st: &State,
+) -> BTreeMap<(Option<EntityId>, EntityId, String), Vec<(&'a Assertion, EntityId)>> {
+    let mut by_child: BTreeMap<(Option<EntityId>, EntityId, String, EntityId), (&'a Assertion, EntityId)> = BTreeMap::new();
+    if !k.scoped_identity {
+        return BTreeMap::new();
+    }
+    let by_id: BTreeMap<&AssertionId, &Assertion> =
+        k.assertions.iter().map(|a| (&a.id, a)).collect();
+    let ctx = SettledContext::new(k, reg, st);
+    for e in st.graph.edges.values() {
+        if e.kind != EdgeKind::PartOf || e.confirmed {
+            continue;
+        }
+        let Some(a) = by_id.get(&e.assertion_id).copied() else { continue };
+        if a.status != Status::Unconfirmed {
+            continue;
+        }
+        let Some(to) = &e.to else { continue };
+        let Some(project) = e.project.clone().or_else(|| {
+            item_project(st, &e.from, reg).or_else(|| item_project(st, to, reg))
+        }) else {
+            continue;
+        };
+        let from = reg.canon(&e.from);
+        let to_c = reg.canon(to);
+        let project_c = reg.canon(&project);
+        if from == to_c {
+            continue;
+        }
+        let sources_ok = ctx.decide(
+            reg,
+            &project_c,
+            EdgeKind::PartOf,
+            &from,
+            &to_c,
+            &a.sources,
+            &st.facts,
+        );
+        if !sources_ok {
+            continue;
+        }
+        let source_key = source_decision_key(a);
+        let key = (Some(project_c), to_c, source_key, from.clone());
+        let replace = by_child.get(&key).is_none_or(|(prev, _)| (a.at, &a.id) > (prev.at, &prev.id));
+        if replace {
+            by_child.insert(key, (a, from));
+        }
+    }
+    let mut groups: BTreeMap<(Option<EntityId>, EntityId, String), Vec<(&'a Assertion, EntityId)>> = BTreeMap::new();
+    for ((project, parent, source_key, _), (a, from)) in by_child {
+        groups.entry((project, parent, source_key)).or_default().push((a, from));
+    }
+    for list in groups.values_mut() {
+        list.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.id.cmp(&b.0.id)));
+    }
+    groups
+}
+
+fn validate_request_shape(request: &DecisionRequest) -> Result<()> {
+    let mut seen: BTreeSet<&AssertionId> = BTreeSet::new();
+    for list in [&request.confirm, &request.reject, &request.dismiss, &request.forget] {
+        for id in list {
+            if !seen.insert(id) {
+                bail!("target {id} appears more than once or under conflicting actions");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Write all selected confirmations, explicit rejections, dismissals and forgets in
+/// one completed decision batch, re-reading under the writer lease first.
+pub fn decide(kb: &Kb, request: &DecisionRequest, now: DateTime<FixedOffset>) -> Result<BatchId> {
+    validate_request_shape(request)?;
+    let _lease = crate::filer::write_lock(kb)?;
+    let m = Memory::load(kb)?;
+    if revision(&m.k, &m.reg) != request.expected_revision {
+        return Err(stale("memory history changed; reload before deciding"));
+    }
+
+    let by_id: BTreeMap<&AssertionId, &Assertion> =
+        m.k.assertions.iter().map(|a| (&a.id, a)).collect();
+    let requested_candidates = sorted_ids(&request.candidate_ids);
+    if requested_candidates.iter().any(|id| !by_id.contains_key(id)) {
+        return Err(stale("one or more candidates no longer exist"));
+    }
+
+    let all_selected = sorted_ids(
+        &request
+            .confirm
+            .iter()
+            .chain(&request.reject)
+            .chain(&request.dismiss)
+            .chain(&request.forget)
+            .cloned()
+            .collect::<Vec<_>>(),
+    );
+    let candidate_set: BTreeSet<&AssertionId> = request.candidate_ids.iter().collect();
+    if all_selected.iter().any(|id| !candidate_set.contains(id)) {
+        bail!("selection is outside the offered candidates");
+    }
+
+    // Recompute the current candidate set for these IDs: a target that another
+    // writer already settled with the exact same action is no longer pending.
+    let replay = decision_replay(&m.k.assertions, projection_day(&m.k));
+    let already = |id: &AssertionId, action: DecisionAction| {
+        replay.actions.get(id) == Some(&action)
+    };
+    let mut current_candidates: Vec<AssertionId> = Vec::new();
+    for id in &request.candidate_ids {
+        let settled_already = (request.confirm.contains(id) && already(id, DecisionAction::Confirm))
+            || (request.reject.contains(id) && already(id, DecisionAction::Reject))
+            || (request.dismiss.contains(id) && already(id, DecisionAction::Dismiss))
+            || (request.forget.contains(id) && already(id, DecisionAction::Forget));
+        if !settled_already {
+            current_candidates.push(id.clone());
+        }
+    }
+    let expected_now = sorted_ids(&current_candidates);
+    if expected_now != requested_candidates {
+        return Err(stale("candidate set changed; reload the question"));
+    }
+
+    let day = projection_day(&m.k);
+    let batch_id = new_batch_id();
+    let mut decisions: Vec<Assertion> = Vec::new();
+
+    let make_decision = |action: DecisionAction,
+                        targets: Vec<AssertionId>,
+                        exclusion: Option<ScopeExclusion>|
+     -> Assertion {
+        let targets = sorted_ids(&targets);
+        let heads = causal_predecessor_heads(&m.k.assertions, day, &targets);
+        let project = targets
+            .first()
+            .and_then(|id| by_id.get(id))
+            .and_then(|a| a.project.clone());
+        Assertion {
+            v: VERSION,
+            id: new_assertion_id(),
+            device: kb.device.clone(),
+            batch: batch_id.clone(),
+            at: now,
+            origin: AssertionOrigin::Owner,
+            status: Status::Confirmed,
+            project,
+            generated_from: None,
+            body: AssertionBody::Decision {
+                action,
+                targets,
+                predecessor_heads: heads,
+                exclusion,
+            },
+            valid_from: None,
+            valid_until: None,
+            sources: vec![],
+            depends_on: vec![],
+            replaces: vec![],
+        }
+    };
+
+    if !request.confirm.is_empty() {
+        decisions.push(make_decision(DecisionAction::Confirm, request.confirm.clone(), None));
+    }
+    for (action, targets) in [
+        (DecisionAction::Reject, &request.reject),
+        (DecisionAction::Forget, &request.forget),
+    ] {
+        if targets.is_empty() {
+            continue;
+        }
+        if request.exclude {
+            for id in targets {
+                let scope = by_id
+                    .get(id)
+                    .and_then(|a| exclusion_scope(a, &m.reg, &m.st));
+                decisions.push(make_decision(action, vec![id.clone()], scope));
+            }
+        } else {
+            decisions.push(make_decision(action, targets.clone(), None));
+        }
+    }
+    if !request.dismiss.is_empty() {
+        decisions.push(make_decision(DecisionAction::Dismiss, request.dismiss.clone(), None));
+    }
+
+    if decisions.is_empty() {
+        bail!("nothing to decide");
+    }
+    // Canonical order inside the batch.
+    let action_rank = |a: DecisionAction| match a {
+        DecisionAction::Confirm => 0,
+        DecisionAction::Reject => 1,
+        DecisionAction::Dismiss => 2,
+        DecisionAction::Forget => 3,
+        DecisionAction::Edit => 4,
+        DecisionAction::Reverse => 5,
+    };
+    decisions.sort_by_key(|d| match &d.body {
+        AssertionBody::Decision { action, targets, .. } => {
+            (action_rank(*action), sorted_ids(targets))
+        }
+        _ => (0, vec![]),
+    });
+
+    store::append_batch_with_assertions(kb, &batch_id, &[], &[], &[], &decisions, now)?;
+    crate::filer::after_write_locked(kb, &format!("pith: record {} owner decision(s)", decisions.len()))?;
+    Ok(batch_id)
+}
+
+/// Offer a scoped exclusion for a link/edge target (never persisted automatically).
+pub fn exclusion_option(kb: &Kb, target: &AssertionId) -> Result<Option<ScopeExclusion>> {
+    let m = Memory::load(kb)?;
+    Ok(m.k
+        .assertions
+        .iter()
+        .find(|a| &a.id == target)
+        .and_then(|a| exclusion_scope(a, &m.reg, &m.st)))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EditRequest {
+    pub expected_revision: String,
+    pub target: AssertionId,
+    pub body: AssertionBody,
+    #[serde(default)]
+    pub sources: Option<Vec<AssertionSource>>,
+}
+
+/// Edit a claim by appending a confirmed owner successor with `replaces = [prior]`.
+pub fn edit(kb: &Kb, request: &EditRequest, now: DateTime<FixedOffset>) -> Result<BatchId> {
+    if matches!(request.body, AssertionBody::Decision { .. }) {
+        bail!("cannot edit an assertion into an owner decision");
+    }
+    let _lease = crate::filer::write_lock(kb)?;
+    let m = Memory::load(kb)?;
+    if revision(&m.k, &m.reg) != request.expected_revision {
+        return Err(stale("memory history changed; reload before editing"));
+    }
+    let old = m
+        .k
+        .assertions
+        .iter()
+        .find(|a| a.id == request.target)
+        .context("no such assertion to edit")?;
+    let batch_id = new_batch_id();
+    let next = Assertion {
+        v: VERSION,
+        id: new_assertion_id(),
+        device: kb.device.clone(),
+        batch: batch_id.clone(),
+        at: now,
+        origin: AssertionOrigin::Owner,
+        status: Status::Confirmed,
+        project: old.project.clone(),
+        generated_from: None,
+        body: request.body.clone(),
+        valid_from: old.valid_from,
+        valid_until: old.valid_until,
+        sources: request.sources.clone().unwrap_or_else(|| old.sources.clone()),
+        depends_on: old.depends_on.clone(),
+        replaces: vec![old.id.clone()],
+    };
+    next.validate(&kb.device, &batch_id)?;
+    store::append_batch_with_assertions(kb, &batch_id, &[], &[], &[], &[next], now)?;
+    crate::filer::after_write_locked(kb, "pith: edit memory assertion")?;
+    Ok(batch_id)
+}
+
+/// Save one non-decision assertion in its own completed assertion-only batch.
+pub fn save_assertion(kb: &Kb, assertion: &Assertion) -> Result<BatchId> {
+    if matches!(assertion.body, AssertionBody::Decision { .. }) {
+        bail!("use decide for owner decisions");
+    }
+    let _lease = crate::filer::write_lock(kb)?;
+    assertion.validate(&kb.device, &assertion.batch)?;
+    store::append_batch_with_assertions(
+        kb,
+        &assertion.batch,
+        &[],
+        &[],
+        &[],
+        std::slice::from_ref(assertion),
+        assertion.at,
+    )?;
+    crate::filer::after_write_locked(kb, "pith: save memory assertion")?;
+    Ok(assertion.batch.clone())
+}
+
+/// Build an unconfirmed preference proposal (never active without explicit approval).
+pub fn propose_preference(
+    kb: &Kb,
+    subject: &EntityId,
+    project: Option<EntityId>,
+    value: &str,
+    sources: Vec<AssertionSource>,
+    now: DateTime<FixedOffset>,
+) -> Result<Assertion> {
+    let a = Assertion {
+        v: VERSION,
+        id: new_assertion_id(),
+        device: kb.device.clone(),
+        batch: new_batch_id(),
+        at: now,
+        origin: AssertionOrigin::Inference,
+        status: Status::Unconfirmed,
+        project,
+        generated_from: None,
+        body: AssertionBody::Preference {
+            subject: subject.clone(),
+            value: value.to_owned(),
+        },
+        valid_from: None,
+        valid_until: None,
+        sources,
+        depends_on: vec![],
+        replaces: vec![],
+    };
+    a.validate(&kb.device, &a.batch)?;
+    Ok(a)
+}
+
+/// Only explicitly approved, still-active preferences apply as general rules.
+pub fn approved_preferences(k: &Knowledge, day: NaiveDate) -> Vec<&Assertion> {
+    active_assertions_for(k, day)
+        .into_iter()
+        .filter(|(a, confirmed)| *confirmed && matches!(a.body, AssertionBody::Preference { .. }))
+        .map(|(a, _)| a)
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Memory inspection and preview APIs carried into task 2.6
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MemoryFilter {
+    #[serde(default)]
+    pub project: Option<EntityId>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub confirmed: Option<bool>,
+    #[serde(default)]
+    pub search: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SourceExcerpt {
+    pub note: NoteId,
+    pub quote: String,
+    pub fact: Option<FactId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct MemoryEntry {
+    pub key: String,
+    pub assertion: Option<AssertionId>,
+    pub batch: Option<BatchId>,
+    pub kind: String,
+    pub belief: String,
+    pub reason: Option<String>,
+    pub project: Option<EntityId>,
+    pub confirmed: bool,
+    pub active: bool,
+    pub origin: Option<AssertionOrigin>,
+    pub basis: Option<String>,
+    pub excerpts: Vec<SourceExcerpt>,
+    pub at: DateTime<FixedOffset>,
+    pub affected: Vec<EntityId>,
+    pub offer_exclusion: bool,
+}
+
+fn edge_kind_label(kind: EdgeKind) -> &'static str {
+    match kind {
+        EdgeKind::PartOf => "part of",
+        EdgeKind::RelatedTo => "related to",
+        EdgeKind::DependsOn => "depends on",
+        EdgeKind::BlockedBy => "blocked by",
+    }
+}
+
+pub(crate) fn describe_body(body: &AssertionBody, reg: &Registry) -> (String, Vec<EntityId>) {
+    match body {
+        AssertionBody::PartOf { from, to } => (
+            format!("{} is part of {}", entity_name(reg, from), entity_name(reg, to)),
+            vec![reg.canon(from), reg.canon(to)],
+        ),
+        AssertionBody::RelatedTo { from, to } => (
+            format!("{} is related to {}", entity_name(reg, from), entity_name(reg, to)),
+            vec![reg.canon(from), reg.canon(to)],
+        ),
+        AssertionBody::DependsOn { from, to } => (
+            format!("{} depends on {}", entity_name(reg, from), entity_name(reg, to)),
+            vec![reg.canon(from), reg.canon(to)],
+        ),
+        AssertionBody::BlockedBy { from, to, reason } => {
+            let blocker = to.as_ref().map(|t| entity_name(reg, t)).or_else(|| reason.clone()).unwrap_or_default();
+            (
+                format!("{} is blocked by {}", entity_name(reg, from), blocker),
+                std::iter::once(reg.canon(from)).chain(to.iter().map(|t| reg.canon(t))).collect(),
+            )
+        }
+        AssertionBody::Supersedes { from, to } => (
+            format!("Supersedes {to} with {from}"),
+            vec![],
+        ),
+        AssertionBody::Event { fact, .. } => (format!("Event for fact {fact}"), vec![]),
+        AssertionBody::Alias { subject, value } => (
+            format!("“{value}” is an alias of {}", entity_name(reg, subject)),
+            vec![reg.canon(subject)],
+        ),
+        AssertionBody::Subtype { subject, value } => (
+            format!("{} has type {value}", entity_name(reg, subject)),
+            vec![reg.canon(subject)],
+        ),
+        AssertionBody::Preference { subject, value } => (
+            format!("{value} ({})", entity_name(reg, subject)),
+            vec![reg.canon(subject)],
+        ),
+        AssertionBody::Decision { action, targets, .. } => (
+            format!("{action:?} on {} decision target(s)", targets.len()),
+            Vec::new(),
+        ),
+    }
+}
+
+fn entry_kind(a: &Assertion) -> &'static str {
+    match &a.body {
+        AssertionBody::PartOf { .. } => "hierarchy",
+        AssertionBody::RelatedTo { .. } | AssertionBody::DependsOn { .. } | AssertionBody::BlockedBy { .. } => "relationship",
+        AssertionBody::Alias { .. } => "alias",
+        AssertionBody::Subtype { .. } => "terminology",
+        AssertionBody::Preference { .. } => "preference",
+        AssertionBody::Supersedes { .. } => "supersession",
+        AssertionBody::Event { .. } => "event",
+        AssertionBody::Decision { .. } => "decision",
+    }
+}
+
+fn last_change_at(a: &Assertion, k: &Knowledge, replay: &relationships::DecisionReplay) -> DateTime<FixedOffset> {
+    let mut at = a.at;
+    for d in k.assertions.iter().filter(|d| {
+        replay.applied.contains(&d.id) && matches!(&d.body, AssertionBody::Decision { targets, .. } if targets.contains(&a.id))
+    }) {
+        if d.at > at {
+            at = d.at;
+        }
+    }
+    at
+}
+
+fn build_entries(k: &Knowledge, reg: &Registry, st: &State) -> Vec<MemoryEntry> {
+    let day = projection_day(k);
+    let active: BTreeMap<AssertionId, bool> = active_assertions_for(k, day)
+        .into_iter()
+        .map(|(a, c)| (a.id.clone(), c))
+        .collect();
+    let replay = decision_replay(&k.assertions, day);
+    let mut out = Vec::new();
+
+    for a in &k.assertions {
+        if matches!(a.body, AssertionBody::Decision { .. } | AssertionBody::Event { .. }) {
+            continue;
+        }
+        let (belief, affected) = describe_body(&a.body, reg);
+        let kind = entry_kind(a).to_string();
+        let confirmed = active.get(&a.id).copied().unwrap_or(false);
+        let project = edge_scope(a, reg, st).map(|s| s.0).or_else(|| {
+            match &a.body {
+                AssertionBody::Alias { .. } | AssertionBody::Subtype { .. } | AssertionBody::Preference { .. } => {
+                    a.project.as_ref().map(|p| reg.canon(p))
+                }
+                _ => None,
+            }
+        });
+        let offer_exclusion = exclusion_scope(a, reg, st).is_some();
+        let reason = match &a.body {
+            AssertionBody::BlockedBy { reason, .. } => reason.clone(),
+            _ => None,
+        };
+        out.push(MemoryEntry {
+            key: format!("assertion:{}", a.id.as_str()),
+            assertion: Some(a.id.clone()),
+            batch: Some(a.batch.clone()),
+            kind,
+            belief,
+            reason,
+            project,
+            confirmed,
+            active: active.contains_key(&a.id),
+            origin: Some(a.origin),
+            basis: Some(proposal_basis(a).to_string()),
+            excerpts: a.sources.iter().map(|s| SourceExcerpt {
+                note: s.note.clone(),
+                quote: s.quote.clone(),
+                fact: s.fact.clone(),
+            }).collect(),
+            at: last_change_at(a, k, &replay),
+            affected,
+            offer_exclusion,
+        });
+    }
+
+    // Active exclusions (attached to their owning decision so they can be undone).
+    let mut exclusion_scopes: Vec<(DateTime<FixedOffset>, &Assertion, &ScopeExclusion)> = Vec::new();
+    for a in &k.assertions {
+        if !replay.applied.contains(&a.id) {
+            continue;
+        }
+        if let AssertionBody::Decision { exclusion: Some(scope), .. } = &a.body {
+            exclusion_scopes.push((a.at, a, scope));
+        }
+    }
+    exclusion_scopes.sort_by(|a, b| (&b.0, &b.1.id).cmp(&(&a.0, &a.1.id)));
+    for (_, a, scope) in exclusion_scopes {
+        let belief = format!(
+            "Exclude {} {} {}",
+            entity_name(reg, &scope.from),
+            edge_kind_label(scope.kind),
+            entity_name(reg, &scope.to)
+        );
+        out.push(MemoryEntry {
+            key: format!("exclusion:{}:{}", a.id.as_str(), scope.from.as_str()),
+            assertion: Some(a.id.clone()),
+            batch: Some(a.batch.clone()),
+            kind: "exclusion".into(),
+            belief,
+            reason: Some("Owner exclusion".into()),
+            project: Some(reg.canon(&scope.project)),
+            confirmed: true,
+            active: true,
+            origin: Some(AssertionOrigin::Owner),
+            basis: Some("owner".into()),
+            excerpts: vec![],
+            at: a.at,
+            affected: vec![reg.canon(&scope.from), reg.canon(&scope.to)],
+            offer_exclusion: false,
+        });
+    }
+
+    // Inferred / unconfirmed registry entities.
+    for e in reg.all().filter(|e| !e.confirmed) {
+        let facts: Vec<&Fact> = st.facts.values().filter(|f| f.body.entities().contains(&e.id)).collect();
+        let project = item_project(st, &e.id, reg);
+        out.push(MemoryEntry {
+            key: format!("entity:{}", e.id.as_str()),
+            assertion: None,
+            batch: None,
+            kind: "entity".into(),
+            belief: format!("Inferred {} {}", if e.kind == EntityKind::Person { "person" } else if e.kind == EntityKind::Project { "project" } else { "item" }, e.name),
+            reason: Some("Entity not yet confirmed".into()),
+            project,
+            confirmed: e.confirmed,
+            active: true,
+            origin: None,
+            basis: Some("inference".into()),
+            excerpts: facts.iter().take(3).map(|f| SourceExcerpt {
+                note: f.note.clone(), quote: f.quote.clone(), fact: Some(f.id.clone()),
+            }).collect(),
+            at: facts.iter().map(|f| f.at).max().unwrap_or(DateTime::parse_from_rfc3339("1970-01-01T00:00:00+00:00").unwrap()),
+            affected: vec![e.id.clone()],
+            offer_exclusion: false,
+        });
+    }
+    out
+}
+
+/// List inspectable memory entries with project, type, confirmation and text filters.
+pub fn entries(k: &Knowledge, reg: &Registry, st: &State, filter: &MemoryFilter) -> Vec<MemoryEntry> {
+    let mut list = build_entries(k, reg, st);
+    let search = filter.search.as_deref().map(fold).filter(|s| !s.is_empty());
+    list.retain(|e| {
+        if let Some(p) = &filter.project {
+            if e.project.as_ref().map(|ep| reg.canon(ep)).as_ref() != Some(&reg.canon(p)) {
+                return false;
+            }
+        }
+        if let Some(kind) = &filter.kind {
+            if &e.kind != kind {
+                return false;
+            }
+        }
+        if let Some(confirmed) = filter.confirmed {
+            if e.confirmed != confirmed {
+                return false;
+            }
+        }
+        if let Some(q) = &search {
+            let in_text = fold(&e.belief).contains(q.as_str())
+                || e.reason.as_deref().is_some_and(|r| fold(r).contains(q.as_str()))
+                || e.excerpts.iter().any(|ex| fold(&ex.quote).contains(q.as_str()));
+            if !in_text {
+                return false;
+            }
+        }
+        true
+    });
+    list.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| a.key.cmp(&b.key)));
+    list
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DecisionPreview {
+    pub revision: String,
+    pub candidate_ids: Vec<AssertionId>,
+    pub candidates: Vec<MemoryEntry>,
+    pub offer_exclusion: bool,
+}
+
+/// Read-only preview for `memory_preview` / `memory_decide` in task 2.6.
+pub fn preview_decision(
+    k: &Knowledge,
+    reg: &Registry,
+    st: &State,
+    candidate_ids: &[AssertionId],
+) -> Result<DecisionPreview> {
+    let ids = sorted_ids(candidate_ids);
+    let present: BTreeSet<&AssertionId> = k.assertions.iter().map(|a| &a.id).collect();
+    for id in &ids {
+        if !present.contains(id) {
+            bail!("unknown memory candidate {id}");
+        }
+    }
+    let candidates = build_entries(k, reg, st)
+        .into_iter()
+        .filter(|e| e.assertion.as_ref().is_some_and(|id| ids.contains(id)))
+        .collect::<Vec<_>>();
+    let offer_exclusion = candidates.iter().any(|e| e.offer_exclusion);
+    Ok(DecisionPreview {
+        revision: revision(k, reg),
+        candidate_ids: ids,
+        candidates,
+        offer_exclusion,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Identity impact preview and reversible merges
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct IdentityImpact {
+    pub from: EntityId,
+    pub into: EntityId,
+    pub from_name: String,
+    pub into_name: String,
+    pub compatible: bool,
+    pub reversible: bool,
+    pub cycle_risk: bool,
+    pub revision: String,
+    pub aliases_added: Vec<String>,
+    pub affected_facts: Vec<FactId>,
+    pub affected_relationships: Vec<AssertionId>,
+    pub status_before: Option<ItemStatus>,
+    pub status_after: Option<ItemStatus>,
+    pub project_before: Option<EntityId>,
+    pub project_after: Option<EntityId>,
+    pub due_before: Option<crate::records::When>,
+    pub due_after: Option<crate::records::When>,
+    pub warnings: Vec<String>,
+}
+
+/// Preview the impact of an identity merge without writing anything to disk.
+pub fn identity_impact(m: &Memory, from: &EntityId, into: &EntityId) -> Result<IdentityImpact> {
+    let from_canon = m.reg.canon(from);
+    let into_canon = m.reg.canon(into);
+    let from_e = m.reg.get(&from_canon);
+    let into_e = m.reg.get(&into_canon);
+    let compatible = from_canon != into_canon
+        && matches!((from_e, into_e), (Some(a), Some(b)) if a.kind == b.kind);
+
+    let mut warnings = Vec::new();
+    let mut cycle_risk = false;
+    let mut status_after = m.st.items.get(&into_canon).map(|s| s.status);
+    let mut project_after = m.st.items.get(&into_canon).and_then(|s| s.project.clone());
+    let mut due_after = m.st.items.get(&into_canon).and_then(|s| s.due.clone());
+    let mut aliases_added = Vec::new();
+
+    if !compatible {
+        warnings.push("Entities must exist, differ, and share the same kind.".into());
+    } else if let (Some(fe), Some(ie)) = (from_e, into_e) {
+        for n in std::iter::once(&fe.name).chain(fe.aliases.iter()) {
+            if n != &ie.name && !ie.aliases.iter().any(|a| fold(a) == fold(n)) {
+                aliases_added.push(n.clone());
+            }
+        }
+        let mut next_k = m.k.clone();
+        let batch = new_batch_id();
+        let last_at = m.k.records.iter().map(|r| match r {
+            Record::Fact(f) => f.at,
+            Record::Correction(c) => c.at,
+        }).chain(m.k.batch_ends.values().copied()).max()
+            .unwrap_or_else(|| chrono::DateTime::parse_from_rfc3339("1970-01-01T00:00:00+00:00").unwrap());
+        next_k.records.push(Record::Correction(Correction {
+            id: new_fact_id(),
+            batch,
+            op: CorrectionOp::MergeEntity { from: from_canon.clone(), into: into_canon.clone() },
+            source: CorrectionSource::Owner,
+            status: Status::Confirmed,
+            resolves: None,
+            at: last_at + chrono::Duration::seconds(1),
+        }));
+        let next_reg = Registry::from_knowledge(&next_k);
+        let next_st = state::compute(&next_k, &m.notes, &next_reg);
+        status_after = next_st.items.get(&into_canon).map(|s| s.status);
+        project_after = next_st.items.get(&into_canon).and_then(|s| s.project.clone());
+        due_after = next_st.items.get(&into_canon).and_then(|s| s.due.clone());
+        let after_mem = Memory { notes: m.notes.clone(), k: next_k, reg: next_reg, st: next_st };
+        if relationships::validate_change(m, &after_mem).is_err() {
+            cycle_risk = true;
+            warnings.push("Merging these identities would create a parent cycle.".into());
+        }
+    }
+
+    let affected_facts: Vec<FactId> = m.st.facts.values()
+        .filter(|f| f.body.entities().iter().any(|id| m.reg.canon(id) == from_canon)
+            || f.speaker.as_ref().is_some_and(|s| m.reg.canon(s) == from_canon))
+        .map(|f| f.id.clone())
+        .collect();
+    let affected_relationships: Vec<AssertionId> = m.st.graph.edges.values()
+        .filter(|e| e.from == from_canon || e.to.as_ref() == Some(&from_canon))
+        .map(|e| e.assertion_id.clone())
+        .collect();
+
+    Ok(IdentityImpact {
+        from: from_canon.clone(),
+        into: into_canon.clone(),
+        from_name: from_e.map(|e| e.name.clone()).unwrap_or_else(|| from_canon.to_string()),
+        into_name: into_e.map(|e| e.name.clone()).unwrap_or_else(|| into_canon.to_string()),
+        compatible,
+        reversible: true,
+        cycle_risk,
+        revision: revision(&m.k, &m.reg),
+        aliases_added,
+        affected_facts,
+        affected_relationships,
+        status_before: m.st.items.get(&into_canon).map(|s| s.status),
+        status_after,
+        project_before: m.st.items.get(&into_canon).and_then(|s| s.project.clone()),
+        project_after,
+        due_before: m.st.items.get(&into_canon).and_then(|s| s.due.clone()),
+        due_after,
+        warnings,
+    })
+}
+
+/// Apply a previously previewed identity merge through reversible `MergeEntity`.
+pub fn apply_identity_merge(
+    kb: &Kb,
+    from: &EntityId,
+    into: &EntityId,
+    expected_revision: &str,
+    now: DateTime<FixedOffset>,
+) -> Result<BatchId> {
+    let _lease = crate::filer::write_lock(kb)?;
+    let m = Memory::load(kb)?;
+    if revision(&m.k, &m.reg) != expected_revision {
+        return Err(stale("memory history changed; preview the merge again"));
+    }
+    let preview = identity_impact(&m, from, into)?;
+    if !preview.compatible {
+        bail!("cannot merge these entities");
+    }
+    if preview.cycle_risk {
+        bail!("merge would create a parent cycle");
+    }
+    let batch_id = new_batch_id();
+    let correction = Record::Correction(Correction {
+        id: new_fact_id(),
+        batch: batch_id.clone(),
+        op: CorrectionOp::MergeEntity {
+            from: preview.from.clone(),
+            into: preview.into.clone(),
+        },
+        source: CorrectionSource::Owner,
+        status: Status::Confirmed,
+        resolves: None,
+        at: now,
+    });
+    store::append_batch(kb, &batch_id, &[correction], &[], &[], now)?;
+    crate::filer::after_write_locked(kb, "pith: merge identities")?;
+    Ok(batch_id)
 }
 
 #[cfg(test)]

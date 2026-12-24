@@ -1,13 +1,16 @@
 //! One-tap questions for unconfirmed best guesses, plus fixes and undo.
 //! Answers are owner corrections: nothing on disk is edited or deleted.
 
+use crate::assertions::{Assertion, AssertionBody, DecisionAction, VERSION};
 use crate::entities::{entity_id, Entity, EntityKind, EntityOp, EntityRecord, Registry, Resolution};
+use crate::feedback::{self, SourceExcerpt};
 use crate::filer;
-use crate::ids::{new_batch_id, new_fact_id, BatchId, EntityId, FactId, NoteId};
+use crate::ids::{new_assertion_id, new_batch_id, new_fact_id, AssertionId, BatchId, EntityId, FactId, NoteId};
 use crate::inbox::Note;
 use crate::kb::Kb;
 use crate::memory::Memory;
 use crate::records::*;
+use crate::relationships;
 use crate::state::{self, State};
 use crate::store::{self, Knowledge};
 use crate::text::{fold, nfc};
@@ -24,6 +27,10 @@ pub enum AnswerOption {
     Drop,
     KeepDate,
     SetDate(When),
+    LinkBoth,
+    LinkSubset(Vec<EntityId>),
+    LinkNeither,
+    LinkDismiss,
 }
 
 impl AnswerOption {
@@ -38,8 +45,40 @@ impl AnswerOption {
             AnswerOption::Drop => "Drop it".into(),
             AnswerOption::KeepDate => "Date is right".into(),
             AnswerOption::SetDate(w) => format!("Set date {}", fmt_when(w)),
+            AnswerOption::LinkBoth => "Yes, both".into(),
+            AnswerOption::LinkSubset(ids) => {
+                let names: Vec<String> = ids.iter().map(|id| reg.get(id).map_or_else(|| id.as_str().to_string(), |e| e.name.clone())).collect();
+                if ids.len() == 1 {
+                    format!("Only {}", names.join(", "))
+                } else {
+                    format!("Only {} of these", names.join(" and "))
+                }
+            }
+            AnswerOption::LinkNeither => "Neither".into(),
+            AnswerOption::LinkDismiss => "Dismiss for now".into(),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LinkCandidateView {
+    pub assertion: AssertionId,
+    pub child: EntityId,
+    pub child_name: String,
+    pub parent: EntityId,
+    pub parent_name: String,
+    pub explicit: bool,
+    pub facts: Vec<FactId>,
+    pub excerpts: Vec<SourceExcerpt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LinkQuestion {
+    pub project: Option<EntityId>,
+    pub parent: EntityId,
+    pub revision: String,
+    pub candidate_ids: Vec<AssertionId>,
+    pub candidates: Vec<LinkCandidateView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +94,8 @@ pub struct Question {
     /// The facts the answer applies to; for a model correction, its id.
     pub facts: Vec<FactId>,
     pub options: Vec<AnswerOption>,
+    /// Grouped parent-link context; never answered through identity merge options.
+    pub link: Option<LinkQuestion>,
 }
 
 fn fmt_when(w: &When) -> String {
@@ -143,7 +184,7 @@ fn yes_drop() -> Vec<AnswerOption> {
 }
 
 fn simple(kind: Doubt, prompt: String, options: Vec<AnswerOption>) -> impl FnOnce(String) -> Question {
-    move |id| Question { id, kind, prompt, entity: None, name: None, facts: Vec::new(), options }
+    move |id| Question { id, kind, prompt, entity: None, name: None, facts: Vec::new(), options, link: None }
 }
 
 /// Doubts left on facts whose entities the owner has not settled.
@@ -181,6 +222,7 @@ fn entity_questions(f: &Fact, doubt: Doubt, reg: &Registry, groups: &mut Groups)
                         name: Some(written.clone()),
                         facts: Vec::new(),
                         options,
+                        link: None,
                     }
                 });
             }
@@ -203,6 +245,7 @@ fn entity_questions(f: &Fact, doubt: Doubt, reg: &Registry, groups: &mut Groups)
                         name: None,
                         facts: Vec::new(),
                         options,
+                        link: None,
                     }
                 });
             }
@@ -279,9 +322,91 @@ fn project_matches(e: &Entity, project: &EntityId, reg: &Registry, state: &State
 
 /// The open questions, newest first. Each is a best guess nobody has confirmed.
 pub fn derive(k: &Knowledge, reg: &Registry, state: &State) -> Vec<Question> {
+    let mut link_parent_entities: BTreeSet<EntityId> = BTreeSet::new();
+    let mut link_questions: Vec<(DateTime<FixedOffset>, Question)> = Vec::new();
+    if k.scoped_identity {
+        let groups = feedback::open_link_groups(k, reg, state);
+        if !groups.is_empty() {
+            let rev = feedback::revision(k, reg);
+            for ((project, parent, source_key), members) in groups {
+                if members.is_empty() {
+                    continue;
+                }
+                let mut candidates: Vec<LinkCandidateView> = Vec::new();
+                let mut group_at: Option<DateTime<FixedOffset>> = None;
+                for (a, child) in members {
+                    let mut facts: Vec<FactId> = a.sources.iter().filter_map(|s| s.fact.clone())
+                        .filter(|fid| state.facts.contains_key(fid)).collect();
+                    facts.sort();
+                    facts.dedup();
+                    let excerpts = a.sources.iter().map(|s| SourceExcerpt {
+                        note: s.note.clone(), quote: s.quote.clone(), fact: s.fact.clone(),
+                    }).collect();
+                    group_at = Some(group_at.map_or(a.at, |cur: DateTime<FixedOffset>| cur.max(a.at)));
+                    candidates.push(LinkCandidateView {
+                        assertion: a.id.clone(),
+                        child: child.clone(),
+                        child_name: reg.get(&child).map_or_else(|| child.as_str().to_string(), |e| e.name.clone()),
+                        parent: parent.clone(),
+                        parent_name: reg.get(&parent).map_or_else(|| parent.as_str().to_string(), |e| e.name.clone()),
+                        explicit: feedback::is_explicit_quote(a),
+                        facts,
+                        excerpts,
+                    });
+                }
+                candidates.sort_by(|a, b| a.child.cmp(&b.child).then_with(|| a.assertion.cmp(&b.assertion)));
+                let child_ids: Vec<EntityId> = candidates.iter().map(|c| c.child.clone()).collect();
+                let mut options = vec![AnswerOption::LinkBoth];
+                for cid in &child_ids {
+                    if !options.contains(&AnswerOption::LinkSubset(vec![cid.clone()])) {
+                        options.push(AnswerOption::LinkSubset(vec![cid.clone()]));
+                    }
+                }
+                options.push(AnswerOption::LinkNeither);
+                options.push(AnswerOption::LinkDismiss);
+
+                let parent_facts: Vec<FactId> = state.items.get(&parent).map(|s| s.facts.clone()).unwrap_or_default();
+                let mut all_facts: Vec<FactId> = candidates.iter().flat_map(|c| c.facts.iter().cloned())
+                    .chain(parent_facts).collect();
+                all_facts.sort();
+                all_facts.dedup();
+                let key = format!("{}|{}|{}", project.as_ref().map(EntityId::as_str).unwrap_or(""), parent.as_str(), source_key);
+                let qid = question_id("link_parent", &key);
+                link_parent_entities.insert(parent.clone());
+                link_questions.push((
+                    group_at.unwrap_or_else(|| chrono::DateTime::parse_from_rfc3339("1970-01-01T00:00:00+00:00").unwrap()),
+                    Question {
+                        id: qid,
+                        kind: Doubt::ModelUnsure,
+                        prompt: "Are the UI and sorting tasks part of this feature?".into(),
+                        entity: Some(parent.clone()),
+                        name: None,
+                        facts: all_facts,
+                        options,
+                        link: Some(LinkQuestion {
+                            project,
+                            parent,
+                            revision: rev.clone(),
+                            candidate_ids: candidates.iter().map(|c| c.assertion.clone()).collect(),
+                            candidates,
+                        }),
+                    },
+                ));
+            }
+        }
+    }
+
     let mut groups = Groups::default();
     for f in state.facts.values().filter(|f| f.status == Status::Unconfirmed) {
         for &doubt in &f.doubts {
+            if doubt == Doubt::NewEntity && !link_parent_entities.is_empty() {
+                if let FactBody::Item { item, .. } = &f.body {
+                    if link_parent_entities.contains(&reg.canon(item)) {
+                        // Redundant new-parent uncertainty is answered with the proposal.
+                        continue;
+                    }
+                }
+            }
             match doubt {
                 Doubt::AmbiguousEntity | Doubt::NewEntity => entity_questions(f, doubt, reg, &mut groups),
                 Doubt::RelativeDate => {
@@ -304,6 +429,13 @@ pub fn derive(k: &Knowledge, reg: &Registry, state: &State) -> Vec<Question> {
     // Only the first fact that creates an item carries NewEntity. Include
     // later updates even if the original fact was dropped or already edited.
     for (item, st) in &state.items {
+        if k.scoped_identity {
+            // Link selection is asked as a group, never as an identity merge.
+            if link_parent_entities.contains(&reg.canon(item)) {
+                groups.0.remove(&question_id("new_entity", item.as_str()));
+            }
+            continue;
+        }
         let Some(e) = reg.get(item).filter(|e| !e.confirmed) else { continue };
         let facts = || st.facts.iter().filter_map(|id| state.facts.get(id));
         // Status and due updates carry project context without changing the
@@ -320,7 +452,7 @@ pub fn derive(k: &Knowledge, reg: &Registry, state: &State) -> Vec<Question> {
         for f in facts() {
             groups.add("new_entity", item.as_str(), f, true, |id| Question {
                 id, kind: Doubt::NewEntity, prompt: format!("New item: {}?", e.name),
-                entity: Some(item.clone()), name: None, facts: vec![], options: yes_drop(),
+                entity: Some(item.clone()), name: None, facts: vec![], options: yes_drop(), link: None,
             });
         }
         if let Some(group) = groups.0.get_mut(&id).filter(|_| !candidates.is_empty()) {
@@ -344,6 +476,7 @@ pub fn derive(k: &Knowledge, reg: &Registry, state: &State) -> Vec<Question> {
             (g.at, g.q)
         })
         .collect();
+    out.extend(link_questions);
 
     let corrections: Vec<Correction> = k
         .records
@@ -386,6 +519,7 @@ pub fn derive(k: &Knowledge, reg: &Registry, state: &State) -> Vec<Question> {
                 name: None,
                 facts: vec![c.id.clone()],
                 options: yes_drop(),
+                link: None,
             },
         ));
     }
@@ -474,12 +608,110 @@ fn others_settled(w: &Memory, reg: &Registry, f: &Fact, skip: &[&EntityId]) -> b
     })
 }
 
+fn answer_link(kb: &Kb, q: &Question, choice: &AnswerOption, now: DateTime<FixedOffset>) -> Result<BatchId> {
+    let link = q.link.as_ref().context("not a link question")?;
+    let all: Vec<AssertionId> = link.candidates.iter().map(|c| c.assertion.clone()).collect();
+    let children: BTreeSet<EntityId> = link.candidates.iter().map(|c| c.child.clone()).collect();
+    let (confirm, reject, dismiss) = match choice {
+        AnswerOption::LinkBoth => (all.clone(), Vec::new(), Vec::new()),
+        AnswerOption::LinkSubset(picked) => {
+            if picked.is_empty() || !picked.iter().all(|id| children.contains(id)) {
+                bail!("that subset is not offered for this question");
+            }
+            let chosen: BTreeSet<&EntityId> = picked.iter().collect();
+            let confirm = link.candidates.iter().filter(|c| chosen.contains(&c.child)).map(|c| c.assertion.clone()).collect();
+            let reject = link.candidates.iter().filter(|c| !chosen.contains(&c.child)).map(|c| c.assertion.clone()).collect();
+            (confirm, reject, Vec::new())
+        }
+        AnswerOption::LinkNeither => (Vec::new(), all.clone(), Vec::new()),
+        AnswerOption::LinkDismiss => (Vec::new(), Vec::new(), all),
+        _ => bail!("that answer is not offered for this question"),
+    };
+    feedback::decide(
+        kb,
+        &feedback::DecisionRequest {
+            expected_revision: link.revision.clone(),
+            candidate_ids: link.candidate_ids.clone(),
+            confirm,
+            reject,
+            dismiss,
+            forget: Vec::new(),
+            exclude: false,
+        },
+        now,
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct FactDetail {
+    pub fact: FactId,
+    pub description: String,
+    pub note: NoteId,
+    pub quote: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ExcerptDetail {
+    pub child: EntityId,
+    pub assertion: AssertionId,
+    pub note: NoteId,
+    pub quote: String,
+    pub explicit: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LinkDetails {
+    pub question: String,
+    pub parent: EntityId,
+    pub facts: Vec<FactDetail>,
+    pub excerpts: Vec<ExcerptDetail>,
+}
+
+/// Affected facts and verbatim source excerpts of a grouped link question, on demand.
+pub fn link_details(kb: &Kb, question_id: &str) -> Result<LinkDetails> {
+    let w = Memory::shared(kb)?;
+    let q = derive(&w.k, &w.reg, &w.st)
+        .into_iter()
+        .find(|q| q.id == question_id && q.link.is_some())
+        .context("This question changed. Please reload.")?;
+    let link = q.link.as_ref().expect("checked");
+    let facts = q.facts.iter().filter_map(|fid| w.st.facts.get(fid)).map(|f| FactDetail {
+        fact: f.id.clone(),
+        description: describe(f, &w.reg),
+        note: f.note.clone(),
+        quote: f.quote.clone(),
+    }).collect();
+    let mut excerpts = Vec::new();
+    for c in &link.candidates {
+        for ex in &c.excerpts {
+            excerpts.push(ExcerptDetail {
+                child: c.child.clone(),
+                assertion: c.assertion.clone(),
+                note: ex.note.clone(),
+                quote: ex.quote.clone(),
+                explicit: c.explicit,
+            });
+        }
+    }
+    Ok(LinkDetails { question: q.id, parent: link.parent.clone(), facts, excerpts })
+}
+
 /// Write the owner's answer to `q` as one batch of corrections.
 pub fn answer(kb: &Kb, q: &Question, choice: &AnswerOption, now: DateTime<FixedOffset>) -> Result<BatchId> {
     let offered = q.options.contains(choice)
-        || (q.kind == Doubt::RelativeDate && matches!(choice, AnswerOption::SetDate(_)));
+        || (q.kind == Doubt::RelativeDate && matches!(choice, AnswerOption::SetDate(_)))
+        || (q.link.is_some() && matches!(choice, AnswerOption::LinkSubset(_)));
     if !offered {
         bail!("that answer is not offered for this question");
+    }
+    if q.link.is_some() || matches!(
+        choice,
+        AnswerOption::LinkBoth
+            | AnswerOption::LinkSubset(_)
+            | AnswerOption::LinkNeither
+            | AnswerOption::LinkDismiss
+    ) {
+        return answer_link(kb, q, choice, now);
     }
     let w = Memory::shared(kb)?;
     let mut b = Batch::new(now);
@@ -567,6 +799,7 @@ pub fn answer(kb: &Kb, q: &Question, choice: &AnswerOption, now: DateTime<FixedO
                 }
             }
         }
+        _ => bail!("that answer is not offered for this question"),
     }
     b.commit(kb, &format!("answer question {}", q.id))
 }
@@ -830,6 +1063,9 @@ fn batch_at(k: &Knowledge, batch: &BatchId) -> DateTime<FixedOffset> {
     for l in k.filed.iter().filter(|l| l.batch == *batch) {
         bump(&mut at, l.at);
     }
+    for a in k.assertions.iter().filter(|a| a.batch == *batch) {
+        bump(&mut at, a.at);
+    }
     at.unwrap_or_else(|| DateTime::parse_from_rfc3339("1970-01-01T00:00:00+00:00").unwrap())
 }
 
@@ -903,6 +1139,9 @@ pub fn list_batches(k: &Knowledge, notes: &[Note], reg: &Registry, state: &State
     for l in &k.filed {
         ids.insert(l.batch.clone());
     }
+    for a in &k.assertions {
+        ids.insert(a.batch.clone());
+    }
 
     let by_id: HashMap<&NoteId, &Note> = notes.iter().map(|n| (&n.id, n)).collect();
 
@@ -917,6 +1156,11 @@ pub fn list_batches(k: &Knowledge, notes: &[Note], reg: &Registry, state: &State
         _ => None,
     }).collect();
     let live_batches: BTreeSet<_> = resolve_corrections(&corrections, true).into_iter().map(|c| c.batch).collect();
+    let day = relationships::projection_day(k);
+    let replay = relationships::decision_replay(&k.assertions, day);
+    let assertion_by_id: BTreeMap<&AssertionId, &Assertion> =
+        k.assertions.iter().map(|a| (&a.id, a)).collect();
+
     let mut out: Vec<BatchSummary> = ids
         .into_iter()
         .map(|batch| {
@@ -967,6 +1211,22 @@ pub fn list_batches(k: &Knowledge, notes: &[Note], reg: &Registry, state: &State
                     });
                 }
             }
+            let batch_assertions: Vec<&Assertion> = k.assertions.iter().filter(|a| a.batch == batch).collect();
+            for a in &batch_assertions {
+                facts.push(describe_assertion_batch(a, reg, &assertion_by_id));
+                for s in &a.sources {
+                    note_ids.insert(s.note.clone());
+                }
+                if let AssertionBody::Decision { targets, .. } = &a.body {
+                    for t in targets {
+                        if let Some(ta) = assertion_by_id.get(t) {
+                            for s in &ta.sources {
+                                note_ids.insert(s.note.clone());
+                            }
+                        }
+                    }
+                }
+            }
             let notes: Vec<NotePreview> = note_ids
                 .into_iter()
                 .map(|id| {
@@ -978,8 +1238,34 @@ pub fn list_batches(k: &Knowledge, notes: &[Note], reg: &Registry, state: &State
                 })
                 .collect();
             let live_correction = live_batches.contains(&batch);
-            let undone = batch_undone(k, reg, state, &batch, live_correction);
-            let can_undo = live_correction || (!undone && batch_can_undo(k, reg, state, &batch));
+            let (undone, can_undo) = if batch_assertions.is_empty() {
+                let undone = batch_undone(k, reg, state, &batch, live_correction);
+                let can_undo = live_correction || (!undone && batch_can_undo(k, reg, state, &batch));
+                (undone, can_undo)
+            } else {
+                let assertion_undone = |a: &Assertion| match &a.body {
+                    AssertionBody::Decision { .. } => replay.withdrawn.contains(&a.id),
+                    _ => matches!(
+                        replay.actions.get(&a.id),
+                        Some(DecisionAction::Reject | DecisionAction::Forget | DecisionAction::Edit)
+                    ),
+                };
+                let has_legacy = k.records.iter().any(|r| match r {
+                    Record::Fact(f) => f.batch == batch,
+                    Record::Correction(c) => c.batch == batch,
+                }) || k.entities.iter().any(|e| e.batch == batch);
+                let legacy_ok = if has_legacy {
+                    batch_undone(k, reg, state, &batch, live_correction)
+                } else {
+                    true
+                };
+                let assertions_all_undone = batch_assertions.iter().all(|a| assertion_undone(a));
+                let undone = legacy_ok && assertions_all_undone;
+                let can_undo = live_correction || (!undone
+                    && (batch_can_undo(k, reg, state, &batch)
+                        || batch_assertions.iter().any(|a| !assertion_undone(a))));
+                (undone, can_undo)
+            };
             BatchSummary { batch, at, notes, facts, undone, can_undo }
         })
         .collect();
@@ -989,11 +1275,53 @@ pub fn list_batches(k: &Knowledge, notes: &[Note], reg: &Registry, state: &State
     out
 }
 
-/// Retract every record of `batch` and every entity it created. Works for
-/// filer batches and for owner batches alike (undoing a fix restores the
-/// state before it; undoing an undo brings the fix back).
+fn describe_assertion_batch(
+    a: &Assertion,
+    reg: &Registry,
+    by_id: &BTreeMap<&AssertionId, &Assertion>,
+) -> String {
+    match &a.body {
+        AssertionBody::Decision { action, targets, exclusion, .. } => {
+            let verb = match action {
+                DecisionAction::Confirm => "Confirmed",
+                DecisionAction::Reject => "Rejected",
+                DecisionAction::Dismiss => "Dismissed",
+                DecisionAction::Forget => "Forgot",
+                DecisionAction::Edit => "Edited",
+                DecisionAction::Reverse => "Undid decision",
+            };
+            let mut names: Vec<String> = targets.iter().take(3).map(|t| {
+                by_id.get(t).map_or_else(|| format!("target {t}"), |ta| feedback::describe_body(&ta.body, reg).0)
+            }).collect();
+            if targets.len() > 3 {
+                names.push(format!("and {} more", targets.len() - 3));
+            }
+            let mut line = format!("{verb} {}", names.join(", "));
+            if let Some(scope) = exclusion {
+                line.push_str(&format!(
+                    "; excluded {} {} {}",
+                    scope.from, scope.kind.as_str(), scope.to
+                ));
+            }
+            line
+        }
+        _ => {
+            let (text, _) = feedback::describe_body(&a.body, reg);
+            if a.status == Status::Unconfirmed {
+                format!("Proposed: {text}")
+            } else {
+                text
+            }
+        }
+    }
+}
+
+/// Undo a batch by appending records: retractions for legacy rows and
+/// `Decision` reversals (or withdrawals) for assertion rows. Re-reading under the
+/// writer lease keeps unrelated batches and corrections untouched.
 pub fn undo_batch(kb: &Kb, batch: &BatchId, now: DateTime<FixedOffset>) -> Result<BatchId> {
-    let w = Memory::shared(kb)?;
+    let _lease = filer::write_lock(kb)?;
+    let w = Memory::load(kb)?;
     let mut b = Batch::new(now);
     for r in &w.k.records {
         match r {
@@ -1003,9 +1331,7 @@ pub fn undo_batch(kb: &Kb, batch: &BatchId, now: DateTime<FixedOffset>) -> Resul
         }
     }
     let mut created = Vec::new();
-    let mut touched = !b.records.is_empty();
     for e in w.k.entities.iter().filter(|e| e.batch == *batch) {
-        touched = true;
         match &e.op {
             EntityOp::Create { id, .. } if !created.contains(id) => {
                 created.push(id.clone());
@@ -1017,8 +1343,71 @@ pub fn undo_batch(kb: &Kb, batch: &BatchId, now: DateTime<FixedOffset>) -> Resul
             _ => {}
         }
     }
-    if !touched || b.records.is_empty() {
+
+    let day = relationships::projection_day(&w.k);
+    let active_ids: BTreeSet<AssertionId> = relationships::active_assertions_for(&w.k, day)
+        .into_iter().map(|(a, _)| a.id.clone()).collect();
+    let replay = relationships::decision_replay(&w.k.assertions, day);
+    let mut to_reverse: Vec<AssertionId> = Vec::new();
+    let mut to_forget: Vec<AssertionId> = Vec::new();
+    for a in w.k.assertions.iter().filter(|a| a.batch == *batch) {
+        if matches!(a.body, AssertionBody::Decision { .. }) {
+            if !replay.withdrawn.contains(&a.id) {
+                to_reverse.push(a.id.clone());
+            }
+        } else if active_ids.contains(&a.id) {
+            to_forget.push(a.id.clone());
+        }
+    }
+    to_reverse.sort();
+    to_forget.sort();
+
+    let dec_batch_id = new_batch_id();
+    let mut dec_assertions: Vec<Assertion> = Vec::new();
+    let make = |action: DecisionAction, targets: Vec<AssertionId>, predecessor_heads: Vec<AssertionId>| {
+        let project = targets.first()
+            .and_then(|id| w.k.assertions.iter().find(|a| &a.id == id))
+            .and_then(|a| a.project.clone());
+        Assertion {
+            v: VERSION,
+            id: new_assertion_id(),
+            device: kb.device.clone(),
+            batch: dec_batch_id.clone(),
+            at: now,
+            origin: crate::assertions::AssertionOrigin::Owner,
+            status: Status::Confirmed,
+            project,
+            generated_from: None,
+            body: AssertionBody::Decision {
+                action,
+                targets,
+                predecessor_heads,
+                exclusion: None,
+            },
+            valid_from: None,
+            valid_until: None,
+            sources: vec![],
+            depends_on: vec![],
+            replaces: vec![],
+        }
+    };
+    if !to_reverse.is_empty() {
+        dec_assertions.push(make(DecisionAction::Reverse, to_reverse, vec![]));
+    }
+    if !to_forget.is_empty() {
+        let heads = relationships::causal_predecessor_heads(&w.k.assertions, day, &to_forget);
+        dec_assertions.push(make(DecisionAction::Forget, to_forget, heads));
+    }
+
+    if b.records.is_empty() && dec_assertions.is_empty() {
         bail!("no such batch, or nothing in it to undo: {batch}");
     }
-    b.commit(kb, &format!("undo batch {batch}"))
+    if !b.records.is_empty() {
+        store::append_batch(kb, &b.id, &b.records, &b.entities, &[], now)?;
+    }
+    if !dec_assertions.is_empty() {
+        store::append_batch_with_assertions(kb, &dec_batch_id, &[], &[], &[], &dec_assertions, now)?;
+    }
+    filer::after_write_locked(kb, &format!("undo batch {batch}"))?;
+    Ok(if !b.records.is_empty() { b.id } else { dec_batch_id })
 }

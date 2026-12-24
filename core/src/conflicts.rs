@@ -1,12 +1,15 @@
 //! Conflict rules. A conflict never rejects a fact; it marks it unconfirmed
 //! so the owner gets a one-tap question.
 
+use crate::assertions::{Assertion, DecisionAction};
 use crate::ids::EntityId;
 use crate::inbox::Note;
 use crate::records::*;
 use crate::state::State;
+use crate::store::Knowledge;
 use crate::text::fold;
 use chrono::{Duration, NaiveDate};
+use std::collections::BTreeSet;
 
 /// The KB owner; reporting status as them is normal.
 const ME: &str = "person/me";
@@ -160,4 +163,68 @@ pub fn check(fact: &Fact, note: &Note, state: &State, same_batch: &[Fact]) -> Ve
         _ => {}
     }
     reasons
+}
+
+/// Two decision actions disagree when one activates a claim and the other withdraws it.
+pub(crate) fn contradictory_actions(left: DecisionAction, right: DecisionAction) -> bool {
+    use DecisionAction::*;
+    matches!(
+        (left, right),
+        (Confirm, Reject | Dismiss | Forget | Edit)
+            | (Reject | Dismiss | Forget | Edit, Confirm)
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionConflictKind {
+    ConcurrentSuccessors,
+    DependencyCycle,
+}
+
+/// A conflict between decision histories that sync preserved for owner review.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DecisionConflict {
+    pub kind: DecisionConflictKind,
+    pub assertions: BTreeSet<crate::ids::AssertionId>,
+    pub project: Option<EntityId>,
+    pub explanation: String,
+}
+
+/// Concurrent contradictory successors and quarantined cyclic dependencies from sync.
+pub fn decision_conflicts(k: &Knowledge, day: NaiveDate) -> Vec<DecisionConflict> {
+    let by_id: std::collections::BTreeMap<_, &Assertion> =
+        k.assertions.iter().map(|a| (&a.id, a)).collect();
+    let project_of = |ids: &BTreeSet<crate::ids::AssertionId>| {
+        ids.iter()
+            .filter_map(|id| by_id.get(id).and_then(|a| a.project.clone()))
+            .next()
+    };
+    let mut out = Vec::new();
+    for group in crate::relationships::unresolved_successors(&k.assertions, day) {
+        let explanation = if group.iter().any(|id| {
+            by_id.get(id).is_some_and(|a| matches!(a.body, crate::assertions::AssertionBody::Decision { .. }))
+        }) {
+            "Concurrent owner decisions disagree; choose one resolution that references all of them."
+                .into()
+        } else {
+            "Concurrent edits replace the same assertion; choose a successor referencing both.".into()
+        };
+        out.push(DecisionConflict {
+            project: project_of(&group),
+            assertions: group,
+            kind: DecisionConflictKind::ConcurrentSuccessors,
+            explanation,
+        });
+    }
+    let cyclic = crate::relationships::quarantined_decisions(&k.assertions, day);
+    if !cyclic.is_empty() {
+        out.push(DecisionConflict {
+            project: project_of(&cyclic),
+            assertions: cyclic,
+            kind: DecisionConflictKind::DependencyCycle,
+            explanation: "Synced owner decisions have cyclic dependencies and were quarantined.".into(),
+        });
+    }
+    out
 }

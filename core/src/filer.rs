@@ -293,6 +293,20 @@ fn file_batch_locked(
         .count();
     let mut assertions = v1.assertions;
     assertions.extend(v2.assertions);
+    if m.k.scoped_identity {
+        assertions.extend(crate::feedback::filing_proposals(
+            &m.k,
+            &m.notes,
+            batch,
+            &lines,
+            &id,
+            &records,
+            &entities,
+            &assertions,
+            now,
+            &kb.device,
+        ));
+    }
     store::append_batch_with_assertions(kb, &id, &records, &entities, &lines, &assertions, now)?;
     finish(kb, m, batch, id, filed_n, no_facts_n, failed, unconfirmed)
 }

@@ -172,6 +172,58 @@ fn summary(e: &crate::entities::Entity) -> EntitySummary {
     EntitySummary { id: e.id.clone(), kind: e.kind, name: e.name.clone(), aliases: e.aliases.clone() }
 }
 
+/// Discovery only. Both the project and a separate topic must occur in one note,
+/// and excluded project children are skipped before candidate expansion.
+fn expand_topic_candidates(
+    notes: &[Prepared],
+    reg: &Registry,
+    state: &State,
+    matched: &mut BTreeMap<EntityId, EntitySummary>,
+    excluded_children: &[(EntityId, EntityId)],
+) {
+    let mut remaining = EXTRA_ITEMS;
+    for p in notes {
+        if remaining == 0 {
+            break;
+        }
+        let q = fold(&p.note.text);
+        let projects: BTreeMap<_, _> = matched.values()
+            .filter(|e| e.kind == EntityKind::Project)
+            .filter_map(|e| {
+                let names: Vec<_> = std::iter::once(&e.name).chain(&e.aliases)
+                    .map(|name| fold(name)).collect();
+                names.iter().any(|name| appears(&q, name)).then_some((e.id.clone(), names))
+            })
+            .collect();
+        if projects.is_empty() {
+            continue;
+        }
+        let candidates = crate::memory::ranked_by(reg, remaining, |e| {
+            if e.kind != EntityKind::Item || matched.contains_key(&e.id) {
+                return None;
+            }
+            let project = state.items.get(&e.id)?.project.as_ref()?;
+            let names = projects.get(project)?;
+            if excluded_children.iter().any(|(proj, child)| proj == project && child == &e.id) {
+                return None;
+            }
+            let shared = |word: &str| {
+                word.chars().count() >= 3 && appears(&q, word)
+                    && !names.iter().any(|name| appears(name, word))
+            };
+            let title = fold(&e.name);
+            let topics = title.split(|c: char| !c.is_alphanumeric())
+                .filter(|word| shared(word) || word.strip_suffix('s').is_some_and(shared))
+                .collect::<BTreeSet<_>>();
+            (!topics.is_empty()).then_some(topics.len())
+        });
+        remaining -= candidates.len();
+        for e in candidates {
+            matched.insert(e.id.clone(), summary(e));
+        }
+    }
+}
+
 pub fn gather(
     k: &Knowledge,
     all_notes: &[Note],
@@ -242,46 +294,51 @@ pub fn gather(
         }
     }
 
-    // Discovery only. Both the project and a separate topic must occur in one note.
-    if k.filed.len() > RECENT_NOTES {
-        let mut remaining = EXTRA_ITEMS;
-        for p in &notes {
-            let q = fold(&p.note.text);
-            let projects: BTreeMap<_, _> = matched.values()
-                .filter(|e| e.kind == EntityKind::Project)
-                .filter_map(|e| {
-                    let names: Vec<_> = std::iter::once(&e.name).chain(&e.aliases)
-                        .map(|name| fold(name)).collect();
-                    names.iter().any(|name| appears(&q, name)).then_some((e.id.clone(), names))
-                })
-                .collect();
-            if projects.is_empty() {
+    // Reuse confirmed links from prior work even beyond the recent-note window.
+    // Exclusions are applied before expanding through links or topic similarity.
+    if k.scoped_identity {
+        let exclusions = crate::relationships::active_exclusions(
+            &k.assertions,
+            crate::relationships::projection_day(k),
+        );
+        let mut neighbors: Vec<EntityId> = Vec::new();
+        for edge in state.graph.edges.values().filter(|e| e.confirmed) {
+            if crate::relationships::is_excluded(
+                &exclusions, reg, edge.project.as_ref(), edge.kind, &edge.from, edge.to.as_ref(),
+            ) {
                 continue;
             }
-            let candidates = crate::memory::ranked_by(reg, remaining, |e| {
-                if e.kind != EntityKind::Item || matched.contains_key(&e.id) {
-                    return None;
+            let from_hit = matched.contains_key(&edge.from);
+            let to_hit = edge.to.as_ref().is_some_and(|t| matched.contains_key(t));
+            if from_hit {
+                if let Some(to) = &edge.to {
+                    neighbors.push(to.clone());
                 }
-                let project = state.items.get(&e.id)?.project.as_ref()?;
-                let names = projects.get(project)?;
-                let shared = |word: &str| {
-                    word.chars().count() >= 3 && appears(&q, word)
-                        && !names.iter().any(|name| appears(name, word))
-                };
-                let title = fold(&e.name);
-                let topics = title.split(|c: char| !c.is_alphanumeric())
-                    .filter(|word| shared(word) || word.strip_suffix('s').is_some_and(shared))
-                    .collect::<BTreeSet<_>>();
-                (!topics.is_empty()).then_some(topics.len())
-            });
-            remaining -= candidates.len();
-            for e in candidates {
-                matched.insert(e.id.clone(), summary(e));
             }
-            if remaining == 0 {
-                break;
+            if to_hit {
+                neighbors.push(edge.from.clone());
             }
         }
+        neighbors.sort();
+        neighbors.dedup();
+        for id in neighbors.into_iter().take(EXTRA_ITEMS) {
+            if matched.contains_key(&id) {
+                continue;
+            }
+            if let Some(e) = reg.get(&id) {
+                matched.insert(e.id.clone(), summary(e));
+            }
+        }
+
+        if k.filed.len() > RECENT_NOTES {
+            let excluded_children: Vec<(EntityId, EntityId)> = exclusions.iter()
+                .filter(|s| s.kind == crate::assertions::EdgeKind::PartOf)
+                .map(|s| (reg.canon(&s.project), reg.canon(&s.from)))
+                .collect();
+            expand_topic_candidates(&notes, reg, state, &mut matched, &excluded_children);
+        }
+    } else if k.filed.len() > RECENT_NOTES {
+        expand_topic_candidates(&notes, reg, state, &mut matched, &[]);
     }
 
     let people: BTreeSet<&EntityId> =

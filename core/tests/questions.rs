@@ -884,3 +884,174 @@ fn project_voucher_matches_include_completed_items_and_group_the_whole_update() 
     assert_eq!(st.items[&eid("item/ui")].due, Some(questions::parse_when("2027-01-01").unwrap()));
     assert_eq!(ask(&kb).iter().map(|q| &q.id).collect::<Vec<_>>(), vec![&date.id]);
 }
+
+// ---- Phase 2.5: grouped feature-link decisions, exclusions and undo ----
+
+fn use_format_two(kb: &Kb) {
+    std::fs::write(kb.facts_root().join("FORMAT"), "2\n").unwrap();
+}
+
+fn store_part_of(
+    kb: &Kb,
+    project: &EntityId,
+    child: &EntityId,
+    parent: &EntityId,
+    note: &pith_core::inbox::Note,
+    at: DateTime<FixedOffset>,
+) -> pith_core::assertions::Assertion {
+    use pith_core::assertions::*;
+    let batch = BatchId::new(format!("b_{}", pith_core::ids::new_fact_id()));
+    let a = Assertion {
+        v: VERSION,
+        id: pith_core::ids::new_assertion_id(),
+        device: kb.device.clone(),
+        batch: batch.clone(),
+        at,
+        origin: AssertionOrigin::Inference,
+        status: Status::Unconfirmed,
+        project: Some(project.clone()),
+        generated_from: None,
+        body: AssertionBody::PartOf { from: child.clone(), to: parent.clone() },
+        valid_from: None,
+        valid_until: None,
+        sources: vec![pith_core::assertions::AssertionSource {
+            note: note.id.clone(), fact: None, quote: note.text.clone(),
+        }],
+        depends_on: vec![],
+        replaces: vec![],
+    };
+    store::append_batch_with_assertions(kb, &batch, &[], &[], &[], std::slice::from_ref(&a), at).unwrap();
+    a
+}
+
+fn link_kb() -> (TempDir, Kb, EntityId, Vec<EntityId>, EntityId) {
+    let (dir, kb) = setup();
+    use_format_two(&kb);
+    let project = eid("project/topup");
+    let parent = eid("item/topup-voucher-feature");
+    let children = vec![eid("item/voucher-ui"), eid("item/voucher-sort"), eid("item/voucher-api")];
+
+    let note = inbox::append(&kb, "Voucher feature context", ts(20, 0)).unwrap();
+    let b = BatchId::new("b_link_seed");
+    let mut ents = vec![EntityRecord {
+        batch: b.clone(), op: EntityOp::Create { id: project.clone(), kind: EntityKind::Project, name: "Topup".into() },
+        status: Status::Confirmed, at: ts(10, 0),
+    }, EntityRecord {
+        batch: b.clone(), op: EntityOp::Create { id: parent.clone(), kind: EntityKind::Item, name: "Topup voucher feature".into() },
+        status: Status::Unconfirmed, at: ts(10, 1),
+    }];
+    let mut facts = Vec::new();
+    for (i, c) in children.iter().enumerate() {
+        ents.push(EntityRecord {
+            batch: b.clone(), op: EntityOp::Create { id: c.clone(), kind: EntityKind::Item, name: format!("Child {i}") },
+            status: Status::Confirmed, at: ts(10, 2 + i as u32),
+        });
+    }
+    // Parent facts carry NewEntity doubt; confirmed children are not new.
+    let mut pf = fact("f_parent", "b_link_seed", FactBody::Item {
+        op: ItemOp::Status, item: parent.clone(), to: None, to_status: Some(ItemStatus::Blocked),
+        due: None, project: Some(project.clone()), text: None,
+    }, "Voucher feature context", &[Doubt::NewEntity], 1);
+    pf.note = note.id.clone();
+    pf.batch = b.clone();
+    facts.push(pf);
+    for (i, c) in children.iter().enumerate() {
+        let mut f = fact(&format!("f_child_{i}"), "b_link_seed", FactBody::Item {
+            op: ItemOp::Create, item: c.clone(), to: None, to_status: Some(ItemStatus::Done),
+            due: None, project: Some(project.clone()), text: None,
+        }, "Voucher feature context", &[], 2 + i as u32);
+        f.note = note.id.clone();
+        f.batch = b.clone();
+        facts.push(f);
+    }
+    store::append_batch(&kb, &b, &facts.into_iter().map(Record::Fact).collect::<Vec<_>>(), &ents, &[], ts(20, 1)).unwrap();
+    for (i, c) in children.iter().enumerate() {
+        store_part_of(&kb, &project, c, &parent, &note, ts(20, 5 + i as u32));
+    }
+    (dir, kb, parent, children, project)
+}
+
+#[test]
+fn link_questions_never_route_to_pick_entity_and_validate_subsets() {
+    let (_d, kb, parent, children, project) = link_kb();
+    let (k, reg, st) = world(&kb);
+    let qs = questions::derive(&k, &reg, &st);
+    let link_qs: Vec<_> = qs.iter().filter(|q| q.link.is_some()).collect();
+    assert_eq!(link_qs.len(), 1, "{qs:?}");
+    let q = &link_qs[0];
+    assert_eq!(q.prompt, "Are the UI and sorting tasks part of this feature?");
+    assert_eq!(q.link.as_ref().unwrap().parent, parent);
+    assert!(q.options.contains(&AnswerOption::LinkBoth));
+    assert!(q.options.contains(&AnswerOption::LinkNeither));
+    assert!(q.options.iter().all(|o| !matches!(o, AnswerOption::PickEntity(_))));
+    assert!(!qs.iter().any(|other| other.id != q.id && other.entity.as_ref() == Some(&parent)),
+        "no redundant NewEntity question for link parent");
+
+    // Invalid choices fail without touching facts.
+    let before = store::load(&kb).unwrap().assertions;
+    assert!(questions::answer(&kb, q, &AnswerOption::PickEntity(children[0].clone()), now()).is_err());
+    assert!(questions::answer(&kb, q, &AnswerOption::LinkSubset(vec![]), now()).is_err());
+    assert!(questions::answer(&kb, q, &AnswerOption::LinkSubset(vec![children[0].clone(), eid("item/unrelated")]), now()).is_err());
+    assert_eq!(store::load(&kb).unwrap().assertions, before);
+
+    // Multi-child arbitrary subset confirms picked and explicitly rejects the rest in one batch.
+    let chosen = vec![children[0].clone(), children[2].clone()];
+    let b = questions::answer(&kb, q, &AnswerOption::LinkSubset(chosen.clone()), now()).unwrap();
+    let w = world(&kb);
+    let st = &w.2;
+    for child in &chosen {
+        assert_eq!(st.graph.parents(child, Some(&project)).cloned().collect::<Vec<_>>(), vec![parent.clone()]);
+    }
+    assert_eq!(st.graph.parents(&children[1], Some(&project)).count(), 0, "unchosen child rejected");
+    let k = &w.0;
+    let batch_assertions: Vec<_> = k.assertions.iter().filter(|a| a.batch == b).collect();
+    assert_eq!(batch_assertions.len(), 2);
+    let rejected_ids: Vec<_> = batch_assertions.iter().filter_map(|a| match &a.body {
+        pith_core::assertions::AssertionBody::Decision { action: pith_core::assertions::DecisionAction::Reject, targets, .. } => Some(targets.clone()),
+        _ => None,
+    }).flatten().collect();
+    assert_eq!(rejected_ids.len(), 1, "exactly the unchosen child proposal rejected");
+
+    // Undo restores prior question and provisional state.
+    questions::undo_batch(&kb, &b, ts(30, 1)).unwrap();
+    let (k2, reg2, st2) = world(&kb);
+    let qs2 = questions::derive(&k2, &reg2, &st2);
+    assert_eq!(qs2.iter().filter(|q| q.link.is_some()).count(), 1, "undo reopens grouped link question");
+    assert_eq!(st2.graph.parents(&children[0], Some(&project)).count(), 0);
+}
+
+#[test]
+fn link_dismiss_and_neither_are_distinct_and_deadline_set_date_creates_no_preference() {
+    // Dismiss outcome.
+    let (_d, kb, _parent, children, _project) = link_kb();
+    let qs = ask(&kb);
+    let q = qs.iter().find(|q| q.link.is_some()).unwrap();
+    questions::answer(&kb, q, &AnswerOption::LinkDismiss, now()).unwrap();
+    let (_, _, st) = world(&kb);
+    assert!(st.graph.edges.values().all(|e| e.from != children[0]), "dismissed candidates inactive");
+    let k = store::load(&kb).unwrap();
+    assert!(k.assertions.iter().any(|a| matches!(&a.body,
+        pith_core::assertions::AssertionBody::Decision { action: pith_core::assertions::DecisionAction::Dismiss, .. })));
+    assert!(pith_core::relationships::active_exclusions(&k.assertions, ts(30, 0).date_naive()).is_empty());
+
+    // Neither outcome (explicit rejection).
+    let (_d2, kb2, _p2, _c2, _proj2) = link_kb();
+    let q2 = ask(&kb2).into_iter().find(|q| q.link.is_some()).unwrap();
+    questions::answer(&kb2, &q2, &AnswerOption::LinkNeither, now()).unwrap();
+    let k2 = store::load(&kb2).unwrap();
+    assert!(k2.assertions.iter().any(|a| matches!(&a.body,
+        pith_core::assertions::AssertionBody::Decision { action: pith_core::assertions::DecisionAction::Reject, .. })));
+    assert!(!k2.assertions.iter().any(|a| matches!(&a.body,
+        pith_core::assertions::AssertionBody::Decision { action: pith_core::assertions::DecisionAction::Dismiss, .. })));
+
+    // SetDate on a RelativeDate question only edits that fact, never a preference.
+    let (_d3, kb3) = setup();
+    write(&kb3, "b_due", vec![fact("f_due", "b_due", FactBody::Item {
+        op: ItemOp::Due, item: eid("item/due-item"), to: None, to_status: None,
+        due: Some(When::Day(NaiveDate::from_ymd_opt(2026, 12, 20).unwrap())), project: None, text: None,
+    }, "due soon", &[Doubt::RelativeDate], 0)], vec![]);
+    let q3 = ask(&kb3).into_iter().find(|q| q.kind == Doubt::RelativeDate).unwrap();
+    questions::answer(&kb3, &q3, &AnswerOption::SetDate(questions::parse_when("2026-12-29").unwrap()), now()).unwrap();
+    let k3 = store::load(&kb3).unwrap();
+    assert!(k3.assertions.iter().all(|a| !matches!(a.body, pith_core::assertions::AssertionBody::Preference { .. })));
+}

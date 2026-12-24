@@ -3,7 +3,7 @@
 use crate::ids::{BatchId, EntityId, NoteId};
 use crate::assertions::AssertionBody;
 use crate::records::{effective_corrections, Correction, CorrectionOp, Record, Status};
-use crate::relationships::{active_assertions, projection_day};
+use crate::relationships::{active_assertions_for, projection_day};
 use crate::state::ItemState;
 use crate::store::Knowledge;
 use crate::text::fold;
@@ -128,7 +128,7 @@ impl Registry {
             .collect();
         let mut reg = Registry::build(&k.entities, &effective_corrections(&corrections));
         reg.scoped_identity = k.scoped_identity;
-        let mut assertions = active_assertions(&k.assertions, projection_day(k));
+        let mut assertions = active_assertions_for(k, projection_day(k));
         assertions.sort_by_key(|(a, _)| (a.at, &a.id));
         for (a, confirmed) in assertions {
             let project = a.project.as_ref().map(|project| reg.canon(project));

@@ -111,6 +111,46 @@ impl Memory {
     pub fn filing(&self, batch: &[Note], cfg: &Config) -> BatchContext {
         extract::gather(&self.k, &self.notes, batch, &self.reg, &self.st, cfg)
     }
+
+    pub fn memory_entries(
+        &self,
+        filter: &crate::feedback::MemoryFilter,
+    ) -> Vec<crate::feedback::MemoryEntry> {
+        crate::feedback::entries(&self.k, &self.reg, &self.st, filter)
+    }
+
+    pub fn decision_revision(&self) -> String {
+        crate::feedback::revision(&self.k, &self.reg)
+    }
+
+    pub fn decision_preview(
+        &self,
+        ids: &[crate::ids::AssertionId],
+    ) -> Result<crate::feedback::DecisionPreview> {
+        crate::feedback::preview_decision(&self.k, &self.reg, &self.st, ids)
+    }
+
+    pub fn identity_impact(
+        &self,
+        from: &crate::ids::EntityId,
+        into: &crate::ids::EntityId,
+    ) -> Result<crate::feedback::IdentityImpact> {
+        crate::feedback::identity_impact(self, from, into)
+    }
+
+    pub fn approved_preferences(&self) -> Vec<&crate::assertions::Assertion> {
+        crate::feedback::approved_preferences(
+            &self.k,
+            crate::relationships::projection_day(&self.k),
+        )
+    }
+
+    pub fn decision_conflicts(&self) -> Vec<crate::conflicts::DecisionConflict> {
+        crate::conflicts::decision_conflicts(
+            &self.k,
+            crate::relationships::projection_day(&self.k),
+        )
+    }
     pub fn retrieve(&self, idx: &Index, plan: &QueryPlan, budget: usize) -> Result<Bundle> {
         anyhow::ensure!(plan.known_at.is_none(), "use Memory::retrieve_history for a recorded-time cutoff");
         self.retrieve_snapshot(idx, plan, budget)

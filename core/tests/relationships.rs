@@ -1563,6 +1563,187 @@ fn conditional_restart_stays_separate_through_filing_questions_and_ask() {
     }));
 }
 
+use pith_core::{
+    assertions::EventRole,
+    feedback::{self, DecisionRequest, EditRequest},
+    questions::{self, AnswerOption, Question},
+    records::{ItemOp, ItemStatus, When},
+};
+
+fn file_topup_update(f: &common::personal::Fixture) -> (Note, EntityId) {
+    let case = common::personal::topup();
+    let parent = case.parent.as_ref().unwrap();
+    let update = common::add(&f.kb, &case.text, case.at);
+    let blocked_quote = "Topup voucher feature is stopped by compliance";
+    let restart_quote = "we will continue to run it again in 1/1/2027 after unblock";
+    common::personal::file_note(
+        &f.kb,
+        &f.dir.path().join("topup-filing"),
+        &update,
+        vec![
+            json!({
+                "type": "item", "op": "status", "item": parent, "project": "Topup",
+                "to_status": case.status, "quote": blocked_quote,
+                "event": { "role": "observed", "basis": case.basis, "reason": "stopped by compliance" }
+            }),
+            json!({
+                "type": "item", "op": "status", "item": parent, "project": "Topup",
+                "to_status": "in_progress", "quote": restart_quote,
+                "event": {
+                    "role": "planned", "basis": "explicit", "when": case.planned,
+                    "date_text": "1/1/2027", "condition": case.condition
+                }
+            }),
+        ],
+    );
+    let w = memory::Memory::load(&f.kb).unwrap();
+    let feature = w.st.facts.values()
+        .find(|fact| fact.note == update.id)
+        .and_then(|fact| match &fact.body {
+            FactBody::Item { item, .. } => Some(item.clone()),
+            _ => None,
+        })
+        .expect("feature item fact");
+    (update, feature)
+}
+
+fn topup_filed() -> (common::personal::Fixture, Note, EntityId) {
+    let case = common::personal::topup();
+    let f = common::personal::Fixture::seed(&case);
+    format_two(&f.kb);
+    let (update, feature) = file_topup_update(&f);
+    (f, update, feature)
+}
+
+fn link_questions(w: &memory::Memory) -> Vec<Question> {
+    questions::derive(&w.k, &w.reg, &w.st)
+        .into_iter()
+        .filter(|q| q.link.is_some())
+        .collect()
+}
+
+fn only_link_question(w: &memory::Memory) -> Question {
+    let qs = link_questions(w);
+    assert_eq!(qs.len(), 1, "expected one grouped parent question, got {qs:?}");
+    qs.into_iter().next().unwrap()
+}
+
+fn part_of_proposals(w: &memory::Memory, child: &EntityId, parent: &EntityId) -> Vec<pith_core::assertions::Assertion> {
+    w.k.assertions.iter().filter(|a| {
+        matches!(&a.body, AssertionBody::PartOf { from, to } if from == child && to == parent)
+    }).cloned().collect()
+}
+
+fn recorded_actions_on(w: &memory::Memory, target: &pith_core::ids::AssertionId) -> Vec<DecisionAction> {
+    let mut out: Vec<DecisionAction> = w.k.assertions.iter().filter_map(|a| {
+        if let AssertionBody::Decision { action, targets, .. } = &a.body {
+            if targets.contains(target) {
+                return Some(*action);
+            }
+        }
+        None
+    }).collect();
+    out.sort_by_key(|a| match a {
+        DecisionAction::Confirm => 0,
+        DecisionAction::Reject => 1,
+        DecisionAction::Dismiss => 2,
+        DecisionAction::Forget => 3,
+        DecisionAction::Edit => 4,
+        DecisionAction::Reverse => 5,
+    });
+    out
+}
+
+#[test]
+fn topup_format_two_groups_parent_links_and_preserves_children_and_plan() {
+    use pith_core::assertions::EventBasis;
+
+    let case = common::personal::topup();
+    let (f, update, feature) = topup_filed();
+    let w = memory::Memory::load(&f.kb).unwrap();
+    assert!(w.k.scoped_identity);
+
+    let ui = f.sources["ui"].item.clone();
+    let sort = f.sources["sort"].item.clone();
+    let gift = f.sources["gift"].item.clone();
+    let topup = EntityId::new("project/topup");
+    assert_eq!(w.st.items[&ui].status, ItemStatus::Done);
+    assert_eq!(w.st.items[&sort].status, ItemStatus::Done);
+    assert_ne!(w.st.items[&gift].project, Some(topup.clone()));
+
+    let feature_state = &w.st.items[&feature];
+    assert_eq!(feature_state.status, ItemStatus::Blocked);
+    assert_eq!(feature_state.since, Some(case.effective.unwrap()));
+    let day = pith_core::relationships::projection_day(&w.k);
+    let active: Vec<_> = pith_core::relationships::active_assertions(&w.k.assertions, day);
+    let active_ids: std::collections::BTreeSet<_> = active.iter().map(|(a, _)| &a.id).collect();
+    assert!(active.iter().any(|(a, confirmed)| !*confirmed && matches!(
+        &a.body,
+        AssertionBody::Event {
+            role: EventRole::Planned, condition: Some(condition), when: Some(When::Day(d)), ..
+        } if condition == case.condition.as_ref().unwrap()
+            && *d == case.planned.unwrap()
+            && a.sources.iter().any(|s| s.quote == "we will continue to run it again in 1/1/2027 after unblock")
+    )));
+    assert!(w.k.assertions.iter().any(|a| matches!(
+        &a.body,
+        AssertionBody::Event {
+            role: EventRole::Observed, basis: EventBasis::CaptureInferred, reason: Some(r), ..
+        } if r == "stopped by compliance"
+    )));
+    assert!(active_ids.len() >= 2);
+
+    let q = only_link_question(&w);
+    assert_eq!(q.prompt, "Are the UI and sorting tasks part of this feature?");
+    let link = q.link.as_ref().unwrap();
+    assert_eq!(link.parent, feature);
+    assert_eq!(link.project.as_ref(), Some(&topup));
+    let children: std::collections::BTreeSet<_> = link.candidates.iter().map(|c| c.child.clone()).collect();
+    assert_eq!(children, std::collections::BTreeSet::from([ui.clone(), sort.clone()]));
+    assert!(link.candidates.iter().all(|c| c.child != gift));
+    assert!(q.options.contains(&AnswerOption::LinkBoth));
+    assert!(q.options.contains(&AnswerOption::LinkNeither));
+    assert!(q.options.contains(&AnswerOption::LinkSubset(vec![ui.clone()])));
+    assert!(q.options.contains(&AnswerOption::LinkSubset(vec![sort.clone()])));
+    assert!(!q.options.iter().any(|o| matches!(o, AnswerOption::PickEntity(_))));
+
+    // Redundant new-parent uncertainty is grouped into the one question, not repeated.
+    let parent_facts: Vec<_> = w.st.items[&feature].facts.clone();
+    for f in &parent_facts {
+        assert!(q.facts.contains(f), "feature fact shown on question");
+        assert!(!questions::derive(&w.k, &w.reg, &w.st).iter().any(|other| {
+            other.id != q.id && other.facts.contains(f)
+        }));
+    }
+    assert!(!questions::derive(&w.k, &w.reg, &w.st).iter().any(|other| {
+        other.id != q.id && other.kind == pith_core::records::Doubt::RelativeDate
+            && other.facts.iter().any(|id| parent_facts.contains(id))
+    }));
+
+    // Proposals are unconfirmed inferences; confirmed links stay separate and empty.
+    for child in [&ui, &sort] {
+        let proposals = part_of_proposals(&w, child, &feature);
+        assert_eq!(proposals.len(), 1);
+        assert_eq!(proposals[0].origin, AssertionOrigin::Inference);
+        assert_eq!(proposals[0].status, Status::Unconfirmed);
+        assert!(!feedback::is_explicit_quote(&proposals[0]));
+        let edge = &w.st.graph.edges[&proposals[0].id];
+        assert!(!edge.confirmed);
+    }
+    assert_eq!(w.st.graph.parents(&ui, Some(&topup)).count(), 0);
+
+    // Affected facts and verbatim excerpts are available on demand.
+    let details = questions::link_details(&f.kb, &q.id).unwrap();
+    assert!(details.facts.iter().any(|d| d.quote == "Topup voucher feature is stopped by compliance"));
+    assert!(details.excerpts.iter().any(|e| e.quote.contains("Voucher UI")));
+    assert!(questions::link_details(&f.kb, "missing-question").is_err());
+
+    // Format-1 control stays legacy.
+    let (_d2, kb1) = common::setup();
+    assert!(!memory::Memory::load(&kb1).unwrap().k.scoped_identity);
+    assert_eq!(update.id, w.k.filed.last().unwrap().note);
+}
+
 #[test]
 fn mixed_whole_note_quotes_do_not_file_as_temporal_status() {
     use pith_core::{
@@ -1699,4 +1880,1185 @@ fn temporal_dates_use_whole_clauses_and_review_unrelated_days() {
         &assertion.body, AssertionBody::Event { fact, role: EventRole::Observed, basis: EventBasis::Unknown, .. }
             if fact == &facts[&notes[2].id].id
     )));
+}
+
+#[test]
+fn grouped_links_subset_confirm_reject_and_undo_redo() {
+    let (f, _update, feature) = topup_filed();
+    let w = memory::Memory::load(&f.kb).unwrap();
+    let ui = f.sources["ui"].item.clone();
+    let sort = f.sources["sort"].item.clone();
+    let topup = EntityId::new("project/topup");
+    let q = only_link_question(&w);
+    let link = q.link.as_ref().unwrap();
+    let ui_prop = link.candidates.iter().find(|c| c.child == ui).unwrap().assertion.clone();
+    let sort_prop = link.candidates.iter().find(|c| c.child == sort).unwrap().assertion.clone();
+
+    let before_ends = w.k.batch_ends.len();
+    let batch = questions::answer(&f.kb, &q, &AnswerOption::LinkSubset(vec![ui.clone()]), case_time(1)).unwrap();
+    let after = memory::Memory::load(&f.kb).unwrap();
+    assert_eq!(after.k.batch_ends.len(), before_ends + 1, "one decision batch");
+
+    let batch_decisions: Vec<_> = after.k.assertions.iter().filter(|a| a.batch == batch).collect();
+    assert_eq!(batch_decisions.len(), 2, "one Confirm and one Reject in the batch");
+    assert!(batch_decisions.iter().all(|a| matches!(a.body, AssertionBody::Decision { .. })));
+    let has_confirm = batch_decisions.iter().any(|a| matches!(&a.body,
+        AssertionBody::Decision { action: DecisionAction::Confirm, targets, .. } if targets == &vec![ui_prop.clone()]));
+    let has_reject = batch_decisions.iter().any(|a| matches!(&a.body,
+        AssertionBody::Decision { action: DecisionAction::Reject, targets, .. } if targets == &vec![sort_prop.clone()]));
+    assert!(has_confirm && has_reject, "explicit subset confirm and rejection");
+
+    assert_eq!(after.st.graph.parents(&ui, Some(&topup)).cloned().collect::<Vec<_>>(), [feature.clone()]);
+    assert!(after.st.graph.parents(&sort, Some(&topup)).count() == 0);
+    assert!(!after.st.graph.edges.contains_key(&sort_prop), "rejected link is inactive");
+    assert_eq!(after.st.items[&ui].status, ItemStatus::Done);
+    assert_eq!(after.st.items[&sort].status, ItemStatus::Done);
+    assert_eq!(after.st.items[&feature].status, ItemStatus::Blocked);
+    assert!(link_questions(&after).is_empty(), "settled group does not repeat");
+
+    // Changes lists the decision batch with source notes and undo restores prior links.
+    let batches = questions::list_batches(&after.k, &after.notes, &after.reg, &after.st);
+    let summary = batches.iter().find(|b| b.batch == batch).unwrap();
+    assert!(!summary.undone && summary.can_undo && !summary.facts.is_empty() && !summary.notes.is_empty());
+
+    let undo = questions::undo_batch(&f.kb, &batch, case_time(2)).unwrap();
+    let reversed = memory::Memory::load(&f.kb).unwrap();
+    let reversal_rows: Vec<_> = reversed.k.assertions.iter().filter(|a| a.batch == undo).collect();
+    assert!(!reversal_rows.is_empty());
+    assert!(reversal_rows.iter().all(|a| matches!(&a.body,
+        AssertionBody::Decision { action: DecisionAction::Reverse, targets, .. }
+        if targets.iter().all(|t| batch_decisions.iter().any(|d| d.id == *t)))));
+    assert_eq!(reversed.st.graph.parents(&ui, Some(&topup)).count(), 0, "confirm withdrawn");
+    assert!(!reversed.st.graph.edges[&ui_prop].confirmed, "back to provisional");
+    assert!(!reversed.st.graph.edges[&sort_prop].confirmed, "reject withdrawn");
+    assert_eq!(link_questions(&reversed).len(), 1, "prior interpretation restored");
+    let listed = questions::list_batches(&reversed.k, &reversed.notes, &reversed.reg, &reversed.st);
+    assert!(listed.iter().find(|b| b.batch == batch).unwrap().undone);
+
+    // Undo of the undo restores confirmation without repeat.
+    questions::undo_batch(&f.kb, &undo, case_time(3)).unwrap();
+    let redone = memory::Memory::load(&f.kb).unwrap();
+    assert_eq!(redone.st.graph.parents(&ui, Some(&topup)).cloned().collect::<Vec<_>>(), [feature]);
+    assert!(!redone.st.graph.edges.contains_key(&sort_prop));
+    assert!(link_questions(&redone).is_empty());
+    let listed = questions::list_batches(&redone.k, &redone.notes, &redone.reg, &redone.st);
+    assert!(!listed.iter().find(|b| b.batch == batch).unwrap().undone);
+}
+
+fn case_time(sec: i64) -> chrono::DateTime<chrono::FixedOffset> {
+    common::personal::topup().at + common::secs(600 + sec)
+}
+
+#[test]
+fn rejection_without_repeat_new_support_and_dismiss_differ() {
+    // Rejected outcome: same evidence is settled, new corroborating support can re-suggest.
+    let (f, _update, feature) = topup_filed();
+    let w = memory::Memory::load(&f.kb).unwrap();
+    let ui = f.sources["ui"].item.clone();
+    let sort = f.sources["sort"].item.clone();
+    let q = only_link_question(&w);
+    questions::answer(&f.kb, &q, &AnswerOption::LinkNeither, case_time(10)).unwrap();
+
+    let w = memory::Memory::load(&f.kb).unwrap();
+    assert!(link_questions(&w).is_empty());
+    assert_eq!(w.st.graph.parents(&ui, Some(&EntityId::new("project/topup"))).count(), 0);
+    let p_ui = part_of_proposals(&w, &ui, &feature)[0].id.clone();
+    assert!(recorded_actions_on(&w, &p_ui).contains(&DecisionAction::Reject));
+    assert!(!recorded_actions_on(&w, &p_ui).contains(&DecisionAction::Dismiss));
+    assert!(pith_core::relationships::active_exclusions(&w.k.assertions, case_time(10).date_naive()).is_empty());
+
+    // An unrelated update on the feature alone does not repeat the rejected links.
+    let follow = common::add(&f.kb, "Topup voucher feature is still stopped by compliance.", case_time(11));
+    let q_follow = follow.text.trim_end_matches('.').to_string();
+    common::personal::file_note(&f.kb, &f.dir.path().join("follow"), &follow, vec![json!({
+        "type": "item", "op": "status", "item": feature.as_str(), "project": "Topup",
+        "to_status": "blocked", "quote": q_follow,
+        "event": { "role": "observed", "basis": "capture_inferred" }
+    })]);
+    let w = memory::Memory::load(&f.kb).unwrap();
+    assert!(link_questions(&w).is_empty(), "unchanged evidence never re-asks");
+    assert!(part_of_proposals(&w, &sort, &feature).iter().all(|p| p.id == part_of_proposals(&w, &sort, &feature)[0].id));
+    let sort_props_after = part_of_proposals(&w, &sort, &feature).len();
+
+    // New independent support for sorting (explicit verbatim link quote) re-proposes sorting only.
+    let fresh_text = "Voucher sorting is part of Topup voucher feature";
+    let fresh = common::add(&f.kb, fresh_text, case_time(12));
+    common::personal::file_note(&f.kb, &f.dir.path().join("support"), &fresh, vec![json!({
+        "type": "note", "quote": fresh_text
+    })]);
+    let w = memory::Memory::load(&f.kb).unwrap();
+    let sort_props = part_of_proposals(&w, &sort, &feature);
+    assert_eq!(sort_props.len(), sort_props_after + 1, "new support created a fresh proposal");
+    let newest = sort_props.iter().max_by_key(|a| &a.at).unwrap();
+    assert_eq!(newest.origin, AssertionOrigin::Extraction);
+    assert!(feedback::is_explicit_quote(newest));
+    assert_eq!(part_of_proposals(&w, &ui, &feature).len(), 1, "ui evidence did not gain new support");
+    let qs = link_questions(&w);
+    assert_eq!(qs.len(), 1);
+    let new_children: Vec<_> = qs[0].link.as_ref().unwrap().candidates.iter().map(|c| c.child.clone()).collect();
+    assert_eq!(new_children, [sort.clone()]);
+
+    // Dismissed outcome: records Dismiss (not Reject), no exclusion, hides active proposal.
+    let (f2, _u2, _feature2) = topup_filed();
+    let w2 = memory::Memory::load(&f2.kb).unwrap();
+    let ui2 = f2.sources["ui"].item.clone();
+    let q2 = only_link_question(&w2);
+    let ui_prop2 = q2.link.as_ref().unwrap().candidates.iter().find(|c| c.child == ui2).unwrap().assertion.clone();
+    questions::answer(&f2.kb, &q2, &AnswerOption::LinkDismiss, case_time(20)).unwrap();
+    let w2 = memory::Memory::load(&f2.kb).unwrap();
+    assert!(recorded_actions_on(&w2, &ui_prop2).contains(&DecisionAction::Dismiss));
+    assert!(!recorded_actions_on(&w2, &ui_prop2).contains(&DecisionAction::Reject));
+    assert!(link_questions(&w2).is_empty(), "dismissed card leaves open questions");
+    assert!(pith_core::relationships::active_exclusions(&w2.k.assertions, case_time(20).date_naive()).is_empty());
+    assert!(!w2.st.graph.edges.contains_key(&ui_prop2), "dismissed proposal is inactive in graph");
+    // Dismissal is not a settled rejection: owner can immediately decide Confirm on it via Memory.
+    let cur2 = memory::Memory::load(&f2.kb).unwrap();
+    feedback::decide(&f2.kb, &DecisionRequest {
+        expected_revision: cur2.decision_revision(),
+        candidate_ids: vec![ui_prop2.clone()],
+        confirm: vec![ui_prop2.clone()],
+        ..Default::default()
+    }, case_time(21)).unwrap();
+    let w2_conf = memory::Memory::load(&f2.kb).unwrap();
+    assert_eq!(w2_conf.st.graph.parents(&ui2, Some(&EntityId::new("project/topup"))).count(), 1);
+
+    // Confirmed outcome is distinct: Confirm decision and confirmed active edge.
+    let (f3, _u3, _f3) = topup_filed();
+    let w3 = memory::Memory::load(&f3.kb).unwrap();
+    let q3 = only_link_question(&w3);
+    questions::answer(&f3.kb, &q3, &AnswerOption::LinkBoth, case_time(30)).unwrap();
+    let w3 = memory::Memory::load(&f3.kb).unwrap();
+    let topup = EntityId::new("project/topup");
+    assert_eq!(w3.st.graph.parents(&f3.sources["ui"].item, Some(&topup)).count(), 1);
+    assert_eq!(w3.st.graph.parents(&f3.sources["sort"].item, Some(&topup)).count(), 1);
+    assert!(link_questions(&w3).is_empty());
+}
+
+#[test]
+fn explicit_direction_similarity_and_identity_conflicts_stay_separate() {
+    let (f, _update, feature) = topup_filed();
+    let ui = f.sources["ui"].item.clone();
+
+    // Explicit link direction is parsed by phrase position, not ID order.
+    // Fresh pair with lexical ID order opposite to phrase order proves phrase direction.
+    let n1 = common::add(&f.kb, "Alpha parent name and Zeta child name in Topup.", case_time(41));
+    common::personal::file_note(&f.kb, &f.dir.path().join("pair-seed"), &n1, vec![
+        json!({"type": "item", "op": "create", "item": "Alpha parent name", "project": "Topup", "quote": "Alpha parent name"}),
+        json!({"type": "item", "op": "create", "item": "Zeta child name", "project": "Topup", "quote": "Zeta child name"}),
+    ]);
+    let seed_mem = memory::Memory::load(&f.kb).unwrap();
+    let explicit_child = seed_mem.st.facts.values().find(|f| f.note == n1.id && f.quote == "Alpha parent name")
+        .and_then(|f| match &f.body { FactBody::Item { item, .. } => Some(item.clone()), _ => None }).unwrap();
+    let explicit_parent = seed_mem.st.facts.values().find(|f| f.note == n1.id && f.quote == "Zeta child name")
+        .and_then(|f| match &f.body { FactBody::Item { item, .. } => Some(item.clone()), _ => None }).unwrap();
+
+    let text3 = "Zeta child name is part of Alpha parent name";
+    let note3 = common::add(&f.kb, text3, case_time(42));
+    common::personal::file_note(&f.kb, &f.dir.path().join("dir-check"), &note3, vec![json!({
+        "type": "note", "quote": text3
+    })]);
+    let w = memory::Memory::load(&f.kb).unwrap();
+    assert!(w.k.assertions.iter().any(|a| matches!(&a.body,
+        AssertionBody::PartOf { from, to }
+        if from == &explicit_parent && to == &explicit_child && a.origin == AssertionOrigin::Extraction)),
+        "explicit phrase child->parent direction");
+    assert!(!w.k.assertions.iter().any(|a| matches!(&a.body,
+        AssertionBody::PartOf { from, to } if from == &explicit_child && to == &explicit_parent)),
+        "never proposes reverse direction from an explicit quote");
+
+    // A distinct AmbiguousEntity identity conflict stays separate from link questions.
+    let person_a = EntityId::new("person/lan-a");
+    let person_b = EntityId::new("person/lan-b");
+    let atp = case_time(43);
+    for (id, name) in [(&person_a, "Lan"), (&person_b, "Lan")] {
+        let pb = new_batch_id();
+        store::append_batch(&f.kb, &pb, &[], &[pith_core::entities::EntityRecord {
+            batch: pb.clone(), at: atp, status: Status::Confirmed,
+            op: pith_core::entities::EntityOp::Create {
+                id: id.clone(), kind: pith_core::entities::EntityKind::Person, name: name.into(),
+            },
+        }], &[], atp).unwrap();
+    }
+    let mut amb_fact = fact(&new_batch_id(), &note3);
+    amb_fact.body = FactBody::Meeting { meeting_kind: None, attendees: vec![person_a.clone(), person_b.clone()] };
+    amb_fact.status = Status::Unconfirmed;
+    amb_fact.doubts = vec![pith_core::records::Doubt::AmbiguousEntity];
+    let pb2 = new_batch_id();
+    amb_fact.batch = pb2.clone();
+    store::append_batch(&f.kb, &pb2, &[Record::Fact(amb_fact)], &[], &[], atp).unwrap();
+
+    let w = memory::Memory::load(&f.kb).unwrap();
+    let qs = questions::derive(&w.k, &w.reg, &w.st);
+    assert_eq!(qs.iter().filter(|q| q.link.as_ref().is_some_and(|l| l.parent == feature)).count(), 1,
+        "proposal for feature stays grouped once");
+    assert_eq!(qs.iter().filter(|q| q.link.is_some()).count(), 2,
+        "different parents are grouped into separate questions");
+    assert!(qs.iter().any(|q| q.kind == pith_core::records::Doubt::AmbiguousEntity),
+        "distinct identity conflict stays separate");
+
+    // Similarity alone cannot create edges, and PickEntity never answers a link question.
+    assert!(part_of_proposals(&w, &ui, &feature).len() <= 1);
+    assert_eq!(w.st.graph.parents(&ui, Some(&EntityId::new("project/topup"))).count(), 0);
+    let q = qs.iter().find(|q| q.link.as_ref().is_some_and(|l| l.parent == feature)).unwrap().clone();
+    let before_snap = tree_snapshot(&f.kb.facts_root());
+    let err = questions::answer(&f.kb, &q, &AnswerOption::PickEntity(ui.clone()), case_time(44)).unwrap_err();
+    assert!(err.to_string().contains("not offered"), "{err:#}");
+    assert_eq!(tree_snapshot(&f.kb.facts_root()), before_snap, "failed link answer wrote nothing");
+
+    // Similar-name items with no shared non-generic topic produce no edges or link questions.
+    let (_dir4, kb4) = common::setup();
+    format_two(&kb4);
+    for (id, name) in [(item_id("widget"), "Widget"), (item_id("widgey"), "Widgey")] {
+        let b = new_batch_id();
+        store::append_batch(&kb4, &b, &[], &[pith_core::entities::EntityRecord {
+            batch: b.clone(), at: common::t0(), status: Status::Confirmed,
+            op: pith_core::entities::EntityOp::Create {
+                id, kind: pith_core::entities::EntityKind::Item, name: name.into(),
+            },
+        }], &[], common::t0()).unwrap();
+    }
+    let w4 = memory::Memory::load(&kb4).unwrap();
+    assert!(w4.reg.similar_to(&item_id("widget")).contains(&item_id("widgey")), "names are similar");
+    assert!(w4.st.graph.edges.is_empty());
+    assert!(questions::derive(&w4.k, &w4.reg, &w4.st).iter().all(|q| q.link.is_none()));
+}
+
+#[test]
+fn stale_revisions_and_candidate_sets_return_refresh_required() {
+    let (f, _update, _feature) = topup_filed();
+    let w = memory::Memory::load(&f.kb).unwrap();
+    let q = only_link_question(&w);
+    let candidate_ids = q.link.as_ref().unwrap().candidate_ids.clone();
+
+    // Stale revision after a concurrent owner write: nothing is appended.
+    let other_note = common::add(&f.kb, "Unrelated meeting note", case_time(50));
+    common::personal::file_note(&f.kb, &f.dir.path().join("concurrent"), &other_note, vec![json!({
+        "type": "note", "quote": "Unrelated meeting note"
+    })]);
+    let facts_before = tree_snapshot(&f.kb.facts_root());
+    let log_before = fs::read(log_path(&f.kb)).unwrap();
+    let err = questions::answer(&f.kb, &q, &AnswerOption::LinkBoth, case_time(51)).unwrap_err();
+    assert!(err.downcast_ref::<feedback::RefreshRequired>().is_some(), "{err:#}");
+    assert!(err.to_string().contains("Refresh required"));
+    assert_eq!(tree_snapshot(&f.kb.facts_root()), facts_before);
+    assert_eq!(fs::read(log_path(&f.kb)).unwrap(), log_before);
+
+    // Candidate set mismatch with a matching revision also returns refresh-required.
+    let current = memory::Memory::load(&f.kb).unwrap();
+    let rev = current.decision_revision();
+    let err = feedback::decide(&f.kb, &DecisionRequest {
+        expected_revision: rev.clone(),
+        candidate_ids: vec![candidate_ids[0].clone(), new_assertion_id()], // stale member added
+        confirm: vec![candidate_ids[0].clone()],
+        ..Default::default()
+    }, case_time(52)).unwrap_err();
+    assert!(err.downcast_ref::<feedback::RefreshRequired>().is_some(), "{err:#}");
+
+    let err = feedback::decide(&f.kb, &DecisionRequest {
+        expected_revision: rev,
+        candidate_ids: vec![candidate_ids[0].clone(), new_assertion_id()],
+        confirm: vec![candidate_ids[0].clone()],
+        ..Default::default()
+    }, case_time(53)).unwrap_err();
+    assert!(err.downcast_ref::<feedback::RefreshRequired>().is_some(), "{err:#}");
+    assert_eq!(fs::read(log_path(&f.kb)).unwrap(), log_before);
+
+    // Invalid selections (target outside candidates or overlapping actions) also write nothing.
+    let cur = memory::Memory::load(&f.kb).unwrap();
+    let rev = cur.decision_revision();
+    assert!(feedback::decide(&f.kb, &DecisionRequest {
+        expected_revision: rev.clone(),
+        candidate_ids: vec![candidate_ids[0].clone()],
+        confirm: vec![candidate_ids[1].clone()],
+        ..Default::default()
+    }, case_time(54)).is_err());
+    assert!(feedback::decide(&f.kb, &DecisionRequest {
+        expected_revision: rev,
+        candidate_ids: candidate_ids.clone(),
+        confirm: vec![candidate_ids[0].clone()],
+        reject: vec![candidate_ids[0].clone()],
+        ..Default::default()
+    }, case_time(55)).is_err());
+    assert_eq!(fs::read(log_path(&f.kb)).unwrap(), log_before);
+}
+
+#[test]
+fn confirmed_links_reused_on_followup_beyond_twenty_notes() {
+    use pith_core::config::Config;
+
+    let (f, _update, feature) = topup_filed();
+    let ui = f.sources["ui"].item.clone();
+    let sort = f.sources["sort"].item.clone();
+    let topup = EntityId::new("project/topup");
+    let w = memory::Memory::load(&f.kb).unwrap();
+    let q = only_link_question(&w);
+    questions::answer(&f.kb, &q, &AnswerOption::LinkBoth, case_time(60)).unwrap();
+
+    // Insert even more unrelated notes so earlier tasks are well beyond 20 recent notes.
+    for i in 0..5 {
+        let n = common::add(&f.kb, &format!("Unrelated note {i}"), case_time(61 + i));
+        common::personal::file_note(&f.kb, &f.dir.path().join("more-gap"), &n, vec![json!({
+            "type": "note", "quote": n.text
+        })]);
+    }
+
+    // Paraphrased follow-up names Voucher UI only; confirmed link brings in the parent feature.
+    let paraphrase = "Voucher UI still waits on the compliance hold";
+    let follow = common::add(&f.kb, paraphrase, case_time(70));
+    let w = memory::Memory::load(&f.kb).unwrap();
+    let ctx = w.filing(std::slice::from_ref(&follow), &Config::default());
+    let visible: std::collections::BTreeSet<_> = ctx.entities.iter().map(|e| &e.id).collect();
+    assert!(visible.contains(&ui) && visible.contains(&feature),
+        "confirmed links pull related feature into context beyond 20 notes");
+
+    // Filing the follow-up does not re-propose confirmed links or repeat the question.
+    common::personal::file_note(&f.kb, &f.dir.path().join("follow-confirm"), &follow, vec![json!({
+        "type": "note", "quote": paraphrase
+    })]);
+    let after = memory::Memory::load(&f.kb).unwrap();
+    assert_eq!(after.st.graph.parents(&ui, Some(&topup)).count(), 1);
+    assert_eq!(after.st.graph.parents(&sort, Some(&topup)).count(), 1);
+    assert_eq!(part_of_proposals(&after, &ui, &feature).len(), 1, "no duplicate proposal on confirmed link");
+    assert!(link_questions(&after).is_empty());
+}
+
+#[test]
+fn forget_withdraws_learning_and_exclusion_suppresses_persistent_relearning() {
+    let (f, _update, feature) = topup_filed();
+    let ui = f.sources["ui"].item.clone();
+    let topup = EntityId::new("project/topup");
+    let w = memory::Memory::load(&f.kb).unwrap();
+    let q = only_link_question(&w);
+    questions::answer(&f.kb, &q, &AnswerOption::LinkBoth, case_time(80)).unwrap();
+
+    let w = memory::Memory::load(&f.kb).unwrap();
+    let p_ui = part_of_proposals(&w, &ui, &feature).into_iter().find(|a| {
+        w.st.graph.edges.get(&a.id).is_some_and(|e| e.confirmed)
+    }).unwrap().id.clone();
+
+    // Forget: removes active learning, preserves history, offers (without storing) an exclusion.
+    let cur = memory::Memory::load(&f.kb).unwrap();
+    let forget_batch = feedback::decide(&f.kb, &DecisionRequest {
+        expected_revision: cur.decision_revision(),
+        candidate_ids: vec![p_ui.clone()],
+        forget: vec![p_ui.clone()],
+        ..Default::default()
+    }, case_time(81)).unwrap();
+    let after_forget = memory::Memory::load(&f.kb).unwrap();
+    assert_eq!(after_forget.st.graph.parents(&ui, Some(&topup)).count(), 0);
+    assert!(after_forget.k.assertions.iter().any(|a| a.id == p_ui), "history preserved after Forget");
+    assert!(pith_core::relationships::active_exclusions(&after_forget.k.assertions, case_time(81).date_naive()).is_empty());
+    let offered = feedback::exclusion_option(&f.kb, &p_ui).unwrap().expect("offers exclusion for edge");
+    assert_eq!(offered.project, topup);
+    assert_eq!(offered.kind, pith_core::assertions::EdgeKind::PartOf);
+    assert_eq!(offered.from, ui);
+    assert_eq!(offered.to, feature);
+    let wire = serde_json::to_value(&offered).unwrap();
+    assert_eq!(wire.as_object().unwrap().len(), 4, "exclusion has no evidence/support suffix");
+
+    // Undo of Forget restores confirmed link.
+    questions::undo_batch(&f.kb, &forget_batch, case_time(82)).unwrap();
+    let restored = memory::Memory::load(&f.kb).unwrap();
+    assert_eq!(restored.st.graph.parents(&ui, Some(&topup)).count(), 1);
+
+    // Explicit exclusion suppresses even with brand-new independent support and direct store writes.
+    let cur = memory::Memory::load(&f.kb).unwrap();
+    let ex_batch = feedback::decide(&f.kb, &DecisionRequest {
+        expected_revision: cur.decision_revision(),
+        candidate_ids: vec![p_ui.clone()],
+        forget: vec![p_ui.clone()],
+        exclude: true,
+        ..Default::default()
+    }, case_time(83)).unwrap();
+    let excluded_mem = memory::Memory::load(&f.kb).unwrap();
+    assert!(!pith_core::relationships::active_exclusions(&excluded_mem.k.assertions, case_time(83).date_naive()).is_empty());
+    assert!(excluded_mem.memory_entries(&feedback::MemoryFilter {
+        kind: Some("exclusion".into()), ..Default::default()
+    }).iter().any(|e| e.active));
+
+    // Direct tool/store write of a matching proposal cannot resurrect the excluded edge.
+    let note = common::add(&f.kb, "Voucher UI belongs under Topup voucher feature today", case_time(84));
+    let mut extra = claim(&f.kb, &new_batch_id(), vec![source(&note, None)]);
+    extra.body = AssertionBody::PartOf { from: ui.clone(), to: feature.clone() };
+    extra.project = Some(topup.clone());
+    store_claim(&f.kb, &extra).unwrap();
+
+    let after_extra = memory::Memory::load(&f.kb).unwrap();
+    assert!(!after_extra.st.graph.edges.values().any(|e| e.from == ui && e.to.as_ref() == Some(&feature)),
+        "excluded edge absent from active graph");
+    assert!(pith_core::relationships::is_excluded(
+        &pith_core::relationships::active_exclusions(&after_extra.k.assertions, case_time(84).date_naive()),
+        &after_extra.reg, Some(&topup), pith_core::assertions::EdgeKind::PartOf, &ui, Some(&feature),
+    ));
+    assert!(link_questions(&after_extra).is_empty(), "question grouping applies exclusion before grouping");
+
+    // Undoing the exclusion batch lifts the persistent suppression (and the extra proposal shows).
+    questions::undo_batch(&f.kb, &ex_batch, case_time(85)).unwrap();
+    let lifted = memory::Memory::load(&f.kb).unwrap();
+    assert!(pith_core::relationships::active_exclusions(&lifted.k.assertions, case_time(85).date_naive()).is_empty());
+    assert!(lifted.st.graph.edges.contains_key(&extra.id), "non-excluded new proposal becomes visible again");
+}
+
+#[test]
+fn edits_supersede_preferences_need_approval_and_deadline_fix_creates_none() {
+    let (dir, kb) = common::setup();
+    format_two(&kb);
+    let note = common::add(&kb, "Lan owns the voucher UI and voucher UI due Friday", common::t0());
+    let mut rel = claim(&kb, &new_batch_id(), vec![source(&note, None)]);
+    rel.origin = AssertionOrigin::Owner;
+    rel.status = Status::Confirmed;
+    rel.body = AssertionBody::RelatedTo { from: item_id("ui"), to: item_id("voucher") };
+    store_claim(&kb, &rel).unwrap();
+
+    // Edit supersedes via `replaces`; undoing the assertion-only batch restores prior claim.
+    let rev = memory::Memory::load(&kb).unwrap().decision_revision();
+    let edit_batch = feedback::edit(&kb, &EditRequest {
+        expected_revision: rev.clone(),
+        target: rel.id.clone(),
+        body: AssertionBody::RelatedTo { from: item_id("ui"), to: item_id("checkout") },
+        sources: None,
+    }, common::t0() + common::secs(1)).unwrap();
+    let edited = memory::Memory::load(&kb).unwrap();
+    assert!(!edited.st.graph.edges.contains_key(&rel.id));
+    assert_eq!(edited.st.graph.edges.len(), 1);
+    let new_id = edited.st.graph.edges.keys().next().unwrap().clone();
+    assert_eq!(edited.k.assertions.iter().find(|a| a.id == new_id).unwrap().replaces, vec![rel.id.clone()]);
+    let listed = questions::list_batches(&edited.k, &edited.notes, &edited.reg, &edited.st);
+    assert!(listed.iter().find(|b| b.batch == edit_batch).is_some_and(|b| b.can_undo && !b.undone));
+
+    // Stale edit revision refused.
+    assert!(feedback::edit(&kb, &EditRequest {
+        expected_revision: rev,
+        target: new_id.clone(),
+        body: AssertionBody::RelatedTo { from: item_id("ui"), to: item_id("other") },
+        sources: None,
+    }, common::t0() + common::secs(2)).unwrap_err().downcast_ref::<feedback::RefreshRequired>().is_some());
+
+    questions::undo_batch(&kb, &edit_batch, common::t0() + common::secs(3)).unwrap();
+    let restored = memory::Memory::load(&kb).unwrap();
+    assert!(restored.st.graph.edges.contains_key(&rel.id) && !restored.st.graph.edges.contains_key(&new_id));
+
+    // Preferences require explicit owner approval.
+    let subject = item_id("ui");
+    let pref = feedback::propose_preference(
+        &kb, &subject, Some(EntityId::new("project/topup")), "Label vouchers in English",
+        vec![source(&note, None)], common::t0() + common::secs(4),
+    ).unwrap();
+    feedback::save_assertion(&kb, &pref).unwrap();
+    let w = memory::Memory::load(&kb).unwrap();
+    assert!(w.approved_preferences().is_empty(), "unapproved preference is not active");
+    assert!(w.memory_entries(&feedback::MemoryFilter { kind: Some("preference".into()), ..Default::default() }).len() == 1);
+
+    let cur = memory::Memory::load(&kb).unwrap();
+    feedback::decide(&kb, &DecisionRequest {
+        expected_revision: cur.decision_revision(),
+        candidate_ids: vec![pref.id.clone()],
+        confirm: vec![pref.id.clone()],
+        ..Default::default()
+    }, common::t0() + common::secs(5)).unwrap();
+    let approved = memory::Memory::load(&kb).unwrap();
+    assert_eq!(approved.approved_preferences().len(), 1, "explicit approval activates preference");
+    assert!(approved.memory_entries(&feedback::MemoryFilter { kind: Some("alias".into()), ..Default::default() }).is_empty());
+
+    let cur = memory::Memory::load(&kb).unwrap();
+    feedback::decide(&kb, &DecisionRequest {
+        expected_revision: cur.decision_revision(),
+        candidate_ids: vec![pref.id.clone()],
+        forget: vec![pref.id.clone()],
+        ..Default::default()
+    }, common::t0() + common::secs(6)).unwrap();
+    assert!(memory::Memory::load(&kb).unwrap().approved_preferences().is_empty());
+
+    // A one-off deadline correction never creates a preference (fresh KB has none).
+    let (dir2, kb2) = common::setup();
+    format_two(&kb2);
+    let note2 = common::add(&kb2, "Lan owns the voucher UI due Friday", common::t0());
+    let mut due_fact = fact(&new_batch_id(), &note2);
+    due_fact.body = FactBody::Item {
+        op: ItemOp::Due, item: subject.clone(), to: None, to_status: None,
+        due: Some(When::Day("2026-12-20".parse().unwrap())), project: None, text: None,
+    };
+    due_fact.when = Some(When::Day(common::t0().date_naive()));
+    let f1_batch = new_batch_id();
+    due_fact.batch = f1_batch.clone();
+    store::append_batch(&kb2, &f1_batch, &[Record::Fact(due_fact.clone())], &[],
+        &[filing(&f1_batch, &note2, Outcome::Filed)], common::t0() + common::secs(7)).unwrap();
+
+    questions::replace_field(&kb2, &due_fact.id, "due", "2026-12-28", common::t0() + common::secs(8)).unwrap();
+    questions::correct_fact(&kb2, &due_fact.id,
+        &questions::edit_targets(&kb2, std::slice::from_ref(&due_fact.id)).unwrap()[&due_fact.id].version,
+        &BTreeMap::from([("when".into(), "2026-12-27".into())]),
+        common::t0() + common::secs(9)).unwrap();
+
+    let after_fix = memory::Memory::load(&kb2).unwrap();
+    assert_eq!(after_fix.st.facts[&due_fact.id].body, FactBody::Item {
+        op: ItemOp::Due, item: subject.clone(), to: None, to_status: None,
+        due: Some(When::Day("2026-12-28".parse().unwrap())), project: None, text: None,
+    }, "deadline corrections did apply");
+    assert!(after_fix.k.assertions.is_empty(), "deadline corrections create no assertions or preferences");
+    assert!(after_fix.approved_preferences().is_empty());
+    drop((dir, dir2));
+}
+
+#[test]
+fn replaces_causal_predecessors_and_concurrent_successors_resolution() {
+    use pith_core::relationships::{active_assertions, unresolved_successors};
+
+    let (_dir, kb) = common::setup();
+    format_two(&kb);
+    let day = common::t0().date_naive();
+
+    // `replaces` on a decision is a causal predecessor link that beats wall-clock order.
+    let mut proposal = claim(&kb, &new_batch_id(), vec![]);
+    proposal.body = AssertionBody::RelatedTo { from: item_id("ui"), to: item_id("voucher") };
+    let note = common::add(&kb, "UI and voucher context", common::t0());
+    proposal.sources = vec![source(&note, None)];
+    store_claim(&kb, &proposal).unwrap();
+
+    let d1 = decision(&kb, &proposal, DecisionAction::Confirm);
+    store_claim(&kb, &d1).unwrap();
+    let mut d2 = decision(&kb, &proposal, DecisionAction::Reject);
+    d2.at = d1.at - common::secs(60); // earlier wall clock, causally after via `replaces`
+    d2.replaces = vec![d1.id.clone()];
+    store_claim(&kb, &d2).unwrap();
+    let w = memory::Memory::load(&kb).unwrap();
+    assert!(!active_assertions(&w.k.assertions, day).iter().any(|(a, _)| a.id == proposal.id),
+        "causal `replaces` orders Reject after Confirm despite earlier timestamp");
+
+    // Concurrent contradictory non-decision successors of the same `replaces` predecessor.
+    let base = owner_relationship(&kb, AssertionBody::PartOf { from: item_id("child"), to: item_id("p1") });
+    store_claim(&kb, &base).unwrap();
+    let mut b = owner_relationship(&kb, AssertionBody::PartOf { from: item_id("child"), to: item_id("p2") });
+    b.replaces = vec![base.id.clone()];
+    let mut c = owner_relationship(&kb, AssertionBody::PartOf { from: item_id("child"), to: item_id("p3") });
+    c.replaces = vec![base.id.clone()];
+    c.batch = new_batch_id();
+    store_claim(&kb, &c).unwrap();
+    store_claim(&kb, &b).unwrap(); // out-of-order batch append to exercise history map
+
+    let w = memory::Memory::load(&kb).unwrap();
+    assert!(w.k.assertions.iter().any(|a| a.id == b.id) && w.k.assertions.iter().any(|a| a.id == c.id),
+        "concurrent successors remain visible in history");
+    assert!(!w.st.graph.edges.contains_key(&b.id) && !w.st.graph.edges.contains_key(&c.id),
+        "concurrent contradictory successors are inactive");
+    assert!(w.st.graph.edges.contains_key(&base.id), "prior state retained until resolved");
+    let groups = unresolved_successors(&w.k.assertions, day);
+    assert!(groups.iter().any(|g| g.contains(&b.id) && g.contains(&c.id) && g.len() == 2));
+    assert!(w.decision_conflicts().iter().any(|conf| {
+        conf.kind == pith_core::conflicts::DecisionConflictKind::ConcurrentSuccessors
+            && conf.assertions.contains(&b.id) && conf.assertions.contains(&c.id)
+    }));
+
+    // A decision referencing only ONE successor leaves the pair unresolved and inactive.
+    store_claim(&kb, &decision(&kb, &b, DecisionAction::Confirm)).unwrap();
+    let w = memory::Memory::load(&kb).unwrap();
+    assert!(unresolved_successors(&w.k.assertions, day).iter().any(|g| g.contains(&b.id) && g.contains(&c.id)));
+    assert!(!w.st.graph.edges.contains_key(&b.id) && !w.st.graph.edges.contains_key(&c.id));
+
+    // A decision referencing BOTH resolves them.
+    let mut both = decision(&kb, &b, DecisionAction::Confirm);
+    both.body = AssertionBody::Decision {
+        action: DecisionAction::Confirm,
+        targets: vec![b.id.clone(), c.id.clone()],
+        predecessor_heads: vec![],
+        exclusion: None,
+    };
+    store_claim(&kb, &both).unwrap();
+    let w = memory::Memory::load(&kb).unwrap();
+    assert!(!unresolved_successors(&w.k.assertions, day).iter().any(|g| g.contains(&b.id) && g.contains(&c.id)));
+    assert!(w.st.graph.edges.get(&b.id).is_some_and(|e| e.confirmed));
+    assert!(w.st.graph.edges.get(&c.id).is_some_and(|e| e.confirmed));
+    assert!(!w.st.graph.edges.contains_key(&base.id), "prior predecessor superseded after resolution");
+
+    // Undoing the resolution reverses it and restores the unresolved inactive state.
+    questions::undo_batch(&kb, &both.batch, common::t0() + common::secs(5)).unwrap();
+    let w = memory::Memory::load(&kb).unwrap();
+    assert!(unresolved_successors(&w.k.assertions, day).iter().any(|g| g.contains(&b.id) && g.contains(&c.id)));
+    assert!(!w.st.graph.edges.contains_key(&b.id) && !w.st.graph.edges.contains_key(&c.id));
+    assert!(w.st.graph.edges.contains_key(&base.id));
+}
+
+#[test]
+fn concurrent_decisions_and_sync_dependency_cycles_are_quarantined_deterministically() {
+    use pith_core::relationships::{active_assertions, quarantined_decisions, unresolved_successors};
+
+    let (_dir, kb) = common::setup();
+    format_two(&kb);
+    let day = common::t0().date_naive();
+    let note = common::add(&kb, "Context for related work items", common::t0());
+    let mut px = claim(&kb, &new_batch_id(), vec![source(&note, None)]);
+    px.body = AssertionBody::RelatedTo { from: item_id("a"), to: item_id("x") };
+    let mut py = claim(&kb, &new_batch_id(), vec![source(&note, None)]);
+    py.body = AssertionBody::RelatedTo { from: item_id("a"), to: item_id("y") };
+    let mut pz = claim(&kb, &new_batch_id(), vec![source(&note, None)]);
+    pz.body = AssertionBody::RelatedTo { from: item_id("a"), to: item_id("z") };
+    for a in [&px, &py, &pz] {
+        store_claim(&kb, a).unwrap();
+    }
+
+    // Concurrent contradictory decisions on px (Confirm vs Reject, no causal link).
+    let d_conf = decision(&kb, &px, DecisionAction::Confirm);
+    let mut d_rej = decision(&kb, &px, DecisionAction::Reject);
+    d_rej.at = d_conf.at + common::secs(5);
+    store_claim(&kb, &d_conf).unwrap();
+    store_claim(&kb, &d_rej).unwrap();
+    let w = memory::Memory::load(&kb).unwrap();
+    assert!(!w.st.graph.edges.get(&px.id).is_some_and(|e| e.confirmed),
+        "neither concurrent decision wins silently");
+    assert!(unresolved_successors(&w.k.assertions, day).iter().any(|g| g.contains(&d_conf.id) && g.contains(&d_rej.id)));
+
+    // New decision with predecessor_heads referencing BOTH resolves them by causal order (skewed clock).
+    let mut d3 = decision(&kb, &px, DecisionAction::Confirm);
+    d3.at = d_conf.at - common::secs(500); // timestamp older than both concurrent decisions
+    d3.body = AssertionBody::Decision {
+        action: DecisionAction::Confirm,
+        targets: vec![px.id.clone()],
+        predecessor_heads: vec![d_conf.id.clone(), d_rej.id.clone()],
+        exclusion: None,
+    };
+    store_claim(&kb, &d3).unwrap();
+    let w = memory::Memory::load(&kb).unwrap();
+    assert!(!unresolved_successors(&w.k.assertions, day).iter().any(|g| g.contains(&d_conf.id) || g.contains(&d_rej.id)));
+    assert!(w.st.graph.edges.get(&px.id).is_some_and(|e| e.confirmed), "causal predecessor decision wins over clock time");
+
+    // Sync-created cyclic decision dependencies across batches: store accepts, replay quarantines.
+    let mut cyc1 = decision(&kb, &py, DecisionAction::Confirm);
+    let mut cyc2 = decision(&kb, &py, DecisionAction::Confirm);
+    cyc2.batch = new_batch_id();
+    cyc1.body = AssertionBody::Decision {
+        action: DecisionAction::Confirm, targets: vec![py.id.clone()],
+        predecessor_heads: vec![cyc2.id.clone()], exclusion: None,
+    };
+    cyc2.body = AssertionBody::Decision {
+        action: DecisionAction::Confirm, targets: vec![py.id.clone()],
+        predecessor_heads: vec![cyc1.id.clone()], exclusion: None,
+    };
+    // Downstream decision that depends on cyclic cyc1 (must also be quarantined).
+    let mut downstream = decision(&kb, &pz, DecisionAction::Confirm);
+    downstream.body = AssertionBody::Decision {
+        action: DecisionAction::Confirm, targets: vec![pz.id.clone()],
+        predecessor_heads: vec![cyc1.id.clone()], exclusion: None,
+    };
+    // Unrelated independent decision (must NOT be quarantined).
+    let p_other = owner_relationship(&kb, AssertionBody::RelatedTo { from: item_id("b"), to: item_id("other") });
+    store_claim(&kb, &p_other).unwrap();
+    let indep = decision(&kb, &p_other, DecisionAction::Confirm);
+    store_claim(&kb, &indep).unwrap();
+
+    // Simulate sync delivery of cyclic and downstream decisions (shuffled order).
+    for a in [&downstream, &cyc2, &cyc1] {
+        simulate_synced_line(&kb, a);
+    }
+    for b in [&cyc2.batch, &downstream.batch, &cyc1.batch] {
+        simulate_synced_end_marker(&kb, b);
+    }
+
+    let w = memory::Memory::load(&kb).unwrap();
+    let qset = quarantined_decisions(&w.k.assertions, day);
+    assert!(qset.contains(&cyc1.id) && qset.contains(&cyc2.id) && qset.contains(&downstream.id));
+    assert!(!qset.contains(&indep.id));
+    assert!(!w.st.graph.edges.get(&py.id).is_some_and(|e| e.confirmed));
+    assert!(!w.st.graph.edges.get(&pz.id).is_some_and(|e| e.confirmed));
+    assert!(w.st.graph.edges.get(&p_other.id).is_some_and(|e| e.confirmed), "independent decision unaffected");
+    assert!(w.decision_conflicts().iter().any(|c| c.kind == pith_core::conflicts::DecisionConflictKind::DependencyCycle
+        && c.assertions.contains(&cyc1.id)));
+
+    // Reversing lines in memory.jsonl yields identical causal resolution and graph.
+    let expected_active: Vec<_> = active_assertions(&w.k.assertions, day).into_iter().map(|(a, c)| (a.id.clone(), c)).collect();
+    let expected_graph = w.st.graph.clone();
+    let raw = fs::read_to_string(log_path(&kb)).unwrap();
+    let mut lines: Vec<&str> = raw.lines().collect();
+    lines.reverse();
+    fs::write(log_path(&kb), format!("{}\n", lines.join("\n"))).unwrap();
+    let replay = memory::Memory::load(&kb).unwrap();
+    let got_active: Vec<_> = active_assertions(&replay.k.assertions, day).into_iter().map(|(a, c)| (a.id.clone(), c)).collect();
+    assert_eq!(got_active, expected_active);
+    assert_eq!(replay.st.graph, expected_graph);
+    assert_eq!(quarantined_decisions(&replay.k.assertions, day), qset);
+
+    // Shuffling the assertion slice itself also produces byte-identical active output.
+    let mut shuffled = replay.k.assertions.clone();
+    shuffled.reverse();
+    assert_eq!(active_assertions(&shuffled, day), expected_active.into_iter().map(|(id, c)| {
+        let a = shuffled.iter().find(|a| a.id == id).unwrap();
+        (a, c)
+    }).collect::<Vec<_>>());
+}
+
+#[test]
+fn retraction_invalidates_dependents_unless_independent_support_survives() {
+    let (dir, kb) = common::setup();
+    format_two(&kb);
+    let n1 = common::add(&kb, "First evidence note about vouchers", common::t0());
+    let n2 = common::add(&kb, "Second independent note on vouchers", common::t0() + common::secs(1));
+    let n3 = common::add(&kb, "Third corroborating note elsewhere", common::t0() + common::secs(2));
+    for n in [&n1, &n2, &n3] {
+        common::personal::file_note(&kb, &dir.path().join("retract-notes"), n, vec![json!({
+            "type": "note", "quote": n.text
+        })]);
+    }
+    let w = memory::Memory::load(&kb).unwrap();
+    let fact_on = |n: &Note| w.st.facts.values().find(|f| f.note == n.id).unwrap().clone();
+    let f1 = fact_on(&n1);
+    let f2 = fact_on(&n2);
+
+    let src = |n: &Note, fact: Option<&Fact>| AssertionSource {
+        note: n.id.clone(),
+        fact: fact.map(|f| f.id.clone()),
+        quote: fact.map_or_else(|| n.text.clone(), |f| f.quote.clone()),
+    };
+    let mut p1 = claim(&kb, &new_batch_id(), vec![src(&n1, Some(&f1))]);
+    p1.body = AssertionBody::PartOf { from: item_id("child-a"), to: item_id("par-a") };
+    let mut p2 = claim(&kb, &new_batch_id(), vec![src(&n1, Some(&f1)), src(&n2, Some(&f2))]);
+    p2.body = AssertionBody::PartOf { from: item_id("child-b"), to: item_id("par-b") };
+
+    let mut c1 = claim(&kb, &new_batch_id(), vec![src(&n1, None)]);
+    c1.body = AssertionBody::RelatedTo { from: item_id("ca"), to: item_id("cb") };
+    c1.depends_on = vec![p1.id.clone()];
+    let mut c2 = claim(&kb, &new_batch_id(), vec![src(&n1, None), src(&n3, None)]);
+    c2.body = AssertionBody::RelatedTo { from: item_id("cc"), to: item_id("cd") };
+    c2.depends_on = vec![p1.id.clone()];
+
+    let mut c3 = claim(&kb, &new_batch_id(), vec![src(&n2, None)]);
+    c3.body = AssertionBody::RelatedTo { from: item_id("ce"), to: item_id("cf") };
+    c3.depends_on = vec![p2.id.clone()];
+    let mut c4 = claim(&kb, &new_batch_id(), vec![src(&n2, None), src(&n3, None)]);
+    c4.body = AssertionBody::RelatedTo { from: item_id("cg"), to: item_id("ch") };
+    c4.depends_on = vec![p2.id.clone()];
+
+    for a in [&p1, &p2, &c1, &c2, &c3, &c4] {
+        store_claim(&kb, a).unwrap();
+    }
+    let is_active = |kb: &Kb, id: &pith_core::ids::AssertionId| {
+        let w = memory::Memory::load(kb).unwrap();
+        assert!(w.st.graph.edges.keys().count() > 0);
+        w.st.graph.edges.contains_key(id)
+    };
+    for a in [&p1, &p2, &c1, &c2, &c3, &c4] {
+        assert!(is_active(&kb, &a.id), "{} active initially", a.id);
+    }
+
+    // Retracting f1 invalidates p1 and its dependent c1; p2 and independent c2 survive.
+    let retract_b = questions::retract(&kb, &f1.id, common::t0() + common::secs(10)).unwrap();
+    assert!(!is_active(&kb, &p1.id), "p1 lost its only source fact");
+    assert!(!is_active(&kb, &c1.id), "c1 depends on p1 with only same-note support");
+    assert!(is_active(&kb, &p2.id), "p2 retains surviving independent note support");
+    assert!(is_active(&kb, &c2.id), "c2 retains surviving independent note support");
+
+    // Undoing the retraction restores f1 and revives p1 and c1.
+    questions::undo_batch(&kb, &retract_b, common::t0() + common::secs(11)).unwrap();
+    assert!(is_active(&kb, &p1.id) && is_active(&kb, &c1.id));
+
+    // Owner rejection of p2 also invalidates dependent-only claims, not independent ones.
+    let cur = memory::Memory::load(&kb).unwrap();
+    feedback::decide(&kb, &DecisionRequest {
+        expected_revision: cur.decision_revision(),
+        candidate_ids: vec![p2.id.clone()],
+        reject: vec![p2.id.clone()],
+        ..Default::default()
+    }, common::t0() + common::secs(12)).unwrap();
+    assert!(!is_active(&kb, &p2.id));
+    assert!(!is_active(&kb, &c3.id), "c3 only supported by rejected p2 evidence");
+    assert!(is_active(&kb, &c4.id), "c4 has independent note n3 support");
+}
+
+#[test]
+fn mixed_batches_undo_preserves_unrelated_corrections_and_facts() {
+    use pith_core::records::{Correction, CorrectionOp, CorrectionSource};
+
+    let (dir, kb) = common::setup();
+    format_two(&kb);
+    let file_one = |item: &str, due: &str| {
+        let note = common::add(&kb, &format!("{item} due note"), common::t0());
+        let b = new_batch_id();
+        let mut f = fact(&b, &note);
+        f.body = FactBody::Item {
+            op: ItemOp::Due, item: EntityId::new(item), to: None, to_status: None,
+            due: Some(When::Day(due.parse().unwrap())), project: None, text: None,
+        };
+        store::append_batch(&kb, &b, &[Record::Fact(f.clone())], &[],
+            &[filing(&b, &note, Outcome::Filed)], common::t0()).unwrap();
+        f
+    };
+    let f_keep = file_one("item/keep", "2026-12-20");
+    let f_touch = file_one("item/touch", "2026-12-21");
+
+    // Unrelated owner correction on f_keep in its own batch.
+    let keep_corr_b = new_batch_id();
+    store::append_batch(&kb, &keep_corr_b, &[Record::Correction(Correction {
+        id: new_fact_id(), batch: keep_corr_b.clone(), at: common::t0() + common::secs(1),
+        source: CorrectionSource::Owner, status: Status::Confirmed, resolves: None,
+        op: CorrectionOp::Replace {
+            fact: f_keep.id.clone(),
+            with: FactBody::Item {
+                op: ItemOp::Due, item: EntityId::new("item/keep"), to: None, to_status: None,
+                due: Some(When::Day("2026-12-25".parse().unwrap())), project: None, text: None,
+            },
+            when: None,
+        },
+    })], &[], &[], common::t0() + common::secs(1)).unwrap();
+
+    // Mixed batch: one Fact, one Correction on f_touch, and one non-decision PartOf assertion.
+    let note_mix = common::add(&kb, "New item done in mixed batch", common::t0() + common::secs(2));
+    let mix_b = new_batch_id();
+    let mut mix_fact = fact(&mix_b, &note_mix);
+    mix_fact.body = FactBody::Item {
+        op: ItemOp::Status, item: EntityId::new("item/new"), to: None, to_status: Some(ItemStatus::Done),
+        due: None, project: None, text: None,
+    };
+    let mix_corr = Correction {
+        id: new_fact_id(), batch: mix_b.clone(), at: common::t0() + common::secs(2),
+        source: CorrectionSource::Owner, status: Status::Confirmed, resolves: None,
+        op: CorrectionOp::Replace {
+            fact: f_touch.id.clone(),
+            with: FactBody::Item {
+                op: ItemOp::Due, item: EntityId::new("item/touch"), to: None, to_status: None,
+                due: Some(When::Day("2027-01-01".parse().unwrap())), project: None, text: None,
+            },
+            when: None,
+        },
+    };
+    let mut mix_edge = owner_relationship(&kb, AssertionBody::PartOf { from: item_id("child-m"), to: item_id("par-m") });
+    mix_edge.batch = mix_b.clone();
+    store::append_batch_with_assertions(
+        &kb, &mix_b,
+        &[Record::Fact(mix_fact.clone()), Record::Correction(mix_corr.clone())],
+        &[], &[], std::slice::from_ref(&mix_edge), common::t0() + common::secs(2),
+    ).unwrap();
+
+    let w = memory::Memory::load(&kb).unwrap();
+    assert!(w.st.facts.contains_key(&mix_fact.id));
+    assert!(w.st.graph.edges.contains_key(&mix_edge.id));
+    let listed = questions::list_batches(&w.k, &w.notes, &w.reg, &w.st);
+    let mix_summary = listed.iter().find(|b| b.batch == mix_b).unwrap();
+    assert!(mix_summary.can_undo && !mix_summary.undone);
+    assert!(mix_summary.facts.len() >= 3, "shows both legacy and assertion lines: {:?}", mix_summary.facts);
+
+    questions::undo_batch(&kb, &mix_b, common::t0() + common::secs(3)).unwrap();
+    let after = memory::Memory::load(&kb).unwrap();
+    assert!(!after.st.facts.contains_key(&mix_fact.id), "mixed batch fact retracted");
+    assert!(!after.st.graph.edges.contains_key(&mix_edge.id), "mixed batch assertion withdrawn");
+    assert_eq!(after.st.items[&EntityId::new("item/touch")].due, Some(When::Day("2026-12-21".parse().unwrap())),
+        "mixed batch's own correction undone");
+    assert!(after.st.facts.contains_key(&f_keep.id));
+    assert_eq!(after.st.items[&EntityId::new("item/keep")].due, Some(When::Day("2026-12-25".parse().unwrap())),
+        "unrelated correction in another batch preserved");
+    let listed = questions::list_batches(&after.k, &after.notes, &after.reg, &after.st);
+    let mix_summary = listed.iter().find(|b| b.batch == mix_b).unwrap();
+    assert!(mix_summary.undone && !mix_summary.can_undo);
+
+    // Calling undo on an already fully undone assertion batch refuses cleanly.
+    let (_d2, kb2) = common::setup();
+    format_two(&kb2);
+    let single = owner_relationship(&kb2, AssertionBody::PartOf { from: item_id("s"), to: item_id("p") });
+    store_claim(&kb2, &single).unwrap();
+    let u = questions::undo_batch(&kb2, &single.batch, common::t0() + common::secs(1)).unwrap();
+    assert!(questions::undo_batch(&kb2, &single.batch, common::t0() + common::secs(2)).is_err());
+    // Undoing the undo batch restores the single assertion (assertion-only round-trip).
+    questions::undo_batch(&kb2, &u, common::t0() + common::secs(3)).unwrap();
+    let restored = memory::Memory::load(&kb2).unwrap();
+    assert!(restored.st.graph.edges.contains_key(&single.id));
+    drop(dir);
+}
+
+#[test]
+fn identity_impact_preview_and_reversible_merge_match_history() {
+    let (dir, kb) = common::setup();
+    format_two(&kb);
+    let topup = EntityId::new("project/topup");
+    let seed_note = common::add(&kb, "Voucher Old and Voucher New in Topup", common::t0());
+    common::personal::file_note(&kb, &dir.path().join("merge-seed"), &seed_note, vec![
+        json!({"type":"item","op":"create","item":"Voucher Old","project":"Topup","quote":"Voucher Old","to_status":"open"}),
+        json!({"type":"item","op":"create","item":"Voucher New","project":"Topup","quote":"Voucher New"}),
+    ]);
+    let w = memory::Memory::load(&kb).unwrap();
+    let from = w.st.facts.values().find(|f| f.note == seed_note.id && f.quote == "Voucher Old")
+        .and_then(|f| match &f.body { FactBody::Item { item, .. } => Some(item.clone()), _ => None }).unwrap();
+    let into = w.st.facts.values().find(|f| f.note == seed_note.id && f.quote == "Voucher New")
+        .and_then(|f| match &f.body { FactBody::Item { item, .. } => Some(item.clone()), _ => None }).unwrap();
+
+    let mut e1 = owner_relationship(&kb, AssertionBody::PartOf { from: from.clone(), to: item_id("top-parent") });
+    e1.project = w.st.items[&from].project.clone();
+    store_claim(&kb, &e1).unwrap();
+    let mut e2 = owner_relationship(&kb, AssertionBody::PartOf { from: item_id("sub-child"), to: from.clone() });
+    e2.project = w.st.items[&from].project.clone();
+    store_claim(&kb, &e2).unwrap();
+
+    let before_w = memory::Memory::load(&kb).unwrap();
+    let before_snap = tree_snapshot(&kb.root);
+    let preview = before_w.identity_impact(&from, &into).unwrap();
+    assert_eq!(tree_snapshot(&kb.root), before_snap, "preview writes nothing");
+    assert!(preview.compatible && preview.reversible && !preview.cycle_risk, "{preview:?}");
+    assert!(preview.aliases_added.contains(&"Voucher Old".to_string()));
+    assert!(preview.affected_relationships.contains(&e1.id) && preview.affected_relationships.contains(&e2.id));
+    assert_eq!(preview.revision, before_w.decision_revision());
+
+    let batch = feedback::apply_identity_merge(&kb, &from, &into, &preview.revision, common::t0() + common::secs(10)).unwrap();
+    let merged = memory::Memory::load(&kb).unwrap();
+    assert!(merged.reg.all().all(|e| e.id != from), "source identity merged into target");
+    assert_eq!(merged.st.graph.edges[&e1.id].from, into);
+    assert_eq!(merged.st.graph.edges[&e2.id].to.as_ref(), Some(&into));
+
+    // Kind mismatch and stale revision are refused without writes.
+    let stale_err = feedback::apply_identity_merge(&kb, &from, &into, &preview.revision, common::t0() + common::secs(11)).unwrap_err();
+    assert!(stale_err.downcast_ref::<feedback::RefreshRequired>().is_some());
+    let real_project = merged.st.items[&into].project.clone().unwrap_or(topup);
+    let project_impact = merged.identity_impact(&real_project, &into).unwrap();
+    assert!(!project_impact.compatible);
+
+    // Undo restores endpoints and original registry entity.
+    questions::undo_batch(&kb, &batch, common::t0() + common::secs(12)).unwrap();
+    let restored = memory::Memory::load(&kb).unwrap();
+    assert!(restored.reg.all().any(|e| e.id == from), "source entity restored after undo");
+    assert_eq!(restored.st.graph, before_w.st.graph, "graph endpoints restored exactly");
+
+    // A merge that would create a parent cycle is flagged in preview and refused.
+    let eb = new_batch_id();
+    let cb_recs: Vec<_> = [(item_id("ca"), "ca"), (item_id("cb"), "cb"), (item_id("cc"), "cc")].into_iter()
+        .map(|(id, name)| pith_core::entities::EntityRecord {
+            batch: eb.clone(), at: common::t0(), status: Status::Confirmed,
+            op: pith_core::entities::EntityOp::Create {
+                id, kind: pith_core::entities::EntityKind::Item, name: name.into(),
+            },
+        }).collect();
+    store::append_batch(&kb, &eb, &[], &cb_recs, &[], common::t0()).unwrap();
+    let cyc_a = owner_relationship(&kb, AssertionBody::PartOf { from: item_id("ca"), to: item_id("cb") });
+    let cyc_b = owner_relationship(&kb, AssertionBody::PartOf { from: item_id("cc"), to: item_id("ca") });
+    store_claim(&kb, &cyc_a).unwrap();
+    store_claim(&kb, &cyc_b).unwrap();
+    let m = memory::Memory::load(&kb).unwrap();
+    let cyc_preview = m.identity_impact(&item_id("cb"), &item_id("cc")).unwrap();
+    assert!(cyc_preview.cycle_risk, "merging cb into cc creates self-cycle ca->cc: {cyc_preview:?}");
+    assert!(feedback::apply_identity_merge(&kb, &item_id("cb"), &item_id("cc"), &m.decision_revision(), common::t0() + common::secs(13)).is_err());
+}
+
+#[test]
+fn partial_rejection_shuffled_logs_and_incremental_replay_parity() {
+    let (f, _update, _feature) = topup_filed();
+    let kb = &f.kb;
+    let ui = f.sources["ui"].item.clone();
+
+    let oracle = |w: &memory::Memory| {
+        let mut qs: Vec<String> = questions::derive(&w.k, &w.reg, &w.st).into_iter().map(|q| format!("{}:{}:{}", q.id, q.prompt, q.facts.len())).collect();
+        qs.sort();
+        let mut items: Vec<_> = w.st.items.iter().map(|(id, s)| (
+            id.clone(), s.status.clone(), s.since, s.due.clone(), s.project.clone(), s.confirmed,
+        )).collect();
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+        let day = pith_core::relationships::projection_day(&w.k);
+        let mut active: Vec<_> = pith_core::relationships::active_assertions(&w.k.assertions, day)
+            .into_iter().map(|(a, c)| (a.id.clone(), c)).collect();
+        active.sort_by(|a, b| a.0.cmp(&b.0));
+        (
+            w.st.graph.clone(),
+            w.st.facts.keys().cloned().collect::<Vec<_>>(),
+            items,
+            qs,
+            active,
+            pith_core::relationships::unresolved_successors(&w.k.assertions, day),
+            pith_core::relationships::quarantined_decisions(&w.k.assertions, day),
+        )
+    };
+
+    let check_parity = |kb: &Kb, label: &str| {
+        let shared = memory::Memory::load(kb).unwrap();
+        let notes = inbox::read_all(kb).unwrap();
+        let full = memory::Memory::from_parts(notes, store::load(kb).unwrap());
+        assert_eq!(oracle(&shared), oracle(&full), "incremental vs full replay parity after {label}");
+        assert_eq!(shared.st.graph, full.st.graph);
+    };
+
+    check_parity(kb, "initial");
+    let w = memory::Memory::load(kb).unwrap();
+    let q = only_link_question(&w);
+    let subset_b = questions::answer(kb, &q, &AnswerOption::LinkSubset(vec![ui.clone()]), case_time(100)).unwrap();
+    check_parity(kb, "partial confirm/reject");
+
+    questions::undo_batch(kb, &subset_b, case_time(101)).unwrap();
+    check_parity(kb, "undo partial");
+
+    let w = memory::Memory::load(kb).unwrap();
+    let q = only_link_question(&w);
+    questions::answer(kb, &q, &AnswerOption::LinkNeither, case_time(102)).unwrap();
+    check_parity(kb, "reject all");
+
+    // New independent support for sort only -> partial resolution across time.
+    let support_text = "Voucher sorting is part of Topup voucher feature";
+    let support_note = common::add(kb, support_text, case_time(103));
+    common::personal::file_note(kb, &f.dir.path().join("replay-support"), &support_note, vec![json!({
+        "type": "note", "quote": support_text
+    })]);
+    check_parity(kb, "new independent support");
+    let w = memory::Memory::load(kb).unwrap();
+    if let Some(q) = link_questions(&w).into_iter().next() {
+        questions::answer(kb, &q, &AnswerOption::LinkBoth, case_time(104)).unwrap();
+        check_parity(kb, "confirm re-suggested subset");
+    }
+
+    // Edit chain + undo to exercise `replaces` and reversals in replay parity.
+    let n_edit = common::add(kb, "Alpha links to beta or gamma", case_time(105));
+    let mut rel = claim(kb, &new_batch_id(), vec![source(&n_edit, None)]);
+    rel.body = AssertionBody::RelatedTo { from: item_id("alpha"), to: item_id("beta") };
+    store_claim(kb, &rel).unwrap();
+    check_parity(kb, "add related claim");
+    let rev = memory::Memory::load(kb).unwrap().decision_revision();
+    let edit_b = feedback::edit(kb, &EditRequest {
+        expected_revision: rev, target: rel.id.clone(),
+        body: AssertionBody::RelatedTo { from: item_id("alpha"), to: item_id("gamma") },
+        sources: None,
+    }, case_time(106)).unwrap();
+    check_parity(kb, "edit replaces prior");
+    questions::undo_batch(kb, &edit_b, case_time(107)).unwrap();
+    check_parity(kb, "undo edit");
+    questions::undo_batch(kb, &edit_b, case_time(108)).unwrap_err();
+
+    filer::rebuild(kb).unwrap();
+    check_parity(kb, "rebuild");
+    let baseline_w = memory::Memory::load(kb).unwrap();
+    let baseline = oracle(&baseline_w);
+
+    // Shuffling memory.jsonl and month record lines must not change derived state.
+    let mem_raw = fs::read_to_string(log_path(kb)).unwrap();
+    let mem_lines: Vec<String> = mem_raw.lines().map(str::to_owned).collect();
+    let month_dir = kb.facts_dir().to_path_buf();
+    let mut month_files = Vec::new();
+    for entry in fs::read_dir(&month_dir).unwrap() {
+        let p = entry.unwrap().path();
+        if p.extension().is_some_and(|ext| ext == "jsonl") && p.file_name().unwrap().to_string_lossy().len() == 13 {
+            let raw = fs::read_to_string(&p).unwrap();
+            month_files.push((p, raw.lines().map(str::to_owned).collect::<Vec<_>>()));
+        }
+    }
+    assert!(!mem_lines.is_empty() && !month_files.is_empty());
+
+    let mut seed: u64 = 42;
+    let mut shuffle = |v: &mut Vec<String>| {
+        for i in (1..v.len()).rev() {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let j = (seed >> 32) as usize % (i + 1);
+            v.swap(i, j);
+        }
+    };
+    for round in 0..3 {
+        let mut ml = mem_lines.clone();
+        shuffle(&mut ml);
+        fs::write(log_path(kb), format!("{}\n", ml.join("\n"))).unwrap();
+        for (p, orig) in &month_files {
+            let mut l = orig.clone();
+            shuffle(&mut l);
+            fs::write(p, format!("{}\n", l.join("\n"))).unwrap();
+        }
+        let shuffled_w = memory::Memory::load(kb).unwrap();
+        assert_eq!(oracle(&shuffled_w), baseline, "shuffled log round {round} matches baseline oracle");
+        let full = memory::Memory::from_parts(inbox::read_all(kb).unwrap(), store::load(kb).unwrap());
+        assert_eq!(oracle(&full), baseline, "shuffled full replay round {round} matches");
+    }
+
+    // Scoped exclusions carry no evidence suffix on the settled proposal records.
+    for a in &baseline_w.k.assertions {
+        if let AssertionBody::Decision { exclusion: Some(scope), .. } = &a.body {
+            let wire = serde_json::to_value(scope).unwrap();
+            assert_eq!(wire.as_object().unwrap().len(), 4);
+        }
+    }
+}
+
+#[test]
+fn grouping_by_source_context_skewed_reversal_and_preview_filters() {
+    use pith_core::relationships::active_assertions;
+
+    let (_dir, kb) = common::setup();
+    format_two(&kb);
+    let day = common::t0().date_naive();
+    let n_a = common::add(&kb, "Source decision alpha for ui link", common::t0());
+    let n_b = common::add(&kb, "Source decision beta for sort link", common::t0() + common::secs(1));
+
+    let mut a1 = claim(&kb, &new_batch_id(), vec![source(&n_a, None)]);
+    a1.body = AssertionBody::PartOf { from: item_id("ui"), to: item_id("feat") };
+    let mut a2 = claim(&kb, &new_batch_id(), vec![source(&n_a, None)]);
+    a2.body = AssertionBody::PartOf { from: item_id("sort"), to: item_id("feat") };
+    let mut a3 = claim(&kb, &new_batch_id(), vec![source(&n_b, None)]);
+    a3.body = AssertionBody::PartOf { from: item_id("api"), to: item_id("feat") };
+    for a in [&a1, &a2, &a3] {
+        store_claim(&kb, a).unwrap();
+    }
+    let w = memory::Memory::load(&kb).unwrap();
+    let qs: Vec<_> = questions::derive(&w.k, &w.reg, &w.st).into_iter().filter(|q| q.link.is_some()).collect();
+    assert_eq!(qs.len(), 2, "grouped by parent and source decision context: {qs:?}");
+    let group_a = qs.iter().find(|q| q.link.as_ref().unwrap().candidate_ids.contains(&a1.id)).unwrap();
+    assert_eq!(group_a.link.as_ref().unwrap().candidate_ids.len(), 2, "same source decision grouped");
+    let group_b = qs.iter().find(|q| q.link.as_ref().unwrap().candidate_ids.contains(&a3.id)).unwrap();
+    assert_ne!(group_a.id, group_b.id);
+
+    // Memory listing and preview filters for 2.6.
+    let entries = w.memory_entries(&feedback::MemoryFilter {
+        kind: Some("hierarchy".into()),
+        confirmed: Some(false),
+        search: Some("part of".into()),
+        ..Default::default()
+    });
+    assert_eq!(entries.len(), 3);
+    let scoped_entries = w.memory_entries(&feedback::MemoryFilter {
+        project: Some(EntityId::new("project/topup")),
+        kind: Some("hierarchy".into()),
+        ..Default::default()
+    });
+    assert_eq!(scoped_entries.len(), 3);
+    assert!(w.memory_entries(&feedback::MemoryFilter {
+        project: Some(EntityId::new("project/gift")),
+        kind: Some("hierarchy".into()),
+        ..Default::default()
+    }).is_empty());
+
+    let preview = w.decision_preview(&[a2.id.clone(), a1.id.clone()]).unwrap();
+    assert_eq!(preview.candidate_ids, {
+        let mut v = vec![a1.id.clone(), a2.id.clone()];
+        v.sort();
+        v
+    });
+    assert_eq!(preview.revision, w.decision_revision());
+    assert!(preview.offer_exclusion);
+
+    // Skewed clock reversal: Reverse timestamp earlier than original decision still reverses it.
+    let d_conf = decision(&kb, &a1, DecisionAction::Confirm);
+    store_claim(&kb, &d_conf).unwrap();
+    let mut d_undo = decision(&kb, &d_conf, DecisionAction::Reverse);
+    d_undo.at = d_conf.at - chrono::Duration::days(30); // timestamp far in the past
+    store_claim(&kb, &d_undo).unwrap();
+    let w = memory::Memory::load(&kb).unwrap();
+    assert!(!active_assertions(&w.k.assertions, day).iter().any(|(a, c)| a.id == a1.id && *c),
+        "reversal resolves by causal dependency, not wall-clock timestamp");
+    assert!(group_b.link.as_ref().is_some_and(|l| l.candidates.iter().all(|c| c.child == item_id("api"))));
+}
+
+#[test]
+fn later_confirm_after_reject_exclusion_governs_its_scope() {
+    let (f, _update, feature) = topup_filed();
+    let w = memory::Memory::load(&f.kb).unwrap();
+    let ui = f.sources["ui"].item.clone();
+    let topup = EntityId::new("project/topup");
+    let q = only_link_question(&w);
+    let p_ui = q.link.as_ref().unwrap().candidates.iter().find(|c| c.child == ui).unwrap().assertion.clone();
+
+    // Reject with exclusion on ui link.
+    let cur = memory::Memory::load(&f.kb).unwrap();
+    feedback::decide(&f.kb, &DecisionRequest {
+        expected_revision: cur.decision_revision(),
+        candidate_ids: vec![p_ui.clone()],
+        reject: vec![p_ui.clone()],
+        exclude: true,
+        ..Default::default()
+    }, case_time(120)).unwrap();
+    assert!(!pith_core::relationships::active_exclusions(&memory::Memory::load(&f.kb).unwrap().k.assertions, case_time(120).date_naive()).is_empty());
+
+    // Owner later explicitly confirms that link on the same proposal: Confirm governs over the old exclusion.
+    let cur = memory::Memory::load(&f.kb).unwrap();
+    feedback::decide(&f.kb, &DecisionRequest {
+        expected_revision: cur.decision_revision(),
+        candidate_ids: vec![p_ui.clone()],
+        confirm: vec![p_ui.clone()],
+        ..Default::default()
+    }, case_time(121)).unwrap();
+    let after = memory::Memory::load(&f.kb).unwrap();
+    assert_eq!(after.st.graph.parents(&ui, Some(&topup)).cloned().collect::<Vec<_>>(), [feature]);
 }
