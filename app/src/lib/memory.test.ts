@@ -52,12 +52,18 @@ function installBackend() {
     reason: null, project: "project/topup", confirmed: false, active: true, origin: "inference",
     basis: "proposal", excerpts: [source], at: "2026-12-01T10:00:00+07:00", affected: ["item/a_ui"], offer_exclusion: true,
   }
+  const inferred = {
+    ...entry, key: "entity:item/feature", kind: "entity", assertion: null, batch: null,
+    belief: "Inferred item Topup voucher feature", affected: ["item/feature"], offer_exclusion: false,
+  }
+  let showInferred = false
+  let remembered = true
   const entities = {
     people: [], items: [{ id: "item/a_ui", name: "Voucher UI", kind: "item" }],
     projects: [{ id: "project/topup", name: "Topup", kind: "project" }],
   }
   Object.assign(window, {
-    __memoryTest: { writes, attempts, filters, stale: () => { version++ } },
+    __memoryTest: { writes, attempts, filters, stale: () => { version++ }, infer: () => { showInferred = true } },
     __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
     __TAURI_INTERNALS__: {
       metadata: { currentWindow: { label: "main" } },
@@ -88,14 +94,26 @@ function installBackend() {
           case "memory_list": {
             const filter = args.filter as unknown as { project?: string; kind?: string; search?: string; confirmed?: boolean }
             filters.push(args.filter as unknown as Record<string, string>)
-            const visible = (!filter.project || filter.project === entry.project) && (!filter.kind || filter.kind === entry.kind)
-              && (filter.confirmed === undefined || filter.confirmed === entry.confirmed)
-              && (!filter.search || entry.belief.toLowerCase().includes(filter.search.toLowerCase()))
-            return { entries: visible ? [entry] : [], entities, undoable: [], writable: true }
+            const entries = [...(remembered ? [entry] : []), ...(showInferred ? [inferred] : [])].filter(row =>
+              (!filter.project || filter.project === row.project) && (!filter.kind || filter.kind === row.kind)
+              && (filter.confirmed === undefined || filter.confirmed === row.confirmed)
+              && (!filter.search || row.belief.toLowerCase().includes(filter.search.toLowerCase())))
+            return { entries, entities, undoable: [], writable: true }
           }
           case "memory_preview":
             return { revision: `${version}`, candidate_ids: ["a_ui"], candidates: [entry], offer_exclusion: true,
               body: { kind: "part_of", from: "item/a_ui", to: "item/feature" } }
+          case "memory_registry_preview":
+            return { revision: `${version}`, entry: inferred, actions: ["confirm", "reject"] }
+          case "memory_decide": {
+            writes.push([command, args.write])
+            const write = args.write as unknown as { action: string }
+            if (write.action === "registry") showInferred = false
+            else remembered = false
+            version++
+            emit()
+            return { batch: "b_memory" }
+          }
           case "batches_list":
             return [{ batch: "b_save", at: entry.at, facts: ["Confirm Voucher UI; reject Voucher sorting"],
               notes: [], undone: open, can_undo: !open }]
@@ -282,9 +300,51 @@ describe.skipIf(!chrome)("owner workflow in Chromium", () => {
     await key("Enter")
     await waitFor(`document.querySelector('dialog[open]')?.innerText.includes('Source notes and Git history are retained')`)
     await key("Tab")
+    await key("Tab")
     await key("Enter")
     await waitFor(`!document.querySelector('dialog[open]')`)
     expect(await evaluate(`window.__memoryTest.writes.length`)).toBe(writeCount)
     expect(await evaluate(`window.__memoryTest.attempts.length`)).toBe(attemptCount)
+  }, 15_000)
+
+  test("Forget offers a scoped exclusion; Memory reviews an inferred entity directly", async () => {
+    await evaluate(`window.__memoryTest.infer(); location.hash = '#changes'`)
+    await waitFor(`!!document.querySelector('a[href="#changes"][aria-current="page"]')`)
+    await evaluate(`location.hash = '#memory'`)
+    await waitFor(`document.querySelectorAll('main.memory article').length === 2`)
+    const show = async (label: string) => {
+      await evaluate(`Array.from(document.querySelectorAll('main.memory article button'))
+        .find(b => b.textContent.trim() === ${JSON.stringify(label)}).focus()`)
+      await key("Enter")
+      await waitFor(`document.querySelector('dialog[open] h2')?.textContent.trim() === '${label} memory'`)
+    }
+
+    await show("Forget")
+    expect(await evaluate(`document.querySelector('dialog[open] input[type=checkbox]').checked`)).toBe(false)
+    await key("Tab")
+    await key(" ", "Space")
+    await key("Tab")
+    await key("Tab")
+    await key("Enter")
+    await waitFor(`document.querySelector('main.memory')?.innerText.includes('Saved: Forget')`)
+    expect(await evaluate(`JSON.parse(JSON.stringify(window.__memoryTest.writes.at(-1)[1]))`)).toMatchObject({
+      action: "decide", request: { forget: ["a_ui"], exclude: true },
+    })
+
+    await show("Reject")
+    const attempted = await evaluate(`window.__memoryTest.attempts.length`)
+    await key("Escape")
+    await waitFor(`!document.querySelector('dialog[open]') && document.activeElement.textContent.trim() === 'Reject'`)
+    expect(await evaluate(`window.__memoryTest.attempts.length`)).toBe(attempted)
+
+    await show("Confirm")
+    expect(await evaluate(`document.querySelector('dialog[open]').innerText`)).toContain("without merging")
+    await key("Tab")
+    await key("Tab")
+    await key("Enter")
+    await waitFor(`document.querySelector('main.memory')?.innerText.includes('Saved: Confirm')`)
+    expect(await evaluate(`window.__memoryTest.writes.at(-1)[1]`)).toMatchObject({
+      action: "registry", key: "entity:item/feature", decision: "confirm",
+    })
   }, 15_000)
 })

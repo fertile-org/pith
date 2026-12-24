@@ -171,8 +171,14 @@ pub enum CorrectionOp {
     ConfirmEntity { entity: EntityId },
     /// Remove an entity: it no longer exists in the registry.
     RetractEntity { entity: EntityId },
-    /// Remove one alias from an entity.
-    RetractAlias { entity: EntityId, alias: String },
+    /// Remove one alias from an entity. Older readers still apply the retraction
+    /// and ignore the optional exclusion flag.
+    RetractAlias {
+        entity: EntityId,
+        alias: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        exclude: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,7 +1,8 @@
 //! Scoped relationships derived from effective memory history.
 
 use crate::assertions::{
-    Assertion, AssertionBody, AssertionOrigin, DecisionAction, EdgeKind, ScopeExclusion,
+    Assertion, AssertionBody, AssertionOrigin, BeliefExclusion, BeliefKey, DecisionAction,
+    EdgeKind, MemoryExclusion, ScopeExclusion,
 };
 use crate::conflicts::contradictory_actions;
 use crate::entities::Registry;
@@ -59,10 +60,13 @@ impl Graph {
     ) -> Self {
         let mut graph = Self::default();
         let assertions: BTreeSet<_> = k.assertions.iter().map(|a| &a.id).collect();
-        let exclusions = active_exclusions(&k.assertions, day);
+        let replay = decision_replay(&k.assertions, day);
         for (a, confirmed) in active_assertions_for_reg(k, reg, day) {
             use AssertionBody::*;
             let project = a.project.as_ref().map(|id| reg.canon(id));
+            if project.as_ref().is_some_and(|id| reg.is_retracted(id)) {
+                continue;
+            }
             let (kind, from, to, reason) = match &a.body {
                 PartOf { from, to } => (EdgeKind::PartOf, from, Some(to), None),
                 RelatedTo { from, to } => (EdgeKind::RelatedTo, from, Some(to), None),
@@ -88,6 +92,9 @@ impl Graph {
                 _ => continue,
             };
             let (mut from, mut to) = (reg.canon(from), to.map(|id| reg.canon(id)));
+            if reg.is_retracted(&from) || to.as_ref().is_some_and(|id| reg.is_retracted(id)) {
+                continue;
+            }
             if kind == EdgeKind::RelatedTo {
                 if let Some(to) = to.as_mut().filter(|to| **to < from) {
                     std::mem::swap(&mut from, to);
@@ -108,7 +115,10 @@ impl Graph {
             let project = project.or_else(|| {
                 (scopes.len() == 1).then(|| (*scopes.first().expect("one project")).clone())
             });
-            if is_excluded(&exclusions, reg, project.as_ref(), kind, &from, to.as_ref()) {
+            if project.as_ref().is_some_and(|id| reg.is_retracted(id))
+                || is_excluded(&replay.exclusions, reg, project.as_ref(), kind, &from, to.as_ref())
+                || replay.belief_exclusions.iter().any(|scope| scope.matches(&a.body, project.as_ref(), Some(reg)))
+            {
                 continue;
             }
             graph.edges.insert(
@@ -278,6 +288,7 @@ pub(crate) struct DecisionReplay {
     pub contested_targets: BTreeSet<AssertionId>,
     /// Active scope exclusions from applied decisions.
     pub exclusions: Vec<ScopeExclusion>,
+    pub belief_exclusions: Vec<BeliefExclusion>,
 }
 
 pub(crate) fn retracted_fact_ids(records: &[Record]) -> BTreeSet<FactId> {
@@ -528,12 +539,91 @@ pub(crate) fn decision_replay(assertions: &[Assertion], day: NaiveDate) -> Decis
         let still_governs = targets
             .iter()
             .any(|t| replay.actions.get(t) == Some(action));
-        if still_governs && !replay.exclusions.contains(scope) {
-            replay.exclusions.push(scope.clone());
+        if still_governs {
+            match scope {
+                MemoryExclusion::Edge(scope) if !replay.exclusions.contains(scope) =>
+                    replay.exclusions.push(scope.clone()),
+                MemoryExclusion::Belief(scope) if !replay.belief_exclusions.contains(scope) =>
+                    replay.belief_exclusions.push(scope.clone()),
+                _ => {}
+            }
         }
     }
     replay.exclusions.sort_by_key(scope_key);
     replay
+}
+
+impl BeliefExclusion {
+    pub(crate) fn for_body(body: &AssertionBody, project: Option<EntityId>) -> Option<Self> {
+        let belief = match body {
+            AssertionBody::Alias { subject, value } => BeliefKey::Alias { subject: subject.clone(), value: value.clone() },
+            AssertionBody::Subtype { subject, value } => BeliefKey::Subtype { subject: subject.clone(), value: value.clone() },
+            AssertionBody::Preference { subject, value } => BeliefKey::Preference { subject: subject.clone(), value: value.clone() },
+            AssertionBody::Supersedes { from, to } => BeliefKey::Supersedes { from: from.clone(), to: to.clone() },
+            AssertionBody::PartOf { from, to } | AssertionBody::RelatedTo { from, to }
+            | AssertionBody::DependsOn { from, to } => BeliefKey::Relationship {
+                edge: match body {
+                    AssertionBody::PartOf { .. } => EdgeKind::PartOf,
+                    AssertionBody::RelatedTo { .. } => EdgeKind::RelatedTo,
+                    _ => EdgeKind::DependsOn,
+                },
+                from: from.clone(), to: Some(to.clone()), reason: None,
+            },
+            AssertionBody::BlockedBy { from, to, reason } => BeliefKey::Relationship {
+                edge: EdgeKind::BlockedBy, from: from.clone(), to: to.clone(),
+                reason: if to.is_none() { reason.clone() } else { None },
+            },
+            _ => return None,
+        };
+        Some(Self { project, belief })
+    }
+
+    fn canonical(&self, reg: Option<&Registry>) -> Self {
+        let canon = |id: &EntityId| reg.map_or_else(|| id.clone(), |r| r.canon(id));
+        let value_key = |value: &str| crate::text::fold(value.trim());
+        use BeliefKey::*;
+        let belief = match &self.belief {
+            Alias { subject, value } => Alias { subject: canon(subject), value: value_key(value) },
+            Subtype { subject, value } => Subtype { subject: canon(subject), value: value_key(value) },
+            Preference { subject, value } => Preference { subject: canon(subject), value: value_key(value) },
+            Relationship { edge, from, to, reason } => {
+                let (mut from, mut to) = (canon(from), to.as_ref().map(canon));
+                if *edge == EdgeKind::RelatedTo {
+                    if let Some(to) = to.as_mut().filter(|to| **to < from) {
+                        std::mem::swap(&mut from, to);
+                    }
+                }
+                Relationship { edge: *edge, from, to, reason: reason.as_deref().map(value_key) }
+            }
+            other => other.clone(),
+        };
+        Self { project: self.project.as_ref().map(canon), belief }
+    }
+
+    pub(crate) fn matches(&self, body: &AssertionBody, project: Option<&EntityId>, reg: Option<&Registry>) -> bool {
+        Self::for_body(body, project.cloned())
+            .is_some_and(|other| self.canonical(reg) == other.canonical(reg))
+    }
+}
+
+pub(crate) fn registry_alias_exclusions(records: &[Record]) -> Vec<(Correction, BeliefExclusion)> {
+    if !records.iter().any(|r| matches!(r, Record::Correction(c)
+        if matches!(c.op, CorrectionOp::RetractAlias { exclude: true, .. }))) {
+        return vec![];
+    }
+    let corrections: Vec<_> = records.iter().filter_map(|r| match r {
+        Record::Correction(c) => Some(c.clone()),
+        _ => None,
+    }).collect();
+    effective_corrections(&corrections).into_iter().filter_map(|c| {
+        let CorrectionOp::RetractAlias { entity, alias, exclude: true } = &c.op else { return None };
+        let scope = BeliefExclusion {
+            project: None,
+            belief: BeliefKey::Alias { subject: entity.clone(), value: alias.clone() },
+        };
+        (c.source == crate::records::CorrectionSource::Owner && c.status == Status::Confirmed)
+            .then_some((c, scope))
+    }).collect()
 }
 
 fn reaches_replaces(
@@ -589,6 +679,7 @@ fn active_assertions_inner<'a>(
     day: NaiveDate,
     retracted_facts: &BTreeSet<FactId>,
     reg: Option<&Registry>,
+    registry_exclusions: &[(Correction, BeliefExclusion)],
 ) -> (Vec<(&'a Assertion, bool)>, DecisionReplay) {
     let mut replay = decision_replay(assertions, day);
     let by_id: BTreeMap<&AssertionId, &Assertion> =
@@ -599,6 +690,17 @@ fn active_assertions_inner<'a>(
         if !within_interval(a, day)
             || matches!(a.body, AssertionBody::Decision { .. })
             || replay.contested_targets.contains(&a.id)
+            || reg.is_some_and(|reg| match &a.body {
+                AssertionBody::Alias { subject, .. } | AssertionBody::Subtype { subject, .. }
+                | AssertionBody::Preference { subject, .. } => reg.is_retracted(subject),
+                _ => false,
+            })
+            || replay.belief_exclusions.iter()
+                .filter(|scope| !matches!(scope.belief, BeliefKey::Relationship { .. }))
+                .any(|scope| scope.matches(&a.body, a.project.as_ref(), reg))
+            // Registry aliases have no project scope, so their exclusions
+            // also cover scoped assertion aliases for the same identity.
+            || registry_exclusions.iter().any(|(_, scope)| scope.matches(&a.body, None, reg))
         {
             continue;
         }
@@ -755,25 +857,12 @@ fn decision_references(a: &Assertion, id: &AssertionId) -> bool {
     targets.contains(id) || predecessor_heads.contains(id) || a.replaces.contains(id)
 }
 
-pub(crate) fn active_assertions_with<'a>(
-    assertions: &'a [Assertion],
-    day: NaiveDate,
-    retracted_facts: &BTreeSet<FactId>,
-    reg: Option<&Registry>,
-) -> Vec<(&'a Assertion, bool)> {
-    active_assertions_inner(assertions, day, retracted_facts, reg).0
-}
-
-pub(crate) fn active_assertions_for(k: &Knowledge, day: NaiveDate) -> Vec<(&Assertion, bool)> {
-    active_assertions_with(&k.assertions, day, &retracted_fact_ids(&k.records), None)
-}
-
 pub(crate) fn active_assertions_for_reg<'a>(
     k: &'a Knowledge,
     reg: &Registry,
     day: NaiveDate,
 ) -> Vec<(&'a Assertion, bool)> {
-    active_assertions_with(&k.assertions, day, &retracted_fact_ids(&k.records), Some(reg))
+    active_assertions_inner(&k.assertions, day, &retracted_fact_ids(&k.records), Some(reg), &registry_alias_exclusions(&k.records)).0
 }
 
 /// Select claims after applying active owner decisions in causal order.
@@ -781,7 +870,7 @@ pub fn active_assertions(
     assertions: &[Assertion],
     day: NaiveDate,
 ) -> Vec<(&Assertion, bool)> {
-    active_assertions_inner(assertions, day, &BTreeSet::new(), None).0
+    active_assertions_inner(assertions, day, &BTreeSet::new(), None, &[]).0
 }
 
 /// Exclusions from decisions still active on `day`. Withdrawn exclusions drop out.
@@ -794,7 +883,7 @@ pub fn unresolved_successors(
     assertions: &[Assertion],
     day: NaiveDate,
 ) -> Vec<BTreeSet<AssertionId>> {
-    active_assertions_inner(assertions, day, &BTreeSet::new(), None).1.unresolved
+    active_assertions_inner(assertions, day, &BTreeSet::new(), None, &[]).1.unresolved
 }
 
 /// Synced decisions quarantined because of dependency cycles (and their dependents).

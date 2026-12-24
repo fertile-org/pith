@@ -139,8 +139,9 @@ impl Memory {
     }
 
     pub fn approved_preferences(&self) -> Vec<&crate::assertions::Assertion> {
-        crate::feedback::approved_preferences(
+        crate::feedback::approved_preferences_with_registry(
             &self.k,
+            &self.reg,
             crate::relationships::projection_day(&self.k),
         )
     }

@@ -83,6 +83,47 @@ pub struct ScopeExclusion {
     pub to: EntityId,
 }
 
+/// Keep the original edge wire shape; other claims have an exact, typed key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum MemoryExclusion {
+    Edge(ScopeExclusion),
+    Belief(BeliefExclusion),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BeliefExclusion {
+    pub project: Option<EntityId>,
+    pub belief: BeliefKey,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BeliefKey {
+    Alias { subject: EntityId, value: String },
+    Subtype { subject: EntityId, value: String },
+    Preference { subject: EntityId, value: String },
+    Relationship { edge: EdgeKind, from: EntityId, to: Option<EntityId>, reason: Option<String> },
+    Supersedes { from: AssertionId, to: AssertionId },
+}
+
+impl MemoryExclusion {
+    fn valid(&self) -> bool {
+        match self {
+            Self::Edge(scope) => is_project(&scope.project) && is_entity(&scope.from) && is_entity(&scope.to),
+            Self::Belief(scope) => scope.project.as_ref().is_none_or(is_project) && match &scope.belief {
+                BeliefKey::Alias { subject, value } | BeliefKey::Subtype { subject, value }
+                | BeliefKey::Preference { subject, value } => is_entity(subject) && !value.trim().is_empty(),
+                BeliefKey::Relationship { edge, from, to, reason } => is_entity(from)
+                    && (to.as_ref().is_some_and(is_entity) || (*edge == EdgeKind::BlockedBy
+                        && to.is_none() && reason.as_ref().is_some_and(|s| !s.trim().is_empty()))),
+                BeliefKey::Supersedes { from, to } => is_assertion_id(from) && is_assertion_id(to),
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AssertionBody {
@@ -134,7 +175,7 @@ pub enum AssertionBody {
         #[serde(default)]
         predecessor_heads: Vec<AssertionId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        exclusion: Option<ScopeExclusion>,
+        exclusion: Option<MemoryExclusion>,
     },
 }
 
@@ -261,6 +302,7 @@ impl Assertion {
             | Subtype { subject, value }
             | Preference { subject, value } => is_entity(subject) && !value.trim().is_empty(),
             Decision {
+                action,
                 targets,
                 predecessor_heads,
                 exclusion,
@@ -273,7 +315,7 @@ impl Assertion {
                 !targets.is_empty()
                     && targets.iter().chain(predecessor_heads).all(is_assertion_id)
                     && exclusion.as_ref().is_none_or(|scope| {
-                        is_project(&scope.project) && is_entity(&scope.from) && is_entity(&scope.to)
+                        matches!(action, DecisionAction::Reject | DecisionAction::Forget) && scope.valid()
                     })
             }
         };
@@ -355,6 +397,8 @@ mod tests {
             json!({"kind":"preference","subject":"project/topup","value":"Task names in English"}),
             json!({"kind":"decision","action":"reject","targets":["a_ui"],"predecessor_heads":["a_previous"],
                    "exclusion":{"project":"project/topup","kind":"part_of","from":"item/ui","to":"item/voucher"}}),
+            json!({"kind":"decision","action":"forget","targets":["a_ui"],"predecessor_heads":[],
+                   "exclusion":{"project":null,"belief":{"kind":"alias","subject":"item/ui","value":"Voucher UI"}}}),
             json!({"kind":"decision","action":"reverse","targets":["a_previous"],"predecessor_heads":["a_previous"]}),
         ];
         for body in bodies {

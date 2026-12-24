@@ -138,6 +138,7 @@ enum MemoryWrite {
     Decide { request: DecisionRequest },
     Edit { request: EditRequest },
     Merge { request: MergeRequest },
+    Registry { key: String, revision: String, decision: feedback::RegistryAction },
 }
 
 #[derive(Serialize)]
@@ -771,6 +772,15 @@ async fn memory_identity_preview(
 }
 
 #[tauri::command]
+async fn memory_registry_preview(state: State<'_, AppState>, key: String) -> Result<feedback::RegistryPreview, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        let m = Memory::shared(&kb)?;
+        feedback::registry_preview(&m, &key)
+    }).await
+}
+
+#[tauri::command]
 async fn memory_decide(app: AppHandle, state: State<'_, AppState>, write: MemoryWrite) -> Result<BatchOut, String> {
     let kb = open_kb(&state)?;
     save_batch(app, &state, move || {
@@ -779,6 +789,7 @@ async fn memory_decide(app: AppHandle, state: State<'_, AppState>, write: Memory
             MemoryWrite::Decide { request } => feedback::decide(&kb, &request, now),
             MemoryWrite::Edit { request } => feedback::edit(&kb, &request, now),
             MemoryWrite::Merge { request } => feedback::apply_identity_merge(&kb, &request.from, &request.into, &request.revision, now),
+            MemoryWrite::Registry { key, revision, decision } => feedback::decide_registry(&kb, &key, &revision, decision, now),
         }
     }).await
 }
@@ -1270,6 +1281,7 @@ pub fn run() {
             memory_preview,
             memory_decide,
             memory_identity_preview,
+            memory_registry_preview,
             answer_targets,
             interpret_followup,
             correct_facts,

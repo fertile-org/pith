@@ -102,6 +102,11 @@ fn memory_preview_save_stale_cancel_and_undo() {
     assert_eq!(preview["preview"]["revision"], initial);
     assert_eq!(read().decision_revision(), initial);
 
+    let impossible = run(&["decide", "--revision", &initial, "--candidate", id, "--confirm", id, "--exclude"], b"save\n");
+    assert!(!impossible.status.success());
+    assert!(String::from_utf8_lossy(&impossible.stderr).contains("nothing saved"));
+    assert_eq!(read().decision_revision(), initial);
+
     let decide = ["decide", "--revision", &initial, "--candidate", id, "--confirm", id];
     let canceled = run(&decide, b"\n");
     assert!(canceled.status.success() && String::from_utf8_lossy(&canceled.stdout).contains("nothing saved"));
@@ -122,4 +127,35 @@ fn memory_preview_save_stale_cancel_and_undo() {
     assert!(undo.status.success(), "{:?}", undo);
     assert!(!read().memory_entries(&MemoryFilter::default())[0].confirmed);
     assert_eq!(read().notes.len(), 1);
+}
+
+#[test]
+fn memory_can_review_an_inferred_entity_without_an_open_question() {
+    let dir = tempfile::tempdir().unwrap();
+    let kb = Kb::init(&dir.path().join("kb"), "Minh", &[]).unwrap();
+    let entity = EntityId::new("item/inferred");
+    let batch = pith_core::ids::new_batch_id();
+    let at = DateTime::parse_from_rfc3339("2026-12-11T09:00:00+07:00").unwrap();
+    store::append_batch(&kb, &batch, &[], &[EntityRecord {
+        batch: batch.clone(), op: EntityOp::Create { id: entity.clone(), kind: EntityKind::Item, name: "Inferred".into() },
+        status: Status::Unconfirmed, at,
+    }], &[], at).unwrap();
+    let run = |args: &[&str], input: &[u8]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_pith"))
+            .args(["--kb", kb.root.to_str().unwrap(), "memory"]).args(args)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let key = "entity:item/inferred";
+    let preview = run(&["preview", key], b"");
+    assert!(preview.status.success(), "{preview:?}");
+    let preview: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+    let revision = preview["revision"].as_str().unwrap();
+    let args = ["registry-decide", key, "--revision", revision, "--action", "confirm"];
+    assert!(run(&args, b"cancel\n").status.success());
+    assert!(!Registry::from_knowledge(&store::load(&kb).unwrap()).get(&entity).unwrap().confirmed);
+    let saved = run(&args, b"save\n");
+    assert!(saved.status.success(), "{saved:?}");
+    assert!(Registry::from_knowledge(&store::load(&kb).unwrap()).get(&entity).unwrap().confirmed);
 }

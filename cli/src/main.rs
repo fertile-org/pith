@@ -115,7 +115,7 @@ enum MemoryCommand {
         #[arg(long)]
         search: Option<String>,
     },
-    /// Show candidates and the revision needed by decide or edit; writes nothing
+    /// Show assertion IDs or one registry entry key and its revision; writes nothing
     Preview {
         #[arg(required = true)]
         candidates: Vec<String>,
@@ -134,9 +134,18 @@ enum MemoryCommand {
         dismiss: Vec<String>,
         #[arg(long, value_delimiter = ',')]
         forget: Vec<String>,
-        /// Prevent relearning rejected or forgotten links in the same scope
+        /// Prevent relearning rejected or forgotten beliefs in the same scope
         #[arg(long)]
         exclude: bool,
+    },
+    /// Review one registry alias or inferred entity; type save to commit
+    RegistryDecide {
+        key: String,
+        #[arg(long)]
+        revision: String,
+        /// confirm, reject, forget or exclude (as shown in preview)
+        #[arg(long)]
+        action: String,
     },
     /// Replace a previewed belief with an assertion body (JSON); source notes are kept
     Edit {
@@ -197,6 +206,11 @@ fn run_memory(kb: &Kb, command: MemoryCommand, input: &mut dyn BufRead) -> Resul
         MemoryCommand::List { project, kind, confirmed, search } =>
             show(json!(m.memory_entries(&MemoryFilter { project: project.map(EntityId::new), kind, confirmed, search })))?,
         MemoryCommand::Preview { candidates } => {
+            if let [key] = candidates.as_slice() {
+                if key.starts_with("entity:") || key.starts_with("registry-alias:") {
+                    return show(json!(feedback::registry_preview(&m, key)?));
+                }
+            }
             let preview = checked_preview(&m, &assertion_ids(candidates), None)?;
             let bodies: std::collections::BTreeMap<_, _> = m.k.assertions.iter()
                 .filter(|a| preview.candidate_ids.contains(&a.id)).map(|a| (&a.id, &a.body)).collect();
@@ -209,6 +223,13 @@ fn run_memory(kb: &Kb, command: MemoryCommand, input: &mut dyn BufRead) -> Resul
                 dismiss: assertion_ids(dismiss), forget: assertion_ids(forget), exclude,
             };
             let preview = checked_preview(&m, &req.candidate_ids, Some(&req.expected_revision))?;
+            if exclude && (req.reject.is_empty() && req.forget.is_empty()
+                || req.reject.iter().chain(&req.forget).any(|id| {
+                    !preview.candidates.iter().any(|e| e.assertion.as_ref() == Some(id) && e.offer_exclusion)
+                }))
+            {
+                bail!("--exclude requires a scoped rejection or forget decision for each selected target; nothing saved");
+            }
             for entry in &preview.candidates {
                 let id = entry.assertion.as_ref().context("missing memory candidate ID")?;
                 for (action, ids) in [("Confirm", &req.confirm), ("Reject", &req.reject),
@@ -221,6 +242,24 @@ fn run_memory(kb: &Kb, command: MemoryCommand, input: &mut dyn BufRead) -> Resul
             }
             if reviewed(input)? {
                 println!("{}", feedback::decide(kb, &req, now())?);
+            }
+        }
+        MemoryCommand::RegistryDecide { key, revision, action } => {
+            let decision: feedback::RegistryAction = serde_json::from_value(json!(action))
+                .context("use --action confirm, reject, forget or exclude")?;
+            let preview = feedback::registry_preview(&m, &key)?;
+            if preview.revision != revision {
+                return Err(RefreshRequired("Preview the current registry entry again.".into()).into());
+            }
+            if !preview.actions.contains(&decision) {
+                bail!("that decision is not available for this registry entry");
+            }
+            println!("{decision:?}: {}", preview.entry.belief);
+            for excerpt in &preview.entry.excerpts {
+                println!("  “{}”", excerpt.quote);
+            }
+            if reviewed(input)? {
+                println!("{}", feedback::decide_registry(kb, &key, &revision, decision, now())?);
             }
         }
         MemoryCommand::Edit { target, revision, body } => {

@@ -1,8 +1,10 @@
 <script lang="ts">
   import { onDestroy, tick } from "svelte";
   import {
-    memoryDecide, memoryEdit, memoryIdentityPreview, memoryList, memoryMerge, memoryPreview, undoBatch,
+    memoryDecide, memoryEdit, memoryIdentityPreview, memoryList, memoryMerge, memoryPreview,
+    memoryRegistryDecide, memoryRegistryPreview, undoBatch,
     type AssertionBody, type DecisionPreview, type IdentityImpact, type MemoryEntry, type MemoryFilter, type MemoryList,
+    type RegistryAction, type RegistryPreview,
   } from "./commands";
   import { errorMessage, identityChanges, needsRefresh } from "./memory";
 
@@ -14,6 +16,7 @@
   type Action = "Confirm" | "Reject" | "Forget" | "Exclude" | "Edit";
   type Review =
     | { kind: "claim"; action: Action; preview: DecisionPreview; entry: MemoryEntry }
+    | { kind: "registry"; action: Action; preview: RegistryPreview; decision: RegistryAction }
     | { kind: "merge"; impact: IdentityImpact }
     | { kind: "undo"; batch: string; label: string };
 
@@ -34,6 +37,7 @@
   let busy = $state(false);
   let saving = $state(false);
   let stale = $state(false);
+  let excludeOnForget = $state(false);
   let error = $state("");
   let previewError = $state("");
   let dialog: HTMLDialogElement;
@@ -91,6 +95,7 @@
   async function openReview(next: Review) {
     review = next;
     stale = false;
+    excludeOnForget = false;
     previewError = "";
     busy = false;
     await tick();
@@ -100,11 +105,18 @@
   }
 
   async function inspect(entry: MemoryEntry, action: Action) {
-    if (busy || !entry.assertion) return;
+    if (busy) return;
     opener = document.activeElement as HTMLElement | null;
     busy = true;
     error = "";
     try {
+      if (!entry.assertion) {
+        const preview = await memoryRegistryPreview(entry.key);
+        const decision = preview.actions.find(candidate => candidate === action.toLowerCase());
+        if (!decision) throw Error("Refresh required: that action is no longer available.");
+        await openReview({ kind: "registry", action, preview, decision });
+        return;
+      }
       const preview = await memoryPreview([entry.assertion]);
       const candidate = preview.candidates[0];
       if (!candidate || candidate.assertion !== entry.assertion) throw Error("Refresh required: the memory item changed.");
@@ -157,6 +169,11 @@
         const { batch } = await memoryMerge(current.impact);
         saved = { batch, label: `Merge ${current.impact.from_name} into ${current.impact.into_name}` };
         mergeFrom = mergeInto = "";
+      } else if (current.kind === "registry") {
+        const { preview, decision } = current;
+        const exclude = decision === "forget" && excludeOnForget && preview.actions.includes("exclude");
+        const { batch } = await memoryRegistryDecide(preview.entry.key, preview.revision, exclude ? "exclude" : decision);
+        saved = { batch, label: `${current.action}: ${preview.entry.belief}` };
       } else {
         const { preview, action, entry } = current;
         const ids = [...preview.candidate_ids];
@@ -171,7 +188,7 @@
             confirm: action === "Confirm" ? ids : [],
             reject: action === "Reject" || (action === "Exclude" && !entry.confirmed) ? ids : [],
             forget: action === "Forget" || (action === "Exclude" && entry.confirmed) ? ids : [],
-            exclude: action === "Exclude",
+            exclude: action === "Exclude" || (action === "Forget" && preview.offer_exclusion && excludeOnForget),
           }));
         }
         saved = { batch, label: `${action}: ${entry.belief}` };
@@ -298,7 +315,10 @@
               {/if}
             {/each}
           {:else if entry.kind === "entity"}
-            <a href="#questions">Review in Questions</a>
+            <button class="btn btn-sm" type="button" disabled={busy} onclick={() => void inspect(entry, "Confirm")}>Confirm</button>
+            <button class="btn btn-sm" type="button" disabled={busy} onclick={() => void inspect(entry, "Reject")}>Reject</button>
+          {:else if entry.key.startsWith("registry-alias:")}
+            <button class="btn btn-sm" type="button" disabled={busy} onclick={() => void inspect(entry, "Forget")}>Forget</button>
           {/if}
         </div>
       </article>
@@ -315,7 +335,7 @@
     if (!saving) opener?.focus();
   }}>
   <h2 id="memory-review" tabindex="-1" bind:this={heading}>
-    {review?.kind === "claim" ? `${review.action} memory` : review?.kind === "merge" ? "Review identity merge" : "Review undo"}
+    {review?.kind === "claim" || review?.kind === "registry" ? `${review.action} memory` : review?.kind === "merge" ? "Review identity merge" : "Review undo"}
   </h2>
   {#if review?.kind === "claim"}
     <p>{review.entry.belief}</p>
@@ -343,9 +363,29 @@
       {/if}
       <p class="muted">The new version replaces this belief and retains its sources.</p>
     {:else if review.action === "Exclude"}
-      <p>Remove this link from use and prevent Pith from relearning it in this scope.</p>
+      <p>Remove this belief from use and prevent Pith from relearning it in this scope.</p>
     {:else if review.action === "Forget" || review.action === "Reject"}
-      <p>{review.action === "Forget" ? "Stop using this belief" : "Mark this belief as incorrect"}. This does not add an exclusion.</p>
+      <p>{review.action === "Forget" ? "Stop using this belief" : "Mark this belief as incorrect"}.</p>
+      {#if review.action === "Forget" && review.preview.offer_exclusion}
+        <label><input type="checkbox" bind:checked={excludeOnForget} disabled={saving} />
+          Also exclude this belief from relearning in this scope</label>
+      {/if}
+    {/if}
+  {:else if review?.kind === "registry"}
+    <p>{review.preview.entry.belief}</p>
+    {#each review.preview.entry.excerpts as excerpt}
+      <blockquote>“{excerpt.quote}”</blockquote>
+    {/each}
+    {#if review.decision === "confirm"}
+      <p>Accept this identity without merging it with another one.</p>
+    {:else if review.decision === "reject"}
+      <p>Remove this inferred identity from the registry. Existing facts and notes are retained.</p>
+    {:else}
+      <p>Stop using this alternate name for the identity.</p>
+      {#if review.preview.actions.includes("exclude")}
+        <label><input type="checkbox" bind:checked={excludeOnForget} disabled={saving} />
+          Also exclude this alternate name for this identity across projects</label>
+      {/if}
     {/if}
   {:else if review?.kind === "merge"}
     <p>Merge <strong>{review.impact.from_name}</strong> into <strong>{review.impact.into_name}</strong>.</p>

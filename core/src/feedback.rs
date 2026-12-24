@@ -1,8 +1,8 @@
 //! Grouped relationship proposals and owner decisions.
 
 use crate::assertions::{
-    Assertion, AssertionBody, AssertionOrigin, AssertionSource, DecisionAction, EdgeKind,
-    ScopeExclusion, VERSION,
+    Assertion, AssertionBody, AssertionOrigin, AssertionSource, BeliefExclusion, BeliefKey,
+    DecisionAction, EdgeKind, MemoryExclusion, ScopeExclusion, VERSION,
 };
 use crate::entities::{Entity, EntityKind, Registry};
 use crate::ids::{
@@ -16,8 +16,8 @@ use crate::records::{
     Record, Status,
 };
 use crate::relationships::{
-    self, active_assertions_for, active_assertions_for_reg, active_exclusions, causal_predecessor_heads,
-    decision_replay, is_excluded, projection_day,
+    self, active_assertions_for_reg, active_exclusions, causal_predecessor_heads, decision_replay,
+    is_excluded, projection_day, registry_alias_exclusions,
 };
 use crate::state::{self, State};
 use crate::store::{self, Knowledge};
@@ -146,6 +146,15 @@ pub(crate) fn edge_scope(
 pub fn exclusion_scope(a: &Assertion, reg: &Registry, st: &State) -> Option<ScopeExclusion> {
     let (project, kind, from, to) = edge_scope(a, reg, st)?;
     Some(ScopeExclusion { project, kind, from, to })
+}
+
+fn memory_exclusion(a: &Assertion, reg: &Registry, st: &State) -> Option<MemoryExclusion> {
+    if let Some(scope) = exclusion_scope(a, reg, st) {
+        return Some(MemoryExclusion::Edge(scope));
+    }
+    let project = st.graph.edges.get(&a.id).and_then(|edge| edge.project.clone())
+        .or_else(|| a.project.as_ref().map(|p| reg.canon(p)));
+    BeliefExclusion::for_body(&a.body, project).map(MemoryExclusion::Belief)
 }
 
 /// Sorted independent support note IDs for a settled key.
@@ -916,6 +925,9 @@ pub(crate) fn open_link_groups<'a>(
 }
 
 fn validate_request_shape(request: &DecisionRequest) -> Result<()> {
+    if request.exclude && request.reject.is_empty() && request.forget.is_empty() {
+        bail!("an exclusion requires a rejection or forget decision");
+    }
     let mut seen: BTreeSet<&AssertionId> = BTreeSet::new();
     for list in [&request.confirm, &request.reject, &request.dismiss, &request.forget] {
         for id in list {
@@ -1033,7 +1045,7 @@ where
 
     let make_decision = |action: DecisionAction,
                         targets: Vec<AssertionId>,
-                        exclusion: Option<ScopeExclusion>|
+                        exclusion: Option<MemoryExclusion>|
      -> Assertion {
         let targets = sorted_ids(&targets);
         let heads = causal_predecessor_heads(&m.k.assertions, day, &targets);
@@ -1079,8 +1091,9 @@ where
             for id in targets {
                 let scope = by_id
                     .get(id)
-                    .and_then(|a| exclusion_scope(a, &m.reg, &m.st));
-                decisions.push(make_decision(action, vec![id.clone()], scope));
+                    .and_then(|a| memory_exclusion(a, &m.reg, &m.st))
+                    .with_context(|| format!("no applicable exclusion for {id}; nothing saved"))?;
+                decisions.push(make_decision(action, vec![id.clone()], Some(scope)));
             }
         } else {
             decisions.push(make_decision(action, targets.clone(), None));
@@ -1230,12 +1243,23 @@ pub fn propose_preference(
         replaces: vec![],
     };
     a.validate(&kb.device, &a.batch)?;
+    let m = Memory::shared(kb)?;
+    if decision_replay(&m.k.assertions, projection_day(&m.k)).belief_exclusions.iter()
+        .any(|scope| scope.matches(&a.body, a.project.as_ref(), Some(&m.reg)))
+    {
+        bail!("this preference is excluded in that scope");
+    }
     Ok(a)
 }
 
 /// Only explicitly approved, still-active preferences apply as general rules.
 pub fn approved_preferences(k: &Knowledge, day: NaiveDate) -> Vec<&Assertion> {
-    active_assertions_for(k, day)
+    let reg = Registry::from_knowledge(k);
+    approved_preferences_with_registry(k, &reg, day)
+}
+
+pub(crate) fn approved_preferences_with_registry<'a>(k: &'a Knowledge, reg: &Registry, day: NaiveDate) -> Vec<&'a Assertion> {
+    active_assertions_for_reg(k, reg, day)
         .into_iter()
         .filter(|(a, confirmed)| *confirmed && matches!(a.body, AssertionBody::Preference { .. }))
         .map(|(a, _)| a)
@@ -1351,16 +1375,86 @@ fn entry_kind(a: &Assertion) -> &'static str {
     }
 }
 
-fn last_change_at(a: &Assertion, k: &Knowledge, replay: &relationships::DecisionReplay) -> DateTime<FixedOffset> {
-    let mut at = a.at;
-    for d in k.assertions.iter().filter(|d| {
-        replay.applied.contains(&d.id) && matches!(&d.body, AssertionBody::Decision { targets, .. } if targets.contains(&a.id))
-    }) {
-        if d.at > at {
-            at = d.at;
+fn last_changes<'a>(k: &'a Knowledge, replay: &relationships::DecisionReplay) -> BTreeMap<&'a AssertionId, DateTime<FixedOffset>> {
+    let by_id: BTreeMap<_, _> = k.assertions.iter().map(|a| (&a.id, a)).collect();
+    let mut changes: Vec<_> = k.assertions.iter().filter_map(|a| match &a.body {
+        AssertionBody::Decision { targets, .. } => (!replay.quarantined.contains(&a.id)).then_some((a.at, targets)),
+        _ => Some((a.at, &a.replaces)),
+    }).collect();
+    // Newest first: a reversal walks its decision targets (including undo of
+    // undo). Each row only needs its newest reachable owner action.
+    changes.sort_by_key(|(at, _)| *at);
+    let mut result = BTreeMap::new();
+    for (at, targets) in changes.into_iter().rev() {
+        let mut pending: Vec<_> = targets.iter().collect();
+        while let Some(id) = pending.pop() {
+            if result.contains_key(id) {
+                continue;
+            }
+            result.insert(id, at);
+            if let Some(a) = by_id.get(id) {
+                if let AssertionBody::Decision { targets, .. } = &a.body {
+                    if !replay.quarantined.contains(id) {
+                        pending.extend(targets);
+                    }
+                } else {
+                    // Undo of an edit withdraws its successor, making the
+                    // predecessor visible again at the time of the undo.
+                    pending.extend(&a.replaces);
+                }
+            }
         }
     }
-    at
+    result
+}
+
+fn registry_last_changes(k: &Knowledge, reg: &Registry) -> BTreeMap<String, DateTime<FixedOffset>> {
+    let by_id: BTreeMap<_, _> = k.records.iter().filter_map(|record| match record {
+        Record::Correction(c) if c.source == CorrectionSource::Owner => Some((&c.id, c)),
+        _ => None,
+    }).collect();
+    let mut actions: Vec<_> = by_id.values().map(|c| (c.at, &c.id)).collect();
+    actions.sort_by_key(|(at, _)| *at);
+    let mut visited = BTreeSet::new();
+    let mut changed = BTreeMap::new();
+    for (at, id) in actions.into_iter().rev() {
+        let mut next = id;
+        while let Some(c) = by_id.get(next).filter(|_| visited.insert(next)) {
+            let key = match &c.op {
+                CorrectionOp::Retract { fact } | CorrectionOp::Confirm { fact } => {
+                    next = fact;
+                    continue;
+                }
+                CorrectionOp::ConfirmEntity { entity } | CorrectionOp::RetractEntity { entity } =>
+                    format!("entity:{}", reg.canon(entity)),
+                CorrectionOp::RetractAlias { entity, alias, .. } =>
+                    registry_alias_key(&reg.canon(entity), alias),
+                _ => break,
+            };
+            changed.entry(key).or_insert(at);
+            break;
+        }
+    }
+    changed
+}
+
+fn belief_scope_view(scope: &BeliefExclusion, reg: &Registry) -> (String, Vec<EntityId>) {
+    let body = match &scope.belief {
+        BeliefKey::Alias { subject, value } => AssertionBody::Alias { subject: subject.clone(), value: value.clone() },
+        BeliefKey::Subtype { subject, value } => AssertionBody::Subtype { subject: subject.clone(), value: value.clone() },
+        BeliefKey::Preference { subject, value } => AssertionBody::Preference { subject: subject.clone(), value: value.clone() },
+        BeliefKey::Supersedes { from, to } => AssertionBody::Supersedes { from: from.clone(), to: to.clone() },
+        BeliefKey::Relationship { edge, from, to, reason } => {
+            let end = to.as_ref().map(|id| entity_name(reg, id)).or_else(|| reason.clone()).unwrap_or_default();
+            return (format!("{} {} {end}", entity_name(reg, from), edge_kind_label(*edge)),
+                std::iter::once(from).chain(to).map(|id| reg.canon(id)).collect());
+        }
+    };
+    describe_body(&body, reg)
+}
+
+fn registry_alias_key(id: &EntityId, value: &str) -> String {
+    format!("registry-alias:{id}:{}", fold(value))
 }
 
 fn build_entries(k: &Knowledge, reg: &Registry, st: &State) -> Vec<MemoryEntry> {
@@ -1370,6 +1464,8 @@ fn build_entries(k: &Knowledge, reg: &Registry, st: &State) -> Vec<MemoryEntry> 
         .map(|(a, c)| (a.id.clone(), c))
         .collect();
     let replay = decision_replay(&k.assertions, day);
+    let changed = last_changes(k, &replay);
+    let registry_changed = registry_last_changes(k, reg);
     let mut out = Vec::new();
 
     for a in &k.assertions {
@@ -1383,7 +1479,7 @@ fn build_entries(k: &Knowledge, reg: &Registry, st: &State) -> Vec<MemoryEntry> 
         let project = edge.and_then(|e| e.project.clone())
             .or_else(|| edge_scope(a, reg, st).map(|s| s.0))
             .or_else(|| a.project.as_ref().map(|p| reg.canon(p)));
-        let offer_exclusion = exclusion_scope(a, reg, st).is_some();
+        let offer_exclusion = memory_exclusion(a, reg, st).is_some();
         let reason = match &a.body {
             AssertionBody::BlockedBy { reason, .. } => reason.clone(),
             _ => None,
@@ -1410,59 +1506,100 @@ fn build_entries(k: &Knowledge, reg: &Registry, st: &State) -> Vec<MemoryEntry> 
                 quote: s.quote.clone(),
                 fact: s.fact.clone(),
             }).collect(),
-            at: last_change_at(a, k, &replay),
+            at: a.at.max(changed.get(&a.id).copied().unwrap_or(a.at)),
             affected,
             offer_exclusion,
         });
     }
 
     // Active exclusions (attached to their owning decision so they can be undone).
-    let mut exclusion_scopes: Vec<(DateTime<FixedOffset>, &Assertion, &ScopeExclusion)> = Vec::new();
     for a in &k.assertions {
         if !replay.applied.contains(&a.id) {
             continue;
         }
-        if let AssertionBody::Decision { exclusion: Some(scope), .. } = &a.body {
-            exclusion_scopes.push((a.at, a, scope));
-        }
-    }
-    exclusion_scopes.sort_by(|a, b| (&b.0, &b.1.id).cmp(&(&a.0, &a.1.id)));
-    for (_, a, scope) in exclusion_scopes {
+        let AssertionBody::Decision { exclusion: Some(scope), action, targets, .. } = &a.body else { continue };
         // The entry stays inspectable as an undo handle for its owning decision,
         // but only reports active/confirmed while the scope still governs: a
         // later Confirm on the excluded link drops it out of current replay.
-        let governs = replay.exclusions.contains(scope);
-        let belief = format!(
-            "Exclude {} {} {}",
-            entity_name(reg, &scope.from),
-            edge_kind_label(scope.kind),
-            entity_name(reg, &scope.to)
-        );
+        let governs = targets.iter().any(|id| replay.actions.get(id) == Some(action));
+        let (belief, affected, project) = match scope {
+            MemoryExclusion::Edge(scope) => (
+                format!("{} {} {}", entity_name(reg, &scope.from), edge_kind_label(scope.kind), entity_name(reg, &scope.to)),
+                vec![reg.canon(&scope.from), reg.canon(&scope.to)],
+                Some(reg.canon(&scope.project)),
+            ),
+            MemoryExclusion::Belief(scope) => {
+                let (belief, affected) = belief_scope_view(scope, reg);
+                (belief, affected, scope.project.as_ref().map(|p| reg.canon(p)))
+            }
+        };
         out.push(MemoryEntry {
-            key: format!("exclusion:{}:{}", a.id.as_str(), scope.from.as_str()),
+            key: format!("exclusion:{}", a.id),
             assertion: Some(a.id.clone()),
             batch: Some(a.batch.clone()),
             kind: "exclusion".into(),
-            belief,
+            belief: format!("Exclude {belief}"),
             reason: Some("Owner exclusion".into()),
-            project: Some(reg.canon(&scope.project)),
+            project,
             confirmed: governs,
             active: governs,
             origin: Some(AssertionOrigin::Owner),
             basis: Some("owner".into()),
             excerpts: vec![],
-            at: a.at,
-            affected: vec![reg.canon(&scope.from), reg.canon(&scope.to)],
+            at: a.at.max(changed.get(&a.id).copied().unwrap_or(a.at)),
+            affected,
             offer_exclusion: false,
         });
     }
 
+    for (correction, scope) in registry_alias_exclusions(&k.records) {
+        let (belief, affected) = belief_scope_view(&scope, reg);
+        out.push(MemoryEntry {
+            key: format!("exclusion:{}", correction.id),
+            assertion: None,
+            batch: Some(correction.batch),
+            kind: "exclusion".into(),
+            belief: format!("Exclude {belief}"),
+            reason: Some("Owner exclusion of a registry alias".into()),
+            project: None,
+            confirmed: true, active: true, origin: Some(AssertionOrigin::Owner),
+            basis: Some("owner".into()), excerpts: vec![], at: correction.at,
+            affected, offer_exclusion: false,
+        });
+    }
+
+    // Registry aliases include answers to legacy identity questions and names
+    // retained by identity merges. Assertion aliases already have a row above.
+    for e in reg.all() {
+        for value in &e.aliases {
+            let source = reg.alias_history(&e.id, value);
+            let key = registry_alias_key(&e.id, value);
+            let at = source.map(|(_, at)| *at).into_iter().chain(registry_changed.get(&key).copied()).max();
+            out.push(MemoryEntry {
+                key, assertion: None,
+                batch: source.map(|(batch, _)| batch.clone()), kind: "alias".into(),
+                belief: format!("“{value}” is an alias of {}", e.name),
+                reason: Some("Registry alias used in name resolution; not project-specific".into()),
+                project: if e.kind == EntityKind::Project { Some(e.id.clone()) } else { item_project(st, &e.id, reg) },
+                confirmed: true, active: true, origin: Some(AssertionOrigin::Owner),
+                basis: Some("registry".into()), excerpts: vec![],
+                at: at.unwrap_or_default(),
+                affected: vec![e.id.clone()], offer_exclusion: true,
+            });
+        }
+    }
+
     // Inferred / unconfirmed registry entities.
     for e in reg.all().filter(|e| !e.confirmed) {
-        let facts: Vec<&Fact> = st.facts.values().filter(|f| f.body.entities().contains(&e.id)).collect();
-        let project = item_project(st, &e.id, reg);
+        let facts: Vec<&Fact> = st.facts.values().filter(|f| f.body.entities().iter()
+            .chain(f.speaker.as_ref())
+            .any(|id| reg.canon(id) == e.id)).collect();
+        let project = if e.kind == EntityKind::Project { Some(e.id.clone()) } else { item_project(st, &e.id, reg) };
+        let key = format!("entity:{}", e.id.as_str());
+        let at = facts.iter().map(|f| f.at).chain(reg.created_at(&e.id))
+            .chain(registry_changed.get(&key).copied()).max();
         out.push(MemoryEntry {
-            key: format!("entity:{}", e.id.as_str()),
+            key,
             assertion: None,
             batch: None,
             kind: "entity".into(),
@@ -1476,7 +1613,7 @@ fn build_entries(k: &Knowledge, reg: &Registry, st: &State) -> Vec<MemoryEntry> 
             excerpts: facts.iter().take(3).map(|f| SourceExcerpt {
                 note: f.note.clone(), quote: f.quote.clone(), fact: Some(f.id.clone()),
             }).collect(),
-            at: facts.iter().map(|f| f.at).max().unwrap_or(DateTime::parse_from_rfc3339("1970-01-01T00:00:00+00:00").unwrap()),
+            at: at.unwrap_or_default(),
             affected: vec![e.id.clone()],
             offer_exclusion: false,
         });
@@ -1516,6 +1653,69 @@ pub fn entries(k: &Knowledge, reg: &Registry, st: &State, filter: &MemoryFilter)
     });
     list.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| a.key.cmp(&b.key)));
     list
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegistryAction {
+    Confirm,
+    Reject,
+    Forget,
+    Exclude,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RegistryPreview {
+    pub revision: String,
+    pub entry: MemoryEntry,
+    pub actions: Vec<RegistryAction>,
+}
+
+pub fn registry_preview(m: &Memory, key: &str) -> Result<RegistryPreview> {
+    let entry = m.memory_entries(&MemoryFilter::default()).into_iter()
+        .find(|e| e.key == key && (e.kind == "entity" || e.key.starts_with("registry-alias:")))
+        .ok_or_else(|| stale("that registry entry changed; reload Memory"))?;
+    let actions = if entry.kind == "entity" {
+        vec![RegistryAction::Confirm, RegistryAction::Reject]
+    } else if entry.offer_exclusion {
+        vec![RegistryAction::Forget, RegistryAction::Exclude]
+    } else {
+        vec![RegistryAction::Forget]
+    };
+    Ok(RegistryPreview { revision: m.decision_revision(), entry, actions })
+}
+
+/// Review inferred identities and registry aliases using existing reversible
+/// corrections, never by rewriting the facts or creating replacement identities.
+pub fn decide_registry(
+    kb: &Kb, key: &str, expected_revision: &str, action: RegistryAction, now: DateTime<FixedOffset>,
+) -> Result<BatchId> {
+    let _lease = crate::filer::write_lock(kb)?;
+    let m = Memory::load(kb)?;
+    if m.decision_revision() != expected_revision {
+        return Err(stale("memory history changed; preview the registry entry again"));
+    }
+    let preview = registry_preview(&m, key)?;
+    anyhow::ensure!(preview.actions.contains(&action), "that decision is not available for this registry entry");
+    let entity = preview.entry.affected.first().cloned().context("missing registry identity")?;
+    let op = match action {
+        RegistryAction::Confirm => CorrectionOp::ConfirmEntity { entity },
+        RegistryAction::Reject => CorrectionOp::RetractEntity { entity },
+        RegistryAction::Forget | RegistryAction::Exclude => {
+            let alias = m.reg.get(&entity).and_then(|e| e.aliases.iter()
+                .find(|value| registry_alias_key(&entity, value) == key)).cloned()
+                .ok_or_else(|| stale("that registry alias changed; reload Memory"))?;
+            CorrectionOp::RetractAlias { entity, alias, exclude: action == RegistryAction::Exclude }
+        }
+    };
+    let batch = new_batch_id();
+    let correction = Record::Correction(Correction {
+        id: new_fact_id(), batch: batch.clone(), op, source: CorrectionSource::Owner,
+        status: Status::Confirmed, resolves: None, at: now,
+    });
+    store::append_batch(kb, &batch, &[correction], &[], &[], now)?;
+    crate::filer::after_write_locked(kb, "pith: review registry memory")?;
+    Ok(batch)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -1595,15 +1795,11 @@ pub fn identity_impact(m: &Memory, from: &EntityId, into: &EntityId) -> Result<I
     let mut project_after = m.st.items.get(&into_canon).and_then(|s| s.project.clone());
     let mut due_after = m.st.items.get(&into_canon).and_then(|s| s.due.clone());
     let mut aliases_added = Vec::new();
+    let mut affected_relationships = BTreeSet::new();
 
     if !compatible {
         warnings.push("Entities must exist, differ, and share the same kind.".into());
-    } else if let (Some(fe), Some(ie)) = (from_e, into_e) {
-        for n in std::iter::once(&fe.name).chain(fe.aliases.iter()) {
-            if n != &ie.name && !ie.aliases.iter().any(|a| fold(a) == fold(n)) {
-                aliases_added.push(n.clone());
-            }
-        }
+    } else if let Some(ie) = into_e {
         let mut next_k = m.k.clone();
         let batch = new_batch_id();
         let last_at = m.k.records.iter().map(|r| match r {
@@ -1621,7 +1817,22 @@ pub fn identity_impact(m: &Memory, from: &EntityId, into: &EntityId) -> Result<I
             at: last_at + chrono::Duration::seconds(1),
         }));
         let next_reg = Registry::from_knowledge(&next_k);
+        if let Some(merged) = next_reg.get(&into_canon) {
+            aliases_added.extend(merged.aliases.iter().filter(|a| !ie.aliases.contains(a)).cloned());
+        }
         let next_st = state::compute(&next_k, &m.notes, &next_reg);
+        // Compare projections to include scope-only changes, disappearances,
+        // and any links that become visible after recanonicalization.
+        for id in m.st.graph.edges.keys().chain(next_st.graph.edges.keys()) {
+            if m.st.graph.edges.get(id) != next_st.graph.edges.get(id) {
+                affected_relationships.insert(id.clone());
+            }
+        }
+        for id in m.st.graph.supersessions.keys().chain(next_st.graph.supersessions.keys()) {
+            if m.st.graph.supersessions.get(id) != next_st.graph.supersessions.get(id) {
+                affected_relationships.insert(id.clone());
+            }
+        }
         status_after = next_st.items.get(&into_canon).map(|s| s.status);
         project_after = next_st.items.get(&into_canon).and_then(|s| s.project.clone());
         due_after = next_st.items.get(&into_canon).and_then(|s| s.due.clone());
@@ -1637,11 +1848,6 @@ pub fn identity_impact(m: &Memory, from: &EntityId, into: &EntityId) -> Result<I
             || f.speaker.as_ref().is_some_and(|s| m.reg.canon(s) == from_canon))
         .map(|f| f.id.clone())
         .collect();
-    let affected_relationships: Vec<AssertionId> = m.st.graph.edges.values()
-        .filter(|e| e.from == from_canon || e.to.as_ref() == Some(&from_canon))
-        .map(|e| e.assertion_id.clone())
-        .collect();
-
     Ok(IdentityImpact {
         from: from_canon.clone(),
         into: into_canon.clone(),
@@ -1653,7 +1859,7 @@ pub fn identity_impact(m: &Memory, from: &EntityId, into: &EntityId) -> Result<I
         revision: revision(&m.k, &m.reg),
         aliases_added,
         affected_facts,
-        affected_relationships,
+        affected_relationships: affected_relationships.into_iter().collect(),
         status_before: m.st.items.get(&into_canon).map(|s| s.status),
         status_after,
         project_before: m.st.items.get(&into_canon).and_then(|s| s.project.clone()),

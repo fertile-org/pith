@@ -1408,7 +1408,13 @@ pub fn list_batches(k: &Knowledge, notes: &[Note], reg: &Registry, state: &State
                     CorrectionOp::ConfirmEntity { entity } => format!("Confirmed {}", name(entity)),
                     CorrectionOp::MergeEntity { from, into } => format!("Merged {} into {}", name(from), name(into)),
                     CorrectionOp::RetractEntity { entity } => format!("Removed {}", name(entity)),
-                    CorrectionOp::RetractAlias { entity, alias } => format!("Removed alias {alias} from {}", name(entity)),
+                    CorrectionOp::RetractAlias { entity, alias, exclude } => {
+                        if *exclude {
+                            format!("Excluded alias {alias} for {}", name(entity))
+                        } else {
+                            format!("Removed alias {alias} from {}", name(entity))
+                        }
+                    }
                 });
             }
             if facts.is_empty() {
@@ -1478,11 +1484,8 @@ fn describe_assertion_batch(
                 names.push(format!("and {} more", targets.len() - 3));
             }
             let mut line = format!("{verb} {}", names.join(", "));
-            if let Some(scope) = exclusion {
-                line.push_str(&format!(
-                    "; excluded {} {} {}",
-                    scope.from, scope.kind.as_str(), scope.to
-                ));
+            if exclusion.is_some() {
+                line.push_str("; excluded from relearning in this scope");
             }
             line
         }
@@ -1526,7 +1529,7 @@ pub fn undo_batch(kb: &Kb, batch: &BatchId, now: DateTime<FixedOffset>) -> Resul
                 b.correct(CorrectionOp::RetractEntity { entity: id.clone() });
             }
             EntityOp::Alias { id, alias } if entity_has_alias(&w.reg, id, alias) => {
-                b.correct(CorrectionOp::RetractAlias { entity: id.clone(), alias: alias.clone() })
+                b.correct(CorrectionOp::RetractAlias { entity: id.clone(), alias: alias.clone(), exclude: false })
             }
             _ => {}
         }

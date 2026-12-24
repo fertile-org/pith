@@ -1951,6 +1951,10 @@ fn grouped_links_subset_confirm_reject_and_undo_redo() {
     assert!(!reversed.st.graph.edges[&ui_prop].confirmed, "back to provisional");
     assert!(!reversed.st.graph.edges[&sort_prop].confirmed, "reject withdrawn");
     assert_eq!(link_questions(&reversed).len(), 1, "prior interpretation restored");
+    for id in [&ui_prop, &sort_prop] {
+        let rows = reversed.memory_entries(&feedback::MemoryFilter::default());
+        assert_eq!(rows.iter().find(|e| e.assertion.as_ref() == Some(id)).unwrap().at, case_time(2));
+    }
     let listed = questions::list_batches(&reversed.k, &reversed.notes, &reversed.reg, &reversed.st);
     assert!(listed.iter().find(|b| b.batch == batch).unwrap().undone);
 
@@ -1960,6 +1964,8 @@ fn grouped_links_subset_confirm_reject_and_undo_redo() {
     assert_eq!(redone.st.graph.parents(&ui, Some(&topup)).cloned().collect::<Vec<_>>(), [feature]);
     assert!(!redone.st.graph.edges.contains_key(&sort_prop));
     assert!(link_questions(&redone).is_empty());
+    let rows = redone.memory_entries(&feedback::MemoryFilter::default());
+    assert_eq!(rows.iter().find(|e| e.assertion.as_ref() == Some(&ui_prop)).unwrap().at, case_time(3));
     let listed = questions::list_batches(&redone.k, &redone.notes, &redone.reg, &redone.st);
     assert!(!listed.iter().find(|b| b.batch == batch).unwrap().undone);
 }
@@ -3879,6 +3885,210 @@ fn decision_and_event_rows_are_never_decision_candidates_or_edit_targets() {
     let fixed = memory::Memory::load(kb).unwrap();
     assert!(fixed.k.assertions.iter().any(|a| a.batch == edit_ok && a.replaces == vec![p_sort.clone()]),
         "ordinary assertion rows stay valid edit targets");
+    let rows = fixed.memory_entries(&feedback::MemoryFilter::default());
+    assert_eq!(rows.iter().find(|e| e.assertion.as_ref() == Some(&p_sort)).unwrap().at, case_time(164));
+    questions::undo_batch(kb, &edit_ok, case_time(165)).unwrap();
+    let rows = memory::Memory::load(kb).unwrap().memory_entries(&feedback::MemoryFilter::default());
+    assert_eq!(rows.iter().find(|e| e.assertion.as_ref() == Some(&p_sort)).unwrap().at, case_time(165));
+}
+
+#[test]
+fn memory_excludes_relearned_values_in_the_same_scope() {
+    use pith_core::entities::{EntityKind, EntityOp, EntityRecord};
+    let (_dir, kb) = common::setup();
+    format_two(&kb);
+    let subject = item_id("voucher");
+    let other_project = EntityId::new("project/other");
+    let batch = new_batch_id();
+    store::append_batch(&kb, &batch, &[], &[EntityRecord { batch: batch.clone(), at: common::t0(),
+        status: Status::Confirmed, op: EntityOp::Create { id: subject.clone(), kind: EntityKind::Item, name: "Voucher".into() },
+    }], &[], common::t0()).unwrap();
+    let bodies = [
+        AssertionBody::Alias { subject: subject.clone(), value: "Voucher UI".into() },
+        AssertionBody::Subtype { subject: subject.clone(), value: "frontend".into() },
+        AssertionBody::Preference { subject: subject.clone(), value: "compact lists".into() },
+    ];
+    for body in bodies {
+        let mut learned = owner_relationship(&kb, body);
+        learned.project = None;
+        feedback::save_assertion(&kb, &learned).unwrap();
+        let m = memory::Memory::load(&kb).unwrap();
+        assert!(m.decision_preview(std::slice::from_ref(&learned.id)).unwrap().offer_exclusion);
+        let exclusion = feedback::decide(&kb, &DecisionRequest {
+            expected_revision: m.decision_revision(), candidate_ids: vec![learned.id.clone()],
+            forget: vec![learned.id.clone()], exclude: true, ..Default::default()
+        }, common::t0() + common::secs(1)).unwrap();
+        let mut repeated = owner_relationship(&kb, learned.body.clone());
+        repeated.project = learned.project.clone();
+        match &mut repeated.body {
+            AssertionBody::Alias { value, .. } | AssertionBody::Subtype { value, .. }
+            | AssertionBody::Preference { value, .. } => *value = value.to_uppercase(),
+            _ => unreachable!(),
+        }
+        repeated.at = common::t0() + common::secs(2);
+        feedback::save_assertion(&kb, &repeated).unwrap();
+        let mut out_of_scope = owner_relationship(&kb, learned.body.clone());
+        out_of_scope.project = Some(other_project.clone());
+        feedback::save_assertion(&kb, &out_of_scope).unwrap();
+
+        let now = memory::Memory::load(&kb).unwrap();
+        let rows = now.memory_entries(&feedback::MemoryFilter::default());
+        assert!(!rows.iter().find(|e| e.assertion.as_ref() == Some(&repeated.id)).unwrap().active);
+        assert!(rows.iter().find(|e| e.assertion.as_ref() == Some(&out_of_scope.id)).unwrap().active);
+        assert!(rows.iter().any(|e| e.kind == "exclusion" && e.batch.as_ref() == Some(&exclusion) && e.active));
+        match learned.body {
+            AssertionBody::Alias { .. } => {
+                assert_eq!(now.reg.scoped_aliases(None, &subject).count(), 0);
+                assert_eq!(now.reg.scoped_aliases(Some(&other_project), &subject).count(), 1);
+            }
+            AssertionBody::Subtype { .. } => {
+                assert_eq!(now.reg.subtype(None, &subject), None);
+                assert_eq!(now.reg.subtype(Some(&other_project), &subject), Some("frontend"));
+            }
+            AssertionBody::Preference { .. } => {
+                assert_eq!(now.approved_preferences().iter().map(|a| &a.id).collect::<Vec<_>>(), vec![&out_of_scope.id]);
+                let at = common::t0() + common::secs(2);
+                let note = common::add(&kb, "Compact lists", at);
+                assert!(feedback::propose_preference(
+                    &kb, &subject, None, &note.text, vec![source(&note, None)], at,
+                ).unwrap_err().to_string().contains("excluded"));
+            }
+            _ => unreachable!(),
+        }
+        questions::undo_batch(&kb, &exclusion, common::t0() + common::secs(3)).unwrap();
+        let rows = memory::Memory::load(&kb).unwrap().memory_entries(&feedback::MemoryFilter::default());
+        assert!(rows.iter().find(|e| e.assertion.as_ref() == Some(&repeated.id)).unwrap().active);
+    }
+}
+
+#[test]
+fn memory_lists_registry_aliases_and_previews_project_scope_changes() {
+    use pith_core::entities::{EntityKind, EntityOp, EntityRecord};
+    let (_dir, kb) = common::setup();
+    format_two(&kb);
+    let from = EntityId::new("project/topup");
+    let into = EntityId::new("project/voucher");
+    let batch = new_batch_id();
+    let at = common::t0();
+    let record = |op| EntityRecord { batch: batch.clone(), op, status: Status::Confirmed, at };
+    store::append_batch(&kb, &batch, &[], &[
+        record(EntityOp::Create { id: from.clone(), kind: EntityKind::Project, name: "Topup".into() }),
+        record(EntityOp::Create { id: into.clone(), kind: EntityKind::Project, name: "Voucher".into() }),
+        record(EntityOp::Alias { id: from.clone(), alias: "Reload".into() }),
+    ], &[], at).unwrap();
+    let mut scoped = owner_relationship(&kb, AssertionBody::RelatedTo { from: item_id("a"), to: item_id("b") });
+    scoped.project = Some(from.clone());
+    store_claim(&kb, &scoped).unwrap();
+    let m = memory::Memory::load(&kb).unwrap();
+    let impact = m.identity_impact(&from, &into).unwrap();
+    assert!(impact.affected_relationships.contains(&scoped.id), "merge preview includes project-only changes");
+    let aliases = m.memory_entries(&feedback::MemoryFilter {
+        project: Some(from.clone()), kind: Some("alias".into()), confirmed: Some(true), search: Some("Reload".into()),
+    });
+    assert_eq!(aliases.len(), 1, "registry-only alias is inspectable");
+    assert_eq!(aliases[0].at, at);
+    let before = tree_snapshot(&kb.root);
+    let preview = feedback::registry_preview(&m, &aliases[0].key).unwrap();
+    assert!(preview.actions.contains(&feedback::RegistryAction::Exclude));
+    assert_eq!(tree_snapshot(&kb.root), before);
+    let exclusion = feedback::decide_registry(&kb, &preview.entry.key, &preview.revision,
+        feedback::RegistryAction::Exclude, at + common::secs(1)).unwrap();
+    let new_batch = new_batch_id();
+    store::append_batch(&kb, &new_batch, &[], &[EntityRecord {
+        batch: new_batch.clone(), status: Status::Confirmed, at: at + common::secs(2),
+        op: EntityOp::Alias { id: from.clone(), alias: "RELOAD".into() },
+    }], &[], at + common::secs(2)).unwrap();
+    let mut scoped_alias = owner_relationship(&kb, AssertionBody::Alias { subject: from.clone(), value: "Reload".into() });
+    scoped_alias.project = Some(into.clone());
+    feedback::save_assertion(&kb, &scoped_alias).unwrap();
+    let excluded = memory::Memory::load(&kb).unwrap();
+    assert!(excluded.reg.get(&from).unwrap().aliases.is_empty(), "new registry aliases cannot bypass an exclusion");
+    assert_eq!(excluded.reg.scoped_aliases(Some(&into), &from).count(), 0, "assertion aliases cannot bypass a registry-wide exclusion");
+    assert!(excluded.memory_entries(&feedback::MemoryFilter::default()).iter()
+        .any(|e| e.kind == "exclusion" && e.batch.as_ref() == Some(&exclusion)));
+    questions::undo_batch(&kb, &exclusion, at + common::secs(3)).unwrap();
+    let restored = memory::Memory::load(&kb).unwrap();
+    assert_eq!(restored.reg.get(&from).unwrap().aliases, ["Reload"]);
+    assert_eq!(restored.reg.scoped_aliases(Some(&into), &from).count(), 1);
+    assert_eq!(feedback::registry_preview(&restored, &preview.entry.key).unwrap().entry.at, at + common::secs(3));
+
+    feedback::decide(&kb, &DecisionRequest {
+        expected_revision: restored.decision_revision(), candidate_ids: vec![scoped_alias.id.clone()],
+        forget: vec![scoped_alias.id], exclude: true, ..Default::default()
+    }, at + common::secs(4)).unwrap();
+    let m = memory::Memory::load(&kb).unwrap();
+    use pith_core::entities::Resolution;
+    assert!(matches!(m.reg.resolve_scoped(EntityKind::Project, "Reload", Some(&into), &m.st.items), Resolution::New(_)));
+    assert!(matches!(m.reg.resolve_scoped(EntityKind::Project, "Reload", Some(&from), &m.st.items), Resolution::Known(id) if id == from));
+}
+
+#[test]
+fn memory_excludes_registry_aliases_without_upgrading_format_one() {
+    use pith_core::entities::{EntityKind, EntityOp, EntityRecord};
+    let (_dir, kb) = common::setup();
+    let id = item_id("voucher");
+    let at = common::t0();
+    let batch = new_batch_id();
+    let record = |op| EntityRecord { batch: batch.clone(), op, status: Status::Confirmed, at };
+    store::append_batch(&kb, &batch, &[], &[
+        record(EntityOp::Create { id: id.clone(), kind: EntityKind::Item, name: "Voucher".into() }),
+        record(EntityOp::Alias { id: id.clone(), alias: "Reload".into() }),
+    ], &[], at).unwrap();
+    let m = memory::Memory::load(&kb).unwrap();
+    let preview = feedback::registry_preview(&m, &format!("registry-alias:{id}:reload")).unwrap();
+    let exclusion = feedback::decide_registry(&kb, &preview.entry.key, &preview.revision,
+        feedback::RegistryAction::Exclude, at + common::secs(1)).unwrap();
+    let next_at = at + common::secs(2);
+    let batch = new_batch_id();
+    store::append_batch(&kb, &batch, &[], &[EntityRecord {
+        batch: batch.clone(), status: Status::Confirmed, at: next_at,
+        op: EntityOp::Alias { id: id.clone(), alias: "RELOAD".into() },
+    }], &[], next_at).unwrap();
+    let m = memory::Memory::load(&kb).unwrap();
+    assert!(m.reg.get(&id).unwrap().aliases.is_empty());
+    assert!(m.memory_entries(&feedback::MemoryFilter::default()).iter()
+        .any(|e| e.kind == "exclusion" && e.batch.as_ref() == Some(&exclusion) && e.active));
+    questions::undo_batch(&kb, &exclusion, at + common::secs(3)).unwrap();
+    assert_eq!(memory::Memory::load(&kb).unwrap().reg.get(&id).unwrap().aliases, ["Reload"]);
+    assert!(!kb.facts_root().join("FORMAT").exists(), "format-one KB needs no marker");
+}
+
+#[test]
+fn memory_reviews_the_inferred_topup_parent_after_its_question_is_settled() {
+    let (f, _update, feature) = topup_filed();
+    let kb = &f.kb;
+    let w = memory::Memory::load(kb).unwrap();
+    questions::answer(kb, &only_link_question(&w), &AnswerOption::LinkDismiss, case_time(240)).unwrap();
+    let key = format!("entity:{feature}");
+    let preview = |m: &memory::Memory| feedback::registry_preview(m, &key).unwrap();
+    let m = memory::Memory::load(kb).unwrap();
+    let original = m.st.facts.clone();
+    assert!(questions::derive(&m.k, &m.reg, &m.st).iter().all(|q| q.entity.as_ref() != Some(&feature)));
+    let before = tree_snapshot(&kb.root);
+    let first = preview(&m);
+    assert!(!first.entry.excerpts.is_empty() && first.entry.belief.contains("Topup voucher feature"));
+    assert_eq!(tree_snapshot(&kb.root), before, "canceling review writes nothing");
+
+    let confirm = feedback::decide_registry(kb, &key, &first.revision, feedback::RegistryAction::Confirm, case_time(241)).unwrap();
+    let accepted = memory::Memory::load(kb).unwrap();
+    assert!(accepted.reg.get(&feature).unwrap().confirmed);
+    let accepted_tree = tree_snapshot(&kb.root);
+    let stale = feedback::decide_registry(kb, &key, &first.revision, feedback::RegistryAction::Reject, case_time(242)).unwrap_err();
+    assert!(stale.downcast_ref::<feedback::RefreshRequired>().is_some());
+    assert_eq!(tree_snapshot(&kb.root), accepted_tree, "stale preview writes nothing");
+    questions::undo_batch(kb, &confirm, case_time(243)).unwrap();
+
+    let m = memory::Memory::load(kb).unwrap();
+    let rejected = feedback::decide_registry(kb, &key, &preview(&m).revision, feedback::RegistryAction::Reject, case_time(244)).unwrap();
+    let after = memory::Memory::load(kb).unwrap();
+    assert!(after.reg.get(&feature).is_none());
+    assert!(after.k.records.iter().filter_map(|r| match r { Record::Fact(f) => Some(&f.id), _ => None })
+        .collect::<std::collections::BTreeSet<_>>().is_superset(&original.keys().collect()));
+    assert!(after.st.facts.keys().eq(original.keys()), "identity rejection keeps the underlying facts");
+    questions::undo_batch(kb, &rejected, case_time(245)).unwrap();
+    let restored = memory::Memory::load(kb).unwrap();
+    assert!(!restored.reg.get(&feature).unwrap().confirmed);
+    assert_eq!(preview(&restored).entry.at, case_time(245));
 }
 
 #[test]

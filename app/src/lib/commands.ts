@@ -150,6 +150,12 @@ export type DecisionRequest = {
   forget?: string[];
   exclude?: boolean;
 };
+export type RegistryAction = "confirm" | "reject" | "forget" | "exclude";
+export type RegistryPreview = {
+  revision: string;
+  entry: MemoryEntry;
+  actions: RegistryAction[];
+};
 type MergeRequest = { from: string; into: string; revision: string };
 export type IdentityImpact = MergeRequest & {
   from_name: string;
@@ -256,6 +262,14 @@ export function memoryPreview(candidateIds: string[]): Promise<DecisionPreview> 
 
 export function memoryDecide(request: DecisionRequest): Promise<Batch> {
   return invoke("memory_decide", { write: { action: "decide", request } });
+}
+
+export function memoryRegistryPreview(key: string): Promise<RegistryPreview> {
+  return invoke("memory_registry_preview", { key });
+}
+
+export function memoryRegistryDecide(key: string, revision: string, decision: RegistryAction): Promise<Batch> {
+  return invoke("memory_decide", { write: { action: "registry", key, revision, decision } });
 }
 
 export function memoryEdit(expected_revision: string, target: string, body: AssertionBody): Promise<Batch> {

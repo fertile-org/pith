@@ -1,9 +1,9 @@
 //! Entity records, the registry built from them, and name resolution.
 
 use crate::ids::{BatchId, EntityId, NoteId};
-use crate::assertions::AssertionBody;
+use crate::assertions::{AssertionBody, BeliefKey};
 use crate::records::{effective_corrections, Correction, CorrectionOp, Record, Status};
-use crate::relationships::{active_assertions_for_reg, projection_day};
+use crate::relationships::{active_assertions_for_reg, decision_replay, projection_day, registry_alias_exclusions};
 use crate::state::ItemState;
 use crate::store::Knowledge;
 use crate::text::fold;
@@ -68,7 +68,10 @@ pub struct Registry {
     entities: BTreeMap<EntityId, Entity>,
     created: HashMap<EntityId, DateTime<FixedOffset>>,
     redirect: HashMap<EntityId, EntityId>,
+    retracted: BTreeSet<EntityId>,
+    alias_history: BTreeMap<(EntityId, String), (BatchId, DateTime<FixedOffset>)>,
     scoped_aliases: BTreeMap<(Option<EntityId>, EntityId), BTreeSet<String>>,
+    scoped_alias_exclusions: BTreeMap<(EntityId, EntityId), BTreeSet<String>>,
     subtypes: BTreeMap<(Option<EntityId>, EntityId), String>,
     scoped_identity: bool,
 }
@@ -102,8 +105,14 @@ impl Registry {
                     EntityOp::Create { id, kind, name } => {
                         reg.create(id, *kind, name, r.status == Status::Confirmed, r.at)
                     }
-                    EntityOp::Alias { id, alias } => reg.alias(id, alias),
-                    EntityOp::Merge { from, into } => reg.merge(from, into),
+                    EntityOp::Alias { id, alias } => {
+                        reg.alias(id, alias);
+                        let id = reg.canon(id);
+                        if reg.get(&id).is_some_and(|e| e.aliases.iter().any(|a| fold(a) == fold(alias))) {
+                            reg.alias_history.insert((id, fold(alias)), (r.batch.clone(), r.at));
+                        }
+                    }
+                    EntityOp::Merge { from, into } => reg.merge_recorded(from, into, &r.batch, r.at),
                 },
                 Ev::Corr(c) => reg.apply_one(c),
             }
@@ -128,7 +137,30 @@ impl Registry {
             .collect();
         let mut reg = Registry::build(&k.entities, &effective_corrections(&corrections));
         reg.scoped_identity = k.scoped_identity;
-        let mut assertions = active_assertions_for_reg(k, &reg, projection_day(k));
+        let day = projection_day(k);
+        let replay = decision_replay(&k.assertions, day);
+        let legacy = registry_alias_exclusions(&k.records);
+        for scope in &replay.belief_exclusions {
+            if let (Some(project), BeliefKey::Alias { subject, value }) = (&scope.project, &scope.belief) {
+                reg.scoped_alias_exclusions.entry((reg.canon(project), reg.canon(subject)))
+                    .or_default().insert(fold(value));
+            }
+        }
+        let mut blocked = Vec::new();
+        for e in reg.all() {
+            for value in &e.aliases {
+                let body = AssertionBody::Alias { subject: e.id.clone(), value: value.clone() };
+                if replay.belief_exclusions.iter().chain(legacy.iter().map(|(_, scope)| scope))
+                    .any(|scope| scope.matches(&body, None, Some(&reg)))
+                {
+                    blocked.push((e.id.clone(), value.clone()));
+                }
+            }
+        }
+        for (id, value) in blocked {
+            reg.entities.get_mut(&id).expect("registry alias subject").aliases.retain(|a| a != &value);
+        }
+        let mut assertions = active_assertions_for_reg(k, &reg, day);
         assertions.sort_by_key(|(a, _)| (a.at, &a.id));
         for (a, confirmed) in assertions {
             let project = a.project.as_ref().map(|project| reg.canon(project));
@@ -164,7 +196,7 @@ impl Registry {
                 if c.source == crate::records::CorrectionSource::Owner && c.status == Status::Confirmed =>
             {
                 if matches!((self.get(from), self.get(into)), (Some(a), Some(b)) if a.kind == b.kind) {
-                    self.merge(from, into);
+                    self.merge_recorded(from, into, &c.batch, c.at);
                 }
             }
             CorrectionOp::ConfirmEntity { entity } => {
@@ -178,8 +210,9 @@ impl Registry {
                 self.entities.remove(entity);
                 self.created.remove(entity);
                 self.redirect.remove(entity);
+                self.retracted.insert(entity.clone());
             }
-            CorrectionOp::RetractAlias { entity, alias } => {
+            CorrectionOp::RetractAlias { entity, alias, .. } => {
                 let id = self.canon(entity);
                 let f = fold(alias);
                 if let Some(e) = self.entities.get_mut(&id) {
@@ -210,6 +243,7 @@ impl Registry {
     }
 
     fn create(&mut self, id: &EntityId, kind: EntityKind, name: &str, confirmed: bool, at: DateTime<FixedOffset>) {
+        self.retracted.remove(id);
         if let Some(e) = self.entities.get_mut(id) {
             e.confirmed |= confirmed;
             return;
@@ -253,6 +287,25 @@ impl Registry {
         }
     }
 
+    fn merge_recorded(&mut self, from: &EntityId, into: &EntityId, batch: &BatchId, at: DateTime<FixedOffset>) {
+        let before = self.get(into).map(|e| e.aliases.clone()).unwrap_or_default();
+        self.merge(from, into);
+        let id = self.canon(into);
+        if let Some(e) = self.entities.get(&id) {
+            for alias in e.aliases.iter().filter(|a| !before.contains(a)) {
+                self.alias_history.insert((id.clone(), fold(alias)), (batch.clone(), at));
+            }
+        }
+    }
+
+    pub(crate) fn alias_history(&self, id: &EntityId, alias: &str) -> Option<&(BatchId, DateTime<FixedOffset>)> {
+        self.alias_history.get(&(self.canon(id), fold(alias)))
+    }
+
+    pub(crate) fn created_at(&self, id: &EntityId) -> Option<DateTime<FixedOffset>> {
+        self.created.get(&self.canon(id)).copied()
+    }
+
     pub(crate) fn confirm(&mut self, id: &EntityId) {
         let id = self.canon(id);
         if let Some(e) = self.entities.get_mut(&id) {
@@ -262,6 +315,10 @@ impl Registry {
 
     pub fn get(&self, id: &EntityId) -> Option<&Entity> {
         self.entities.get(&self.canon(id))
+    }
+
+    pub(crate) fn is_retracted(&self, id: &EntityId) -> bool {
+        self.retracted.contains(&self.canon(id))
     }
 
     pub fn all(&self) -> impl Iterator<Item = &Entity> {
@@ -304,7 +361,10 @@ impl Registry {
         for e in self.entities.values().filter(|e| e.kind == kind) {
             let in_scope = kind != EntityKind::Item
                 || items.get(&e.id).and_then(|item| item.project.as_ref()) == project.as_ref();
-            let names = std::iter::once(e.name.as_str()).chain(e.aliases.iter().map(String::as_str))
+            let excluded = project.as_ref()
+                .and_then(|p| self.scoped_alias_exclusions.get(&(p.clone(), e.id.clone())));
+            let aliases = e.aliases.iter().filter(|a| excluded.is_none_or(|names| !names.contains(&fold(a))));
+            let names = std::iter::once(e.name.as_str()).chain(aliases.map(String::as_str))
                 .filter(|_| in_scope)
                 .chain(self.scoped_aliases(project.as_ref(), &e.id));
             let mut matched = false;
