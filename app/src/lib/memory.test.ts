@@ -7,9 +7,23 @@ import { join } from "node:path"
 import { once } from "node:events"
 import { afterAll, beforeAll, describe, expect, test } from "vitest"
 import { createServer, type ViteDevServer } from "vite"
-import { partition } from "./memory"
+import { identityChanges, partition } from "./memory"
+import type { IdentityImpact } from "./commands"
 test("explicit subset", () => {
   expect(partition(["ui","sort"], ["ui"])).toEqual({confirm:["ui"], reject:["sort"]})
+})
+test("merge preview lists aliases removed", () => {
+  const impact = {
+    from: "person/lan-tran", into: "person/lan-nguyen", revision: "r1",
+    from_name: "Lan Tran", into_name: "Lan Nguyen",
+    compatible: true, reversible: true, cycle_risk: false,
+    aliases_added: ["Lan Tran"], aliases_removed: ["Lan"],
+    affected_facts: [], affected_relationships: [],
+    status_before: null, status_after: null,
+    project_before: null, project_after: null,
+    due_before: null, due_after: null, warnings: [],
+  } as IdentityImpact
+  expect(identityChanges(impact).some(line => line.includes("Aliases removed") && line.includes("Lan"))).toBe(true)
 })
 
 // Exercise the real compiled route, keyboard events and layout. Only the Tauri

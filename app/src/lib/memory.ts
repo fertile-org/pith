@@ -20,6 +20,7 @@ export function identityChanges(impact: IdentityImpact, name: (id: string) => st
     typeof when === "string" ? when : when ? `${when.from} to ${when.to}` : "none";
   return [
     `Aliases added: ${impact.aliases_added.join(", ") || "none"}`,
+    `Aliases removed: ${(impact.aliases_removed ?? []).join(", ") || "none"}`,
     `Status: ${impact.status_before ?? "none"} → ${impact.status_after ?? "none"}`,
     `Project: ${project(impact.project_before)} → ${project(impact.project_after)}`,
     `Due: ${due(impact.due_before)} → ${due(impact.due_after)}`,

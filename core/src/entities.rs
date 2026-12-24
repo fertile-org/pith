@@ -296,12 +296,17 @@ impl Registry {
             .collect();
         self.merge(from, into);
         let id = self.canon(into);
+        // Keep history for names that moved even when a later exclusion hid the
+        // alias, so a subsequent merge can still attribute the original source.
+        for (alias, history) in &moved {
+            if !before.iter().any(|existing| fold(existing) == *alias) {
+                self.alias_history.insert((id.clone(), alias.clone()), history.clone());
+            }
+        }
         if let Some(e) = self.entities.get(&id) {
             for alias in e.aliases.iter().filter(|a| !before.contains(a)) {
                 let folded = fold(alias);
-                if let Some((_, history)) = moved.iter().find(|(name, _)| name == &folded) {
-                    self.alias_history.insert((id.clone(), folded), history.clone());
-                } else {
+                if moved.iter().all(|(name, _)| name != &folded) {
                     self.alias_history.entry((id.clone(), folded)).or_insert((batch.clone(), at));
                 }
             }
@@ -343,6 +348,14 @@ impl Registry {
     pub fn scoped_aliases(&self, project: Option<&EntityId>, id: &EntityId) -> impl Iterator<Item = &str> {
         let key = (project.map(|p| self.canon(p)), self.canon(id));
         self.scoped_aliases.get(&key).into_iter().flatten().map(String::as_str)
+    }
+
+    /// Confirmed assertion aliases recorded for this entity in any project.
+    pub fn scoped_alias_names(&self, id: &EntityId) -> impl Iterator<Item = &str> {
+        let id = self.canon(id);
+        self.scoped_aliases.iter()
+            .filter(move |((_, subject), _)| *subject == id)
+            .flat_map(|(_, names)| names.iter().map(String::as_str))
     }
 
     /// True when a scoped owner exclusion hides this registry alias in `project`.

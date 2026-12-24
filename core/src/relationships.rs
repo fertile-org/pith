@@ -673,8 +673,10 @@ fn claim_project(
         AssertionBody::BlockedBy { from, to, .. } => (from, to.as_ref()),
         _ => return None,
     };
-    let scopes: BTreeSet<_> = std::iter::once(from)
-        .chain(to)
+    let from = reg.canon(from);
+    let to = to.map(|id| reg.canon(id));
+    let scopes: BTreeSet<_> = std::iter::once(&from)
+        .chain(to.as_ref())
         .filter_map(|id| items.get(id).and_then(|item| item.project.as_ref()).map(|project| reg.canon(project)))
         .collect();
     (scopes.len() == 1).then(|| scopes.into_iter().next().expect("one project"))

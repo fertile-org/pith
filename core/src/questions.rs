@@ -1259,9 +1259,9 @@ struct UndoContext {
 }
 
 impl UndoContext {
-    fn new(k: &Knowledge, reg: &Registry) -> Self {
+    fn new(k: &Knowledge, reg: &Registry, items: &BTreeMap<EntityId, crate::state::ItemState>) -> Self {
         let day = relationships::projection_day(k);
-        let active_ids = relationships::active_assertions_for_reg(k, reg, day)
+        let active_ids = relationships::active_assertions_for_reg_in(k, reg, day, Some(items))
             .into_iter().map(|(a, _)| a.id.clone()).collect();
         let withdrawn = relationships::decision_replay(&k.assertions, day).withdrawn;
         let corrections: Vec<Correction> = k.records.iter().filter_map(|r| match r {
@@ -1366,7 +1366,7 @@ pub fn list_batches(k: &Knowledge, notes: &[Note], reg: &Registry, state: &State
         _ => None,
     }).collect();
     let target = |id: &FactId| originals.get(id).map_or_else(|| format!("change {id}"), |f| describe(f, reg));
-    let undo_ctx = UndoContext::new(k, reg);
+    let undo_ctx = UndoContext::new(k, reg, &state.items);
     let assertion_by_id: BTreeMap<&AssertionId, &Assertion> =
         k.assertions.iter().map(|a| (&a.id, a)).collect();
 
@@ -1507,7 +1507,7 @@ fn describe_assertion_batch(
 pub fn undo_batch(kb: &Kb, batch: &BatchId, now: DateTime<FixedOffset>) -> Result<BatchId> {
     let _lease = filer::write_lock(kb)?;
     let w = Memory::load(kb)?;
-    let ctx = UndoContext::new(&w.k, &w.reg);
+    let ctx = UndoContext::new(&w.k, &w.reg, &w.st.items);
 
     let batch_id = new_batch_id();
     let mut b = Batch { id: batch_id.clone(), now, records: Vec::new(), entities: Vec::new() };

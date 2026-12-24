@@ -174,9 +174,19 @@ pub(crate) fn named_projects(reg: &Registry, text: &str) -> Vec<EntityId> {
         .filter(|e| {
             appears(text, &fold(&e.name))
                 || e.aliases.iter().any(|alias| appears(text, &fold(alias)))
+                || reg.scoped_alias_names(&e.id).any(|alias| appears(text, &fold(alias)))
         })
         .map(|e| e.id.clone())
         .collect()
+}
+
+fn scoped_alias_hit(reg: &Registry, entity: &crate::entities::Entity, text: &str, projects: &[EntityId]) -> bool {
+    let mut aliases: Vec<&str> = reg.scoped_aliases(None, &entity.id).collect();
+    for project in projects {
+        aliases.extend(reg.scoped_aliases(Some(project), &entity.id));
+    }
+    aliases.extend(reg.scoped_alias_names(&entity.id));
+    aliases.into_iter().any(|alias| appears(text, &fold(alias)) && alias_usable(reg, entity, alias, projects))
 }
 
 fn alias_usable(reg: &Registry, entity: &crate::entities::Entity, alias: &str, projects: &[EntityId]) -> bool {
@@ -339,7 +349,8 @@ pub fn gather(
         let projects = named_projects(reg, &text);
         for e in reg.all() {
             let hit = appears(&text, &fold(&e.name))
-                || usable_aliases(reg, e, &projects).iter().any(|alias| appears(&text, &fold(alias)));
+                || usable_aliases(reg, e, &projects).iter().any(|alias| appears(&text, &fold(alias)))
+                || scoped_alias_hit(reg, e, &text, &projects);
             if hit {
                 remember(&mut matched, e, reg, &projects);
             }
@@ -349,11 +360,7 @@ pub fn gather(
         // Scope learned aliases to projects named in the same note.
         for p in &notes {
             let text = fold(&p.note.text);
-            let projects: Vec<_> = matched.values()
-                .filter(|e| e.kind == EntityKind::Project)
-                .filter(|e| std::iter::once(&e.name).chain(&e.aliases)
-                    .any(|name| appears(&text, &fold(name))))
-                .map(|e| e.id.clone()).collect();
+            let projects = named_projects(reg, &text);
             for e in reg.all() {
                 let aliases: BTreeSet<_> = projects.iter().map(Some).chain(std::iter::once(None))
                     .flat_map(|project| reg.scoped_aliases(project, &e.id))

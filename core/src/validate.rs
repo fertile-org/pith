@@ -192,6 +192,61 @@ fn speaker_scopes(
     scopes
 }
 
+fn push_scope(reg: &Registry, scopes: &mut Vec<EntityId>, project: EntityId) {
+    let project = reg.canon(&project);
+    if !scopes.contains(&project) {
+        scopes.push(project);
+    }
+}
+
+fn item_person_scopes(
+    reg: &Registry,
+    raw: &RawFact,
+    item: &str,
+    stored_project: Option<&EntityId>,
+    ck: &Checks,
+) -> Vec<EntityId> {
+    let mut scopes = Vec::new();
+    if let Some(project) = stored_project {
+        push_scope(reg, &mut scopes, project.clone());
+    }
+    if let Some(project) = existing_item_project(reg, item, ck) {
+        push_scope(reg, &mut scopes, project);
+    }
+    if let Some(project) = same_note_item_project(reg, raw, ck, &mut Pending::default()) {
+        push_scope(reg, &mut scopes, project);
+    }
+    for project in crate::extract::named_projects(reg, ck.note) {
+        push_scope(reg, &mut scopes, project);
+    }
+    scopes
+}
+
+fn resolve_person(
+    reg: &Registry,
+    name: &str,
+    scopes: &[EntityId],
+    ck: &Checks,
+    p: &mut Pending,
+) -> EntityId {
+    let project = scopes.first();
+    let resolved = resolve(reg, EntityKind::Person, name, project, ck, p);
+    if scopes.iter().any(|scope| excluded_alias_match(reg, &resolved, name, Some(scope))) {
+        p.doubt(Doubt::AmbiguousEntity);
+        let id = if reg.uses_scoped_identity() {
+            Registry::captured_entity_id(EntityKind::Person, name, &ck.prepared.note.id, project)
+        } else {
+            entity_id(EntityKind::Person, name)
+        };
+        if reg.get(&id).is_none() {
+            p.creates.push((id.clone(), EntityKind::Person, name.trim().to_string(), Status::Unconfirmed));
+        }
+        id
+    } else {
+        resolved
+    }
+}
+
 fn resolve(
     reg: &Registry, kind: EntityKind, name: &str, project: Option<&EntityId>,
     ck: &Checks, p: &mut Pending,
@@ -318,12 +373,15 @@ fn resolve_item(
     id
 }
 
-fn convert(reg: &Registry, body: &RawBody, ck: &Checks, p: &mut Pending) -> FactBody {
-    match body {
+fn convert(reg: &Registry, raw: &RawFact, ck: &Checks, p: &mut Pending) -> FactBody {
+    match &raw.body {
         RawBody::Item { op, item, to, to_status, due, project, text } => {
             let stored_project = project.as_ref().map(|n| resolve(reg, EntityKind::Project, n, None, ck, p));
-            let scope = stored_project.clone().or_else(|| existing_item_project(reg, item, ck));
-            let to = to.as_ref().map(|n| resolve(reg, EntityKind::Person, n, scope.as_ref(), ck, p));
+            let scopes = item_person_scopes(reg, raw, item, stored_project.as_ref(), ck);
+            let scope = scopes.first().cloned()
+                .or_else(|| stored_project.clone())
+                .or_else(|| existing_item_project(reg, item, ck));
+            let to = to.as_ref().map(|n| resolve_person(reg, n, &scopes, ck, p));
             let item = resolve_item(reg, *op, item, scope.as_ref(), ck, p);
             FactBody::Item { op: *op, item, to, to_status: *to_status, due: due.clone(), project: stored_project, text: text.clone() }
         }
@@ -348,10 +406,13 @@ fn convert(reg: &Registry, body: &RawBody, ck: &Checks, p: &mut Pending) -> Fact
         RawBody::Metric { name, value, unit } => {
             FactBody::Metric { name: name.clone(), value: *value, unit: unit.clone() }
         }
-        RawBody::Meeting { meeting_kind, attendees } => FactBody::Meeting {
-            meeting_kind: meeting_kind.clone(),
-            attendees: attendees.iter().map(|n| resolve(reg, EntityKind::Person, n, None, ck, p)).collect(),
-        },
+        RawBody::Meeting { meeting_kind, attendees } => {
+            let scopes = crate::extract::named_projects(reg, ck.note);
+            FactBody::Meeting {
+                meeting_kind: meeting_kind.clone(),
+                attendees: attendees.iter().map(|n| resolve_person(reg, n, &scopes, ck, p)).collect(),
+            }
+        }
         RawBody::Idea { op, text, to_status } => {
             FactBody::Idea { op: *op, text: text.clone(), to_status: *to_status }
         }
@@ -468,7 +529,7 @@ fn build_fact(
         owner_mentions: &owner_mentions,
         known_fact,
     };
-    let mut body = convert(&run.reg, &raw.body, &ck, p);
+    let mut body = convert(&run.reg, raw, &ck, p);
     if let Some(event) = event {
         event.apply_to(&mut body);
         if event.date_doubt {
@@ -689,7 +750,7 @@ pub(crate) fn validate_for_device(
                         owner_mentions: &prep.owner_mentions.iter().map(|m| fold(m)).collect::<Vec<_>>(),
                         known_fact: &known_target,
                     };
-                    let mut body = convert(&run.reg, &w.body, &checks, &mut p);
+                    let mut body = convert(&run.reg, w, &checks, &mut p);
                     let mut when = w.when.clone();
                     if ctx.temporal {
                         if !c.quote.contains(&w.quote) || w.quote.trim().is_empty()

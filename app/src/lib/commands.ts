@@ -164,6 +164,7 @@ export type IdentityImpact = MergeRequest & {
   reversible: boolean;
   cycle_risk: boolean;
   aliases_added: string[];
+  aliases_removed: string[];
   affected_facts: string[];
   affected_relationships: string[];
   status_before: string | null;
