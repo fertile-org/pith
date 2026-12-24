@@ -181,7 +181,53 @@ fn named_projects(reg: &Registry, text: &str) -> Vec<EntityId> {
 
 fn alias_usable(reg: &Registry, entity: &crate::entities::Entity, alias: &str, projects: &[EntityId]) -> bool {
     projects.is_empty()
-        || projects.iter().any(|project| !reg.alias_excluded_in_scope(&entity.id, alias, Some(project)))
+        || projects.iter().all(|project| !reg.alias_excluded_in_scope(&entity.id, alias, Some(project)))
+}
+
+fn mention_allowed(reg: &Registry, id: &EntityId, name: &str, projects: &[EntityId]) -> bool {
+    let Some(e) = reg.get(id) else { return false };
+    if fold(&e.name) == fold(name) {
+        return true;
+    }
+    if projects.is_empty() {
+        return e.aliases.iter().any(|alias| fold(alias) == fold(name))
+            || reg.scoped_aliases(None, id).any(|alias| fold(alias) == fold(name));
+    }
+    projects.iter().any(|project| {
+        usable_aliases(reg, e, std::slice::from_ref(project)).iter().any(|alias| fold(alias) == fold(name))
+            || reg.scoped_aliases(Some(project), id).any(|alias| fold(alias) == fold(name))
+    })
+}
+
+fn resolve_mention(
+    reg: &Registry,
+    name: &str,
+    projects: &[EntityId],
+    items: &BTreeMap<EntityId, ItemState>,
+) -> Resolution {
+    let resolution = if projects.len() == 1 && reg.uses_scoped_identity() {
+        reg.resolve_scoped(EntityKind::Person, name, Some(&projects[0]), items)
+    } else {
+        reg.resolve(EntityKind::Person, name)
+    };
+    match resolution {
+        Resolution::Known(id) if mention_allowed(reg, &id, name, projects) => Resolution::Known(id),
+        Resolution::Known(_) => Resolution::New(entity_id(EntityKind::Person, name)),
+        Resolution::Ambiguous { candidates, best } => {
+            let kept: Vec<_> = candidates.into_iter()
+                .filter(|id| mention_allowed(reg, id, name, projects))
+                .collect();
+            match kept.as_slice() {
+                [] => Resolution::New(entity_id(EntityKind::Person, name)),
+                [id] => Resolution::Known(id.clone()),
+                _ => Resolution::Ambiguous {
+                    best: if kept.contains(&best) { best } else { kept[0].clone() },
+                    candidates: kept,
+                },
+            }
+        }
+        other => other,
+    }
 }
 
 fn usable_aliases<'a>(
@@ -325,7 +371,7 @@ pub fn gather(
     for p in &notes {
         let projects = named_projects(reg, &fold(&p.note.text));
         for m in &p.mentions {
-            match reg.resolve(EntityKind::Person, m) {
+            match resolve_mention(reg, m, &projects, &state.items) {
                 Resolution::Known(id) => {
                     if let Some(e) = reg.get(&id) {
                         remember(&mut matched, e, reg, &projects);
@@ -430,6 +476,17 @@ pub fn gather(
         recent.push((note.clone(), facts));
     }
     recent.reverse();
+
+    // A mixed request must not export an alias that any named project excludes,
+    // even if another note in the same batch still allows that alias.
+    for entry in matched.values_mut() {
+        if let Some(e) = reg.get(&entry.id) {
+            entry.aliases.retain(|alias| {
+                !e.aliases.iter().any(|known| known == alias)
+                    || alias_usable(reg, e, alias, &batch_projects)
+            });
+        }
+    }
 
     let (today, tz) = match batch.iter().map(|n| n.captured_at).max() {
         Some(t) => (t.date_naive(), *t.offset()),

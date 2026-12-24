@@ -650,10 +650,11 @@ fn quote_names_entity(reg: &Registry, project: Option<&EntityId>, entity: &Entit
     let Some(e) = reg.get(entity) else { return false };
     let hay = crate::text::fold(quote);
     let scoped: Vec<String> = reg.scoped_aliases(project, entity).map(str::to_owned).collect();
-    std::iter::once(&e.name)
-        .chain(e.aliases.iter())
-        .chain(scoped.iter())
-        .any(|n| crate::extract::appears(&hay, &crate::text::fold(n)))
+    let names: Vec<&str> = std::iter::once(e.name.as_str())
+        .chain(reg.aliases_in_scope(e, project).map(String::as_str))
+        .chain(scoped.iter().map(String::as_str))
+        .collect();
+    names.iter().any(|n| crate::extract::appears(&hay, &crate::text::fold(n)))
 }
 
 /// Whether a surviving source quote still semantically supports `a` on its own.

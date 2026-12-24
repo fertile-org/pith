@@ -76,12 +76,75 @@ pub fn supported(
         return true;
     }
     if appears(note_text, &fold(written)) {
-        return true;
+        let blocked = reg.get(resolved).is_some_and(|e| {
+            fold(&e.name) != fold(written) && reg.alias_excluded_in_scope(resolved, written, project)
+        });
+        if !blocked {
+            return true;
+        }
     }
     reg.get(resolved).is_some_and(|e| {
         appears(note_text, &fold(&e.name))
             || reg.aliases_in_scope(e, project).any(|n| appears(note_text, &fold(n)))
+            || reg.scoped_aliases(project, resolved).any(|n| appears(note_text, &fold(n)))
     })
+}
+
+fn excluded_alias_match(reg: &Registry, id: &EntityId, name: &str, project: Option<&EntityId>) -> bool {
+    reg.get(id).is_some_and(|e| {
+        fold(&e.name) != fold(name) && reg.alias_excluded_in_scope(id, name, project)
+    })
+}
+
+fn existing_item_project(reg: &Registry, name: &str, ck: &Checks) -> Option<EntityId> {
+    let id = if let Some(&key) = ticket_keys(name).first() {
+        entity_id(EntityKind::Item, key)
+    } else if reg.get(&EntityId::new(name)).is_some() {
+        EntityId::new(name)
+    } else {
+        match if reg.uses_scoped_identity() {
+            reg.resolve_scoped(EntityKind::Item, name, None, &ck.state.items)
+        } else {
+            reg.resolve(EntityKind::Item, name)
+        } {
+            Resolution::Known(id) => id,
+            _ => {
+                let q = fold(name);
+                let matches: Vec<_> = reg.all()
+                    .filter(|e| e.kind == EntityKind::Item)
+                    .filter(|e| fold(&e.name) == q || e.aliases.iter().any(|alias| fold(alias) == q))
+                    .map(|e| e.id.clone())
+                    .collect();
+                if matches.len() != 1 {
+                    return None;
+                }
+                matches.into_iter().next()?
+            }
+        }
+    };
+    let id = reg.canon(&id);
+    if let Some(project) = ck.state.items.get(&id).and_then(|item| item.project.as_ref()) {
+        return Some(reg.canon(project));
+    }
+    ck.state.items.get(&id).and_then(|item| {
+        item.facts.iter().rev().find_map(|fid| {
+            ck.state.facts.get(fid).and_then(|fact| match &fact.body {
+                FactBody::Item { project, .. } => project.as_ref().map(|project| reg.canon(project)),
+                _ => None,
+            })
+        })
+    })
+}
+
+fn fact_project(reg: &Registry, body: &FactBody, state: &State) -> Option<EntityId> {
+    match body {
+        FactBody::Item { project, item, .. } => project.clone().or_else(|| {
+            let id = reg.canon(item);
+            state.items.get(&id).and_then(|item| item.project.as_ref()).map(|project| reg.canon(project))
+        }),
+        FactBody::Decision { project, .. } | FactBody::Shipped { project, .. } => project.clone(),
+        _ => None,
+    }
 }
 
 fn resolve(
@@ -120,6 +183,14 @@ fn resolve(
     };
     let local_id = || Registry::captured_entity_id(kind, name, &ck.prepared.note.id, project);
     match resolution {
+        Resolution::Known(id) if excluded_alias_match(reg, &id, name, project) => {
+            let id = if scoped { local_id() } else { entity_id(kind, name) };
+            p.doubt(Doubt::AmbiguousEntity);
+            if reg.get(&id).is_none() {
+                p.creates.push((id.clone(), kind, name.trim().to_string(), Status::Unconfirmed));
+            }
+            id
+        }
         Resolution::Known(id) => {
             if !supported(reg, ck.note, name, &id, project)
                 && !reg.scoped_aliases(project, &id).any(|a| appears(ck.note, &fold(a)))
@@ -205,10 +276,11 @@ fn resolve_item(
 fn convert(reg: &Registry, body: &RawBody, ck: &Checks, p: &mut Pending) -> FactBody {
     match body {
         RawBody::Item { op, item, to, to_status, due, project, text } => {
-            let project = project.as_ref().map(|n| resolve(reg, EntityKind::Project, n, None, ck, p));
-            let to = to.as_ref().map(|n| resolve(reg, EntityKind::Person, n, project.as_ref(), ck, p));
-            let item = resolve_item(reg, *op, item, project.as_ref(), ck, p);
-            FactBody::Item { op: *op, item, to, to_status: *to_status, due: due.clone(), project, text: text.clone() }
+            let stored_project = project.as_ref().map(|n| resolve(reg, EntityKind::Project, n, None, ck, p));
+            let scope = stored_project.clone().or_else(|| existing_item_project(reg, item, ck));
+            let to = to.as_ref().map(|n| resolve(reg, EntityKind::Person, n, scope.as_ref(), ck, p));
+            let item = resolve_item(reg, *op, item, scope.as_ref(), ck, p);
+            FactBody::Item { op: *op, item, to, to_status: *to_status, due: due.clone(), project: stored_project, text: text.clone() }
         }
         RawBody::Decision { op, project, text, target } => {
             let project = project.as_ref().map(|n| resolve(reg, EntityKind::Project, n, None, ck, p));
@@ -373,7 +445,8 @@ fn build_fact(
         }
     }
     let speaker_name = chat_speaker.or_else(|| raw.speaker.clone());
-    let speaker = speaker_name.map(|n| resolve(&run.reg, EntityKind::Person, &n, None, &ck, p));
+    let speaker_project = fact_project(&run.reg, &body, state);
+    let speaker = speaker_name.map(|n| resolve(&run.reg, EntityKind::Person, &n, speaker_project.as_ref(), &ck, p));
 
     // Dates: chat timestamp, then code-resolved relative date, then the model.
     let captured = prep.note.captured_at.naive_local();
