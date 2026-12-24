@@ -63,15 +63,25 @@ struct Checks<'a> {
 
 /// True when the note names this entity: the written name, or any name or
 /// alias the registry holds for it, appears (whole words) in the folded note.
-pub fn supported(reg: &Registry, note_text: &str, written: &str, resolved: &EntityId) -> bool {
+/// A scoped alias exclusion keeps that alias from counting as evidence in the
+/// same project.
+pub fn supported(
+    reg: &Registry,
+    note_text: &str,
+    written: &str,
+    resolved: &EntityId,
+    project: Option<&EntityId>,
+) -> bool {
     if resolved.as_str() == "person/me" {
         return true;
     }
     if appears(note_text, &fold(written)) {
         return true;
     }
-    reg.get(resolved)
-        .is_some_and(|e| std::iter::once(&e.name).chain(e.aliases.iter()).any(|n| appears(note_text, &fold(n))))
+    reg.get(resolved).is_some_and(|e| {
+        appears(note_text, &fold(&e.name))
+            || reg.aliases_in_scope(e, project).any(|n| appears(note_text, &fold(n)))
+    })
 }
 
 fn resolve(
@@ -111,7 +121,7 @@ fn resolve(
     let local_id = || Registry::captured_entity_id(kind, name, &ck.prepared.note.id, project);
     match resolution {
         Resolution::Known(id) => {
-            if !supported(reg, ck.note, name, &id)
+            if !supported(reg, ck.note, name, &id, project)
                 && !reg.scoped_aliases(project, &id).any(|a| appears(ck.note, &fold(a)))
             {
                 p.doubt(Doubt::AmbiguousEntity);

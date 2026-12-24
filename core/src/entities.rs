@@ -335,6 +335,23 @@ impl Registry {
         self.scoped_aliases.get(&key).into_iter().flatten().map(String::as_str)
     }
 
+    /// True when a scoped owner exclusion hides this registry alias in `project`.
+    pub fn alias_excluded_in_scope(&self, id: &EntityId, alias: &str, project: Option<&EntityId>) -> bool {
+        let Some(project) = project else { return false };
+        self.scoped_alias_exclusions
+            .get(&(self.canon(project), self.canon(id)))
+            .is_some_and(|names| names.contains(&fold(alias)))
+    }
+
+    /// Registry aliases that remain usable for name matching in `project`.
+    pub fn aliases_in_scope<'a>(
+        &'a self,
+        entity: &'a Entity,
+        project: Option<&'a EntityId>,
+    ) -> impl Iterator<Item = &'a String> + 'a {
+        entity.aliases.iter().filter(move |alias| !self.alias_excluded_in_scope(&entity.id, alias, project))
+    }
+
     pub fn subtype(&self, project: Option<&EntityId>, id: &EntityId) -> Option<&str> {
         let subject = self.canon(id);
         self.subtypes.get(&(project.map(|p| self.canon(p)), subject.clone()))
@@ -361,9 +378,7 @@ impl Registry {
         for e in self.entities.values().filter(|e| e.kind == kind) {
             let in_scope = kind != EntityKind::Item
                 || items.get(&e.id).and_then(|item| item.project.as_ref()) == project.as_ref();
-            let excluded = project.as_ref()
-                .and_then(|p| self.scoped_alias_exclusions.get(&(p.clone(), e.id.clone())));
-            let aliases = e.aliases.iter().filter(|a| excluded.is_none_or(|names| !names.contains(&fold(a))));
+            let aliases = self.aliases_in_scope(e, project.as_ref());
             let names = std::iter::once(e.name.as_str()).chain(aliases.map(String::as_str))
                 .filter(|_| in_scope)
                 .chain(self.scoped_aliases(project.as_ref(), &e.id));

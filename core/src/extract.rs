@@ -168,8 +168,56 @@ pub(crate) fn appears(hay: &str, needle: &str) -> bool {
     false
 }
 
-fn summary(e: &crate::entities::Entity) -> EntitySummary {
-    EntitySummary { id: e.id.clone(), kind: e.kind, name: e.name.clone(), aliases: e.aliases.clone() }
+fn named_projects(reg: &Registry, text: &str) -> Vec<EntityId> {
+    reg.all()
+        .filter(|e| e.kind == EntityKind::Project)
+        .filter(|e| {
+            appears(text, &fold(&e.name))
+                || e.aliases.iter().any(|alias| appears(text, &fold(alias)))
+        })
+        .map(|e| e.id.clone())
+        .collect()
+}
+
+fn alias_usable(reg: &Registry, entity: &crate::entities::Entity, alias: &str, projects: &[EntityId]) -> bool {
+    projects.is_empty()
+        || projects.iter().any(|project| !reg.alias_excluded_in_scope(&entity.id, alias, Some(project)))
+}
+
+fn usable_aliases<'a>(
+    reg: &'a Registry,
+    entity: &'a crate::entities::Entity,
+    projects: &[EntityId],
+) -> Vec<&'a String> {
+    entity.aliases.iter().filter(|alias| alias_usable(reg, entity, alias, projects)).collect()
+}
+
+fn summary(e: &crate::entities::Entity, reg: &Registry, projects: &[EntityId]) -> EntitySummary {
+    EntitySummary {
+        id: e.id.clone(),
+        kind: e.kind,
+        name: e.name.clone(),
+        aliases: usable_aliases(reg, e, projects).into_iter().cloned().collect(),
+    }
+}
+
+fn remember(
+    matched: &mut BTreeMap<EntityId, EntitySummary>,
+    e: &crate::entities::Entity,
+    reg: &Registry,
+    projects: &[EntityId],
+) {
+    let next = summary(e, reg, projects);
+    matched
+        .entry(e.id.clone())
+        .and_modify(|entry| {
+            for alias in &next.aliases {
+                if !entry.aliases.iter().any(|existing| existing == alias) {
+                    entry.aliases.push(alias.clone());
+                }
+            }
+        })
+        .or_insert(next);
 }
 
 /// Discovery only. Both the project and a separate topic must occur in one note.
@@ -216,7 +264,7 @@ fn expand_topic_candidates(
         });
         remaining -= candidates.len();
         for e in candidates {
-            matched.insert(e.id.clone(), summary(e));
+            remember(matched, e, reg, &named_projects(reg, &q));
         }
     }
 }
@@ -230,13 +278,22 @@ pub fn gather(
     cfg: &Config,
 ) -> BatchContext {
     let notes: Vec<Prepared> = batch.iter().map(|n| prepare(n, cfg.day_first)).collect();
-    let hay = fold(&batch.iter().map(|n| n.text.as_str()).collect::<Vec<_>>().join("\n"));
+    let batch_projects: Vec<EntityId> = notes.iter()
+        .flat_map(|p| named_projects(reg, &fold(&p.note.text)))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
 
     let mut matched: BTreeMap<EntityId, EntitySummary> = BTreeMap::new();
-    for e in reg.all() {
-        let hit = std::iter::once(&e.name).chain(e.aliases.iter()).any(|n| appears(&hay, &fold(n)));
-        if hit {
-            matched.insert(e.id.clone(), summary(e));
+    for p in &notes {
+        let text = fold(&p.note.text);
+        let projects = named_projects(reg, &text);
+        for e in reg.all() {
+            let hit = appears(&text, &fold(&e.name))
+                || usable_aliases(reg, e, &projects).iter().any(|alias| appears(&text, &fold(alias)));
+            if hit {
+                remember(&mut matched, e, reg, &projects);
+            }
         }
     }
     if k.scoped_identity {
@@ -253,7 +310,8 @@ pub fn gather(
                     .flat_map(|project| reg.scoped_aliases(project, &e.id))
                     .filter(|alias| appears(&text, &fold(alias))).collect();
                 if !aliases.is_empty() {
-                    let entry = matched.entry(e.id.clone()).or_insert_with(|| summary(e));
+                    remember(&mut matched, e, reg, &projects);
+                    let entry = matched.get_mut(&e.id).expect("remembered");
                     for alias in aliases {
                         if !entry.aliases.iter().any(|existing| existing == alias) {
                             entry.aliases.push(alias.to_owned());
@@ -265,17 +323,18 @@ pub fn gather(
     }
     let mut key_items: BTreeSet<EntityId> = BTreeSet::new();
     for p in &notes {
+        let projects = named_projects(reg, &fold(&p.note.text));
         for m in &p.mentions {
             match reg.resolve(EntityKind::Person, m) {
                 Resolution::Known(id) => {
                     if let Some(e) = reg.get(&id) {
-                        matched.insert(e.id.clone(), summary(e));
+                        remember(&mut matched, e, reg, &projects);
                     }
                 }
                 Resolution::Ambiguous { candidates, .. } => {
                     for id in candidates {
                         if let Some(e) = reg.get(&id) {
-                            matched.insert(e.id.clone(), summary(e));
+                            remember(&mut matched, e, reg, &projects);
                         }
                     }
                 }
@@ -285,7 +344,7 @@ pub fn gather(
         for key in &p.ticket_keys {
             let id = entity_id(EntityKind::Item, key);
             if let Some(e) = reg.get(&id) {
-                matched.insert(e.id.clone(), summary(e));
+                remember(&mut matched, e, reg, &projects);
                 key_items.insert(e.id.clone());
             }
         }
@@ -325,7 +384,7 @@ pub fn gather(
                 continue;
             }
             if let Some(e) = reg.get(&id) {
-                matched.insert(e.id.clone(), summary(e));
+                remember(&mut matched, e, reg, &batch_projects);
             }
         }
 
