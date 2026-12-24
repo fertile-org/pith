@@ -60,7 +60,7 @@ impl Graph {
         let mut graph = Self::default();
         let assertions: BTreeSet<_> = k.assertions.iter().map(|a| &a.id).collect();
         let exclusions = active_exclusions(&k.assertions, day);
-        for (a, confirmed) in active_assertions_for(k, day) {
+        for (a, confirmed) in active_assertions_for_reg(k, reg, day) {
             use AssertionBody::*;
             let project = a.project.as_ref().map(|id| reg.canon(id));
             let (kind, from, to, reason) = match &a.body {
@@ -272,6 +272,10 @@ pub(crate) struct DecisionReplay {
     pub quarantined: BTreeSet<AssertionId>,
     /// Groups of concurrent contradictory successors still awaiting one decision on all of them.
     pub unresolved: Vec<BTreeSet<AssertionId>>,
+    /// Decision IDs inside `unresolved` groups that are still live (not withdrawn or quarantined).
+    pub unresolved_decisions: BTreeSet<AssertionId>,
+    /// Non-decision targets governed by unresolved contradictory decisions (held inactive).
+    pub contested_targets: BTreeSet<AssertionId>,
     /// Active scope exclusions from applied decisions.
     pub exclusions: Vec<ScopeExclusion>,
 }
@@ -477,14 +481,24 @@ pub(crate) fn decision_replay(assertions: &[Assertion], day: NaiveDate) -> Decis
     }
     unresolved.sort_by(|a, b| a.iter().next().cmp(&b.iter().next()));
 
+    let mut contested_targets: BTreeSet<AssertionId> = BTreeSet::new();
+    for id in &unresolved_decisions {
+        if let Some(a) = decisions.get(id) {
+            let (_, targets, _) = decision_parts(a);
+            contested_targets.extend(targets.iter().cloned());
+        }
+    }
+
     let mut replay = DecisionReplay {
         quarantined,
         withdrawn: withdrawn.iter().map(|id| (*id).clone()).collect(),
         unresolved,
+        unresolved_decisions,
+        contested_targets,
         ..Default::default()
     };
     for id in live.iter().rev() {
-        if unresolved_decisions.contains(id) {
+        if replay.unresolved_decisions.contains(id) {
             continue;
         }
         let (action, targets, _) = decision_parts(decisions[id]);
@@ -542,10 +556,39 @@ fn reaches_replaces(
     false
 }
 
+fn quote_names_entity(reg: &Registry, project: Option<&EntityId>, entity: &EntityId, quote: &str) -> bool {
+    let Some(e) = reg.get(entity) else { return false };
+    let hay = crate::text::fold(quote);
+    let scoped: Vec<String> = reg.scoped_aliases(project, entity).map(str::to_owned).collect();
+    std::iter::once(&e.name)
+        .chain(e.aliases.iter())
+        .chain(scoped.iter())
+        .any(|n| crate::extract::appears(&hay, &crate::text::fold(n)))
+}
+
+/// Whether a surviving source quote still semantically supports `a` on its own.
+fn source_supports_claim(a: &Assertion, s: &crate::assertions::AssertionSource, reg: Option<&Registry>) -> bool {
+    match &a.body {
+        AssertionBody::Event { fact, .. } => s.fact.as_ref() == Some(fact),
+        AssertionBody::PartOf { from, to } => {
+            if let Some(reg) = reg.filter(|r| r.get(from).is_some() && r.get(to).is_some()) {
+                let project = a.project.as_ref();
+                quote_names_entity(reg, project, from, &s.quote)
+                    && quote_names_entity(reg, project, to, &s.quote)
+            } else {
+                // Synthetic assertions without registered endpoints fall back to source-note support.
+                true
+            }
+        }
+        _ => true,
+    }
+}
+
 fn active_assertions_inner<'a>(
     assertions: &'a [Assertion],
     day: NaiveDate,
     retracted_facts: &BTreeSet<FactId>,
+    reg: Option<&Registry>,
 ) -> (Vec<(&'a Assertion, bool)>, DecisionReplay) {
     let mut replay = decision_replay(assertions, day);
     let by_id: BTreeMap<&AssertionId, &Assertion> =
@@ -553,7 +596,10 @@ fn active_assertions_inner<'a>(
 
     let mut cands: BTreeMap<&AssertionId, (&Assertion, bool)> = BTreeMap::new();
     for a in assertions {
-        if !within_interval(a, day) || matches!(a.body, AssertionBody::Decision { .. }) {
+        if !within_interval(a, day)
+            || matches!(a.body, AssertionBody::Decision { .. })
+            || replay.contested_targets.contains(&a.id)
+        {
             continue;
         }
         let entry = match replay.actions.get(&a.id) {
@@ -627,25 +673,26 @@ fn active_assertions_inner<'a>(
     }
 
     // Source facts removed by retraction no longer back a source citation.
-    let live_notes = |a: &Assertion| -> BTreeSet<NoteId> {
+    fn live_sources<'s>(a: &'s Assertion, retracted: &BTreeSet<FactId>) -> Vec<&'s crate::assertions::AssertionSource> {
         a.sources
             .iter()
-            .filter(|s| {
-                s.fact
-                    .as_ref()
-                    .is_none_or(|fact| !retracted_facts.contains(fact))
-            })
+            .filter(|s| s.fact.as_ref().is_none_or(|fact| !retracted.contains(fact)))
+            .collect()
+    }
+    let retracted_source_notes = |a: &Assertion| -> BTreeSet<NoteId> {
+        a.sources
+            .iter()
+            .filter(|s| s.fact.as_ref().is_some_and(|fact| retracted_facts.contains(fact)))
             .map(|s| s.note.clone())
             .collect()
     };
     let source_ok = |a: &Assertion| {
-        a.origin == AssertionOrigin::Owner
-            || a.sources.is_empty()
-            || !live_notes(a).is_empty()
+        a.origin == AssertionOrigin::Owner || !live_sources(a, retracted_facts).is_empty()
     };
 
     // Least fixed point over depends_on: unsupported cycles never bootstrap
-    // themselves, while surviving independent source notes rescue a dependent.
+    // themselves. When cited evidence or a dependency fails, surviving sources
+    // must still semantically support the claim independently of failed notes.
     let mut supported: BTreeSet<AssertionId> = BTreeSet::new();
     loop {
         let mut changed = false;
@@ -653,25 +700,25 @@ fn active_assertions_inner<'a>(
             if supported.contains(*id) || !source_ok(a) {
                 continue;
             }
-            let add = if a.depends_on.is_empty() {
+            let is_active = |d: &AssertionId| {
+                supported.contains(d) || replay.applied.contains(d)
+            };
+            let add = if !a.depends_on.is_empty() && a.depends_on.iter().all(is_active) {
+                true
+            } else if a.depends_on.is_empty() && retracted_source_notes(a).is_empty() {
                 true
             } else {
-                let is_active = |d: &AssertionId| {
-                    supported.contains(d) || replay.applied.contains(d)
-                };
-                if a.depends_on.iter().all(is_active) {
-                    true
-                } else {
-                    let mut dep_notes = BTreeSet::new();
-                    for dep in &a.depends_on {
-                        if !is_active(dep) {
-                            if let Some(dep_a) = by_id.get(dep) {
-                                dep_notes.extend(dep_a.sources.iter().map(|s| &s.note).cloned());
-                            }
+                let mut tainted: BTreeSet<NoteId> = retracted_source_notes(a);
+                for dep in &a.depends_on {
+                    if !is_active(dep) {
+                        if let Some(dep_a) = by_id.get(dep) {
+                            tainted.extend(dep_a.sources.iter().map(|s| &s.note).cloned());
                         }
                     }
-                    live_notes(a).iter().any(|n| !dep_notes.contains(n))
                 }
+                live_sources(a, retracted_facts)
+                    .iter()
+                    .any(|s| !tainted.contains(&s.note) && source_supports_claim(a, s, reg))
             };
             if add {
                 supported.insert((*id).clone());
@@ -712,12 +759,21 @@ pub(crate) fn active_assertions_with<'a>(
     assertions: &'a [Assertion],
     day: NaiveDate,
     retracted_facts: &BTreeSet<FactId>,
+    reg: Option<&Registry>,
 ) -> Vec<(&'a Assertion, bool)> {
-    active_assertions_inner(assertions, day, retracted_facts).0
+    active_assertions_inner(assertions, day, retracted_facts, reg).0
 }
 
 pub(crate) fn active_assertions_for(k: &Knowledge, day: NaiveDate) -> Vec<(&Assertion, bool)> {
-    active_assertions_with(&k.assertions, day, &retracted_fact_ids(&k.records))
+    active_assertions_with(&k.assertions, day, &retracted_fact_ids(&k.records), None)
+}
+
+pub(crate) fn active_assertions_for_reg<'a>(
+    k: &'a Knowledge,
+    reg: &Registry,
+    day: NaiveDate,
+) -> Vec<(&'a Assertion, bool)> {
+    active_assertions_with(&k.assertions, day, &retracted_fact_ids(&k.records), Some(reg))
 }
 
 /// Select claims after applying active owner decisions in causal order.
@@ -725,7 +781,7 @@ pub fn active_assertions(
     assertions: &[Assertion],
     day: NaiveDate,
 ) -> Vec<(&Assertion, bool)> {
-    active_assertions_inner(assertions, day, &BTreeSet::new()).0
+    active_assertions_inner(assertions, day, &BTreeSet::new(), None).0
 }
 
 /// Exclusions from decisions still active on `day`. Withdrawn exclusions drop out.
@@ -738,7 +794,7 @@ pub fn unresolved_successors(
     assertions: &[Assertion],
     day: NaiveDate,
 ) -> Vec<BTreeSet<AssertionId>> {
-    active_assertions_inner(assertions, day, &BTreeSet::new()).1.unresolved
+    active_assertions_inner(assertions, day, &BTreeSet::new(), None).1.unresolved
 }
 
 /// Synced decisions quarantined because of dependency cycles (and their dependents).
@@ -792,9 +848,15 @@ pub(crate) fn causal_predecessor_heads(
         .collect();
     let replay = decision_replay(assertions, day);
     let target_set: BTreeSet<&AssertionId> = targets.iter().collect();
-    let candidates: Vec<AssertionId> = replay
+    // Live causal maxima include unresolved concurrent decision heads: a new
+    // decision targeting them must reference every current head to resolve them.
+    let live_pool: BTreeSet<&AssertionId> = replay
         .applied
         .iter()
+        .chain(replay.unresolved_decisions.iter())
+        .collect();
+    let candidates: Vec<AssertionId> = live_pool
+        .into_iter()
         .filter_map(|id| decisions.get(id).map(|a| (id, *a)))
         .filter(|(_, a)| {
             let (_, t, _) = decision_parts(a);

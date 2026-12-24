@@ -172,14 +172,14 @@ fn summary(e: &crate::entities::Entity) -> EntitySummary {
     EntitySummary { id: e.id.clone(), kind: e.kind, name: e.name.clone(), aliases: e.aliases.clone() }
 }
 
-/// Discovery only. Both the project and a separate topic must occur in one note,
-/// and excluded project children are skipped before candidate expansion.
+/// Discovery only. Both the project and a separate topic must occur in one note.
+/// Endpoint exclusions scope relationships (`project, kind, from, to`) and are
+/// applied to relationship traversal, never to standalone entity retrieval.
 fn expand_topic_candidates(
     notes: &[Prepared],
     reg: &Registry,
     state: &State,
     matched: &mut BTreeMap<EntityId, EntitySummary>,
-    excluded_children: &[(EntityId, EntityId)],
 ) {
     let mut remaining = EXTRA_ITEMS;
     for p in notes {
@@ -204,9 +204,6 @@ fn expand_topic_candidates(
             }
             let project = state.items.get(&e.id)?.project.as_ref()?;
             let names = projects.get(project)?;
-            if excluded_children.iter().any(|(proj, child)| proj == project && child == &e.id) {
-                return None;
-            }
             let shared = |word: &str| {
                 word.chars().count() >= 3 && appears(&q, word)
                     && !names.iter().any(|name| appears(name, word))
@@ -295,7 +292,9 @@ pub fn gather(
     }
 
     // Reuse confirmed links from prior work even beyond the recent-note window.
-    // Exclusions are applied before expanding through links or topic similarity.
+    // Full (project, kind, canonical from, to) exclusions are applied to edges
+    // before expanding through links; they never suppress unrelated retrieval of
+    // an entity for which only one link to one parent was excluded.
     if k.scoped_identity {
         let exclusions = crate::relationships::active_exclusions(
             &k.assertions,
@@ -331,14 +330,10 @@ pub fn gather(
         }
 
         if k.filed.len() > RECENT_NOTES {
-            let excluded_children: Vec<(EntityId, EntityId)> = exclusions.iter()
-                .filter(|s| s.kind == crate::assertions::EdgeKind::PartOf)
-                .map(|s| (reg.canon(&s.project), reg.canon(&s.from)))
-                .collect();
-            expand_topic_candidates(&notes, reg, state, &mut matched, &excluded_children);
+            expand_topic_candidates(&notes, reg, state, &mut matched);
         }
     } else if k.filed.len() > RECENT_NOTES {
-        expand_topic_candidates(&notes, reg, state, &mut matched, &[]);
+        expand_topic_candidates(&notes, reg, state, &mut matched);
     }
 
     let people: BTreeSet<&EntityId> =

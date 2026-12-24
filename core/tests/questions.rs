@@ -1055,3 +1055,51 @@ fn link_dismiss_and_neither_are_distinct_and_deadline_set_date_creates_no_prefer
     let k3 = store::load(&kb3).unwrap();
     assert!(k3.assertions.iter().all(|a| !matches!(a.body, pith_core::assertions::AssertionBody::Preference { .. })));
 }
+
+#[test]
+fn format_two_unrelated_new_entity_second_pass_restored() {
+    let (dir, kb) = setup();
+    use_format_two(&kb);
+    let mut entities = vec![
+        create("b_f2", "project/topup", EntityKind::Project, "Topup", true, 0),
+        create("b_f2", "item/feature", EntityKind::Item, "Topup voucher feature", false, 1),
+        create("b_f2", "item/ui", EntityKind::Item, "Topup voucher UI", true, 2),
+        create("b_f2", "item/sort", EntityKind::Item, "Sorting vouchers Topup", true, 3),
+    ];
+    for e in &mut entities { e.batch = BatchId::new("b_f2"); }
+    let quote = "Topup voucher feature is stopped by compliance";
+    let mut facts = vec![
+        fact("f_ui", "b_f2", FactBody::Item {
+            op: ItemOp::Create, item: eid("item/ui"), project: Some(eid("project/topup")),
+            to: None, to_status: Some(ItemStatus::Done), due: None, text: None,
+        }, "Topup voucher UI done", &[], 0),
+        fact("f_sort", "b_f2", FactBody::Item {
+            op: ItemOp::Create, item: eid("item/sort"), project: Some(eid("project/topup")),
+            to: None, to_status: Some(ItemStatus::Done), due: None, text: None,
+        }, "Sorting vouchers Topup done", &[], 1),
+    ];
+    facts.extend(vec![
+        fact("f_status", "b_f2", FactBody::Item {
+            op: ItemOp::Status, item: eid("item/feature"), project: Some(eid("project/topup")),
+            to: None, to_status: Some(ItemStatus::Blocked), due: None, text: None,
+        }, quote, &[Doubt::NewEntity], 10),
+        fact("f_due", "b_f2", FactBody::Item {
+            op: ItemOp::Due, item: eid("item/feature"), project: Some(eid("project/topup")),
+            to: None, to_status: None, due: Some(When::Day(NaiveDate::from_ymd_opt(2027, 1, 1).unwrap())), text: None,
+        }, quote, &[], 11),
+    ]);
+    write(&kb, "b_f2", facts, entities);
+    let qs = ask(&kb);
+    let q = qs.iter().find(|q| q.kind == Doubt::NewEntity).expect("format-2 NewEntity question for unrelated item");
+    assert_eq!(q.facts.len(), 2, "second-pass groups whole update facts for format-2 item: {q:?}");
+    assert!(q.options.contains(&AnswerOption::PickEntity(eid("item/ui"))), "project matches restored for format-2: {q:?}");
+
+    // Second-pass format-2 behavior also covers dropping the original NewEntity fact:
+    // the later fact still carries the item's NewEntity question with project matches.
+    questions::retract(&kb, &FactId::new("f_status"), now()).unwrap();
+    let qs2 = ask(&kb);
+    let q2 = qs2.iter().find(|q| q.kind == Doubt::NewEntity).expect("NewEntity question from remaining fact in format 2");
+    assert_eq!(q2.facts, vec![FactId::new("f_due")]);
+    assert!(q2.options.contains(&AnswerOption::PickEntity(eid("item/ui"))));
+    drop(dir);
+}

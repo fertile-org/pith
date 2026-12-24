@@ -379,12 +379,16 @@ fn load_snapshot(
     let mut history = AssertionHistory::new();
     let mut candidates = HashSet::new();
     if !memory_logs.is_empty() {
-        let legacy_batches: HashSet<_> = lines.iter().map(|line| &line.batch)
+
+        // Decisions may share one atomic correction batch with owner Correction
+        // rows (undo and grouped-answer settlements), never with filings, facts,
+        // entity records or model corrections, which carry note-winner semantics.
+        let incompatible_batches: HashSet<_> = lines.iter().map(|line| &line.batch)
             .chain(entities.iter().map(|entity| &entity.batch))
-            .chain(records.iter().map(record_batch))
+            .chain(records.iter().filter(|r| !decision_batch_record(r)).map(record_batch))
             .collect();
         for log in memory_logs {
-            log.read(format, all_ends.as_ref().unwrap_or(&ends), known_at, &winner, &legacy_batches, &mut history, &mut candidates)?;
+            log.read(format, all_ends.as_ref().unwrap_or(&ends), known_at, &winner, &incompatible_batches, &mut history, &mut candidates)?;
         }
         let decision_batches: HashSet<_> = history.values()
             .filter(|a| matches!(a.body, AssertionBody::Decision { .. }))
@@ -435,6 +439,10 @@ fn record_batch(record: &Record) -> &BatchId {
     }
 }
 
+fn decision_batch_record(record: &Record) -> bool {
+    matches!(record, Record::Correction(c) if c.source == crate::records::CorrectionSource::Owner)
+}
+
 struct MemoryLog {
     path: PathBuf,
     ends: HashSet<BatchId>,
@@ -448,7 +456,7 @@ impl MemoryLog {
         all_ends: &HashMap<BatchId, DateTime<FixedOffset>>,
         known_at: Option<DateTime<FixedOffset>>,
         winner: &HashMap<NoteId, (DateTime<FixedOffset>, BatchId)>,
-        legacy_batches: &HashSet<&BatchId>,
+        incompatible_batches: &HashSet<&BatchId>,
         history: &mut AssertionHistory,
         candidates: &mut HashSet<AssertionId>,
     ) -> Result<()> {
@@ -514,8 +522,8 @@ impl MemoryLog {
                     .unwrap_or_default();
                 let is_decision = matches!(assertion.body, AssertionBody::Decision { .. });
                 ensure!(
-                    !is_decision || !legacy_batches.contains(&batch),
-                    "owner decisions require a separate batch"
+                    !is_decision || !incompatible_batches.contains(&batch),
+                    "owner decisions require a separate batch from filings, facts, entities, and model corrections"
                 );
                 let generating_note = generating_note(&assertion, filed)?;
                 if eligible(
@@ -755,13 +763,13 @@ fn validate_append(
         .any(|a| matches!(a.body, AssertionBody::Decision { .. }))
     {
         ensure!(
-            records.is_empty()
-                && entities.is_empty()
+            entities.is_empty()
                 && filed.is_empty()
+                && records.iter().all(decision_batch_record)
                 && assertions
                     .iter()
                     .all(|a| matches!(a.body, AssertionBody::Decision { .. })),
-            "owner decisions require a separate batch"
+            "owner decisions require a separate batch from filings, facts, entities, and non-decision assertions"
         );
     }
     let eligible_filed: Vec<_> = prior.filed.iter().chain(filed).cloned().collect();
@@ -890,5 +898,141 @@ mod tests {
         // Damage to the authoritative log remains a hard error.
         fs::write(&path, &bytes[..original.len() + 2]).unwrap();
         assert!(load(&kb).is_err());
+    }
+
+    #[test]
+    fn mixed_owner_correction_and_decision_batch_is_atomic_across_end_marker() {
+        use crate::assertions::{AssertionSource, DecisionAction};
+        use crate::entities::Registry;
+        use crate::records::{Correction, CorrectionOp, CorrectionSource, Fact, FactBody, ItemOp, Outcome, Record, When};
+
+        let dir = tempfile::tempdir().unwrap();
+        let kb = Kb::init(dir.path(), "Minh", &[]).unwrap();
+        fs::write(kb.facts_root().join("FORMAT"), "2\n").unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-12-22T10:00:00+07:00").unwrap();
+
+        let note = inbox::append(&kb, "Invoice due tomorrow", now).unwrap();
+        let seed_b = new_batch_id();
+        let f = Fact {
+            id: crate::ids::new_fact_id(),
+            note: note.id.clone(),
+            batch: seed_b.clone(),
+            body: FactBody::Item {
+                op: ItemOp::Due,
+                item: EntityId::new("item/invoice"),
+                to: None,
+                to_status: None,
+                due: Some(When::Day("2026-12-23".parse().unwrap())),
+                project: None,
+                text: None,
+            },
+            when: None,
+            when_text: None,
+            quote: note.text.clone(),
+            speaker: None,
+            status: Status::Confirmed,
+            doubts: vec![],
+            by: "test".into(),
+            at: now,
+        };
+        append_batch(
+            &kb,
+            &seed_b,
+            &[Record::Fact(f.clone())],
+            &[],
+            &[FiledLine { note: note.id.clone(), batch: seed_b.clone(), outcome: Outcome::Filed, at: now }],
+            now,
+        )
+        .unwrap();
+
+        let mut target = owner_alias(&kb, "Invoice alias");
+        target.sources = vec![AssertionSource { note: note.id.clone(), fact: Some(f.id.clone()), quote: note.text.clone() }];
+        append_alias(&kb, &target);
+
+        let make_mixed = |batch: &BatchId| {
+            let c = Correction {
+                id: crate::ids::new_fact_id(),
+                batch: batch.clone(),
+                op: CorrectionOp::Retract { fact: f.id.clone() },
+                source: CorrectionSource::Owner,
+                status: Status::Confirmed,
+                resolves: None,
+                at: now,
+            };
+            let mut d = owner_alias(&kb, "unused");
+            d.batch = batch.clone();
+            d.body = AssertionBody::Decision {
+                action: DecisionAction::Confirm,
+                targets: vec![target.id.clone()],
+                predecessor_heads: vec![],
+                exclusion: None,
+            };
+            (c, d)
+        };
+
+        // Simulate a crash after records and memory rows are written but before the end marker.
+        let mixed_b = new_batch_id();
+        let (c, d) = make_mixed(&mixed_b);
+        write_batch(&kb, &mixed_b, &[Record::Correction(c.clone())], &[], &[], std::slice::from_ref(&d), now, false)
+            .unwrap();
+        let loaded = load(&kb).unwrap();
+        assert!(!loaded.records.iter().any(|r| record_batch(r) == &mixed_b), "no legacy rows visible without end marker");
+        assert!(!loaded.assertions.iter().any(|a| a.id == d.id), "no decision rows visible without end marker");
+        let notes = inbox::read_all(&kb).unwrap();
+        let st = crate::state::compute(&loaded, &notes, &Registry::from_knowledge(&loaded));
+        assert!(st.facts.contains_key(&f.id), "retraction correction in unfinished batch did not apply");
+
+        // Retrying with the crashed batch ID must fail closed and publish nothing left behind.
+        assert!(append_batch_with_assertions(
+            &kb, &mixed_b, &[Record::Correction(c.clone())], &[], &[], std::slice::from_ref(&d), now,
+        )
+        .is_err());
+        let after_retry = load(&kb).unwrap();
+        assert!(!after_retry.assertions.iter().any(|a| a.id == d.id));
+        assert!(!after_retry.records.iter().any(|r| record_batch(r) == &mixed_b));
+
+        // A fresh batch ID publishes both halves together under one end marker.
+        let fresh_b = new_batch_id();
+        let (c2, d2) = make_mixed(&fresh_b);
+        append_batch_with_assertions(&kb, &fresh_b, &[Record::Correction(c2.clone())], &[], &[], std::slice::from_ref(&d2), now)
+            .unwrap();
+        let done = load(&kb).unwrap();
+        assert!(done.batch_ends.contains_key(&fresh_b));
+        assert!(done.assertions.iter().any(|a| a.id == d2.id));
+        assert!(done.records.iter().any(|r| matches!(r, Record::Correction(cr) if cr.id == c2.id)));
+        let st_done = crate::state::compute(&done, &notes, &Registry::from_knowledge(&done));
+        assert!(!st_done.facts.contains_key(&f.id), "correction half applied");
+        assert!(crate::relationships::active_assertions(&done.assertions, now.date_naive())
+            .iter().any(|(a, confirmed)| a.id == target.id && *confirmed), "decision half applied");
+
+        // Decision batches still refuse Fact rows, entities, filed lines, and non-decision assertions.
+        for kind in ["fact", "entity", "filed", "assertion"] {
+            let fb = new_batch_id();
+            let (_, dec) = make_mixed(&fb);
+            let mut records = Vec::new();
+            let mut entities = Vec::new();
+            let mut filed = Vec::new();
+            let mut assertions = vec![dec.clone()];
+            match kind {
+                "fact" => { let mut f_bad = f.clone(); f_bad.batch = fb.clone(); records.push(Record::Fact(f_bad)); },
+                "entity" => entities.push(EntityRecord {
+                    batch: fb.clone(),
+                    op: EntityOp::Create { id: EntityId::new("item/z"), kind: crate::entities::EntityKind::Item, name: "z".into() },
+                    status: Status::Confirmed,
+                    at: now,
+                }),
+                "filed" => filed.push(FiledLine { note: note.id.clone(), batch: fb.clone(), outcome: Outcome::NoFacts, at: now }),
+                "assertion" => {
+                    let extra = owner_alias(&kb, "non-decision");
+                    assertions.push(extra);
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                append_batch_with_assertions(&kb, &fb, &records, &entities, &filed, &assertions, now).is_err(),
+                "decision batch must refuse companion {kind}"
+            );
+            assert!(load(&kb).unwrap().assertions.iter().all(|a| a.batch != fb));
+        }
     }
 }

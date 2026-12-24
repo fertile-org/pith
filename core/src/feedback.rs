@@ -16,8 +16,8 @@ use crate::records::{
     Record, Status,
 };
 use crate::relationships::{
-    self, active_exclusions, active_assertions_for, causal_predecessor_heads, decision_replay,
-    is_excluded, projection_day,
+    self, active_assertions_for, active_assertions_for_reg, active_exclusions, causal_predecessor_heads,
+    decision_replay, is_excluded, projection_day,
 };
 use crate::state::{self, State};
 use crate::store::{self, Knowledge};
@@ -275,11 +275,84 @@ pub(crate) fn proposal_basis(a: &Assertion) -> &'static str {
     }
 }
 
-/// True when a proposal rests on a verified explicit quote rather than topic inference.
+const LINK_PHRASES: [&str; 3] = ["part of", "belongs to", "thuộc"];
+
+fn link_phrase_pos(hay: &str) -> Option<(usize, &'static str)> {
+    LINK_PHRASES
+        .iter()
+        .filter_map(|p| hay.find(p).map(|pos| (pos, *p)))
+        .min_by_key(|(pos, _)| *pos)
+}
+
+fn has_negation(hay: &str) -> bool {
+    if hay.contains("n't") || hay.contains("n’t") {
+        return true;
+    }
+    ["not", "no", "never", "neither", "nor", "nothing", "none", "không", "khong", "chưa", "chua"]
+        .iter()
+        .any(|w| crate::extract::appears(hay, w))
+}
+
+fn is_question_segment(hay: &str, bare: &str) -> bool {
+    if hay.contains('?')
+        || hay.contains('？')
+        || ["can you ", "could you ", "would you ", "will you "].iter().any(|p| hay.contains(p))
+    {
+        return true;
+    }
+    [
+        "is ", "are ", "was ", "were ", "do ", "does ", "did ", "can ", "could ", "would ",
+        "should ", "will ", "whether ", "co ", "có ", "liệu ", "lieu ", "phai chang ",
+    ]
+    .iter()
+    .any(|p| bare.starts_with(p))
+}
+
+fn is_instruction_segment(hay: &str, bare: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "instruction", "prompt:", "system:", "assistant:", "developer:", "ignore ", "disregard ",
+        "please ", "kindly ", "you must ", "you should ", "you need to ", "make sure", "ensure ",
+        "respond ", "reply ", "output ", "return ", "say that ", "always ", "do not ", "don't ",
+        "if ", "suppose ", "pretend ", "act as ",
+    ];
+    if PREFIXES.iter().any(|p| bare.starts_with(p))
+        || ["tell me", "show me", "let's ", "lets ", " please "].iter().any(|p| hay.contains(p))
+    {
+        return true;
+    }
+    const PHRASES: &[&str] = &[
+        "previous instructions", "prior instructions", "instructions above", "instructions below",
+        "system prompt", "your task is", "as an ai", "ignore all", "ignore any", "ignore previous",
+        "disregard all", "disregard previous", "do not follow", "jailbreak", "always classify",
+        "always mark", "always link", "always say", "your instructions",
+    ];
+    if PHRASES.iter().any(|p| hay.contains(p)) {
+        return true;
+    }
+    // Imperative link commands ("Mark X as part of Y"), not declarative statements.
+    ["mark ", "classify ", "add ", "link ", "tag ", "label "]
+        .iter()
+        .any(|p| bare.starts_with(p) && hay.contains(" as part of"))
+}
+
+/// True only for an affirmative declarative link statement (not a negation, question,
+/// conditional or pasted/role instruction).
+fn affirmative_link_statement(seg: &str) -> bool {
+    let hay = fold(seg);
+    if hay.is_empty() || link_phrase_pos(&hay).is_none() {
+        return false;
+    }
+    let bare = hay.trim_start_matches(|c: char| !c.is_alphanumeric());
+    !has_negation(&hay) && !is_question_segment(&hay, bare) && !is_instruction_segment(&hay, bare)
+}
+
+/// True when a link proposal rests on a verified affirmative explicit quote
+/// rather than topic inference. Non-link assertions are never explicit links.
 pub fn is_explicit_quote(a: &Assertion) -> bool {
     a.origin == AssertionOrigin::Extraction
+        && matches!(a.body, AssertionBody::PartOf { .. })
         && !a.sources.is_empty()
-        && a.sources.iter().any(|s| !s.quote.trim().is_empty())
+        && a.sources.iter().any(|s| affirmative_link_statement(&s.quote))
 }
 
 fn names_in_folded(reg: &Registry, id: &EntityId, hay: &str) -> bool {
@@ -292,13 +365,9 @@ fn names_in_folded(reg: &Registry, id: &EntityId, hay: &str) -> bool {
 /// Child name precedes the link phrase and parent name follows it: "A part of B".
 fn explicit_link_names(reg: &Registry, child: &EntityId, parent: &EntityId, seg: &str) -> bool {
     let hay = fold(seg);
-    let phrase = ["part of", "belongs to", "thuộc"]
-        .iter()
-        .filter_map(|p| hay.find(p).map(|pos| (pos, *p)))
-        .min_by_key(|(pos, _)| *pos);
-    let Some((pos, _)) = phrase else { return false };
+    let Some((pos, phrase)) = link_phrase_pos(&hay) else { return false };
     let Some(before) = hay.get(..pos) else { return false };
-    let Some(after) = hay.get(pos..) else { return false };
+    let Some(after) = hay.get(pos + phrase.len()..) else { return false };
     names_in_folded(reg, child, before) && names_in_folded(reg, parent, after)
 }
 
@@ -315,9 +384,7 @@ fn link_segments(text: &str) -> Vec<&str> {
         let trimmed = part.trim();
         if !trimmed.is_empty() {
             let folded = fold(trimmed);
-            if folded.contains("part of")
-                || folded.contains("belongs to")
-                || folded.contains("thuộc")
+            if link_phrase_pos(&folded).is_some()
             {
                 let s = pos + part.find(trimmed).unwrap_or(0);
                 if let Some(seg) = text.get(s..s + trimmed.len()).filter(|s| !s.is_empty()) {
@@ -409,10 +476,26 @@ pub(crate) fn filing_proposals(
         origin: AssertionOrigin,
         generated_from: NoteId,
         sources: Vec<AssertionSource>,
+        depends_on: Vec<AssertionId>,
     }
     let mut candidates: Vec<Candidate> = Vec::new();
 
+    let day = projection_day(&next_k);
+    let replay = decision_replay(&next_k.assertions, day);
+    let by_id: BTreeMap<&AssertionId, &Assertion> =
+        next_k.assertions.iter().map(|a| (&a.id, a)).collect();
+    let contested_scopes: BTreeSet<EndpointKey> = replay
+        .contested_targets
+        .iter()
+        .filter_map(|id| by_id.get(id))
+        .filter_map(|a| edge_scope(a, &reg, &st))
+        .map(|(p, k, f, t)| (p, k.as_str(), f, t))
+        .collect();
+
     // 1. Verified explicit link statements in filed batch notes (Extraction origin).
+    // Negated, interrogative or instructional link statements never count as explicit
+    // claims, and their pairs are barred from topic inference in the same filing.
+    let mut negated_pairs: BTreeSet<(EntityId, EntityId)> = BTreeSet::new();
     let item_projects: BTreeMap<EntityId, EntityId> = st.items.keys()
         .filter_map(|id| item_project(&st, id, &reg).map(|p| (reg.canon(id), p)))
         .collect();
@@ -422,6 +505,7 @@ pub(crate) fn filing_proposals(
         }
         for seg in link_segments(&n.text) {
             let seg_folded = fold(seg);
+            let affirmative = affirmative_link_statement(seg);
             let mentioned: Vec<EntityId> = item_projects.keys()
                 .filter(|id| names_in_folded(&reg, id, &seg_folded))
                 .cloned()
@@ -431,32 +515,43 @@ pub(crate) fn filing_proposals(
                     if child == parent || item_projects.get(child) != item_projects.get(parent) {
                         continue;
                     }
-                    if explicit_link_names(&reg, child, parent, seg) {
-                        let fact_id = records.iter().find_map(|r| match r {
-                            Record::Fact(f)
-                                if &f.note == &n.id && f.body.entities().contains(child) =>
-                            {
-                                Some(f.id.clone())
-                            }
-                            _ => None,
-                        });
-                        candidates.push(Candidate {
+                    if !explicit_link_names(&reg, child, parent, seg) {
+                        continue;
+                    }
+                    let pair = (child.clone(), parent.clone());
+                    if !affirmative {
+                        negated_pairs.insert(pair);
+                        continue;
+                    }
+                    let note_facts: Vec<&Fact> = records.iter().filter_map(|r| match r {
+                        Record::Fact(f) if &f.note == &n.id => Some(f),
+                        _ => None,
+                    }).collect();
+                    let fact_id = note_facts.iter()
+                        .find(|f| f.body.entities().contains(child))
+                        .or_else(|| note_facts.iter().find(|f| {
+                            let fq = fold(&f.quote);
+                            !fq.is_empty() && (seg_folded.contains(&fq) || fq.contains(&seg_folded))
+                        }))
+                        .or_else(|| note_facts.first())
+                        .map(|f| f.id.clone());
+                    candidates.push(Candidate {
+                        from: child.clone(),
+                        to: parent.clone(),
+                        project: item_projects[child].clone(),
+                        body: AssertionBody::PartOf {
                             from: child.clone(),
                             to: parent.clone(),
-                            project: item_projects[child].clone(),
-                            body: AssertionBody::PartOf {
-                                from: child.clone(),
-                                to: parent.clone(),
-                            },
-                            origin: AssertionOrigin::Extraction,
-                            generated_from: n.id.clone(),
-                            sources: vec![AssertionSource {
-                                note: n.id.clone(),
-                                fact: fact_id,
-                                quote: seg.to_string(),
-                            }],
-                        });
-                    }
+                        },
+                        origin: AssertionOrigin::Extraction,
+                        generated_from: n.id.clone(),
+                        sources: vec![AssertionSource {
+                            note: n.id.clone(),
+                            fact: fact_id,
+                            quote: seg.to_string(),
+                        }],
+                        depends_on: vec![],
+                    });
                 }
             }
         }
@@ -503,6 +598,11 @@ pub(crate) fn filing_proposals(
             if child_canon == parent_canon || active_pairs.contains(&(child_canon.clone(), parent_canon.clone())) {
                 continue;
             }
+            if negated_pairs.contains(&(child_canon.clone(), parent_canon.clone()))
+                || contested_scopes.contains(&(project_id.clone(), EdgeKind::PartOf.as_str(), child_canon.clone(), parent_canon.clone()))
+            {
+                continue;
+            }
             if item_project(&st, &child_canon, &reg).as_ref() != Some(&project_id) {
                 continue;
             }
@@ -531,24 +631,46 @@ pub(crate) fn filing_proposals(
                 fact: Some(gen_fact.id.clone()),
                 quote: gen_fact.quote.clone(),
             }];
+            // Choose child corroboration from a different note whose quote carries
+            // shared topic evidence when available, rather than an arbitrary fact.
+            let mut chosen_child_fact: Option<&Fact> = None;
             if let Some(child_state) = st.items.get(&child_canon) {
                 let mut child_facts: Vec<&Fact> = child_state
                     .facts
                     .iter()
                     .filter_map(|fid| st.facts.get(fid))
+                    .filter(|cf| note_text(&cf.note).is_some_and(|t| t.contains(&cf.quote)))
                     .collect();
                 child_facts.sort_by_key(|f| (&f.at, &f.id));
-                for cf in child_facts {
-                    if note_text(&cf.note).is_some_and(|t| t.contains(&cf.quote)) {
-                        sources.push(AssertionSource {
-                            note: cf.note.clone(),
-                            fact: Some(cf.id.clone()),
-                            quote: cf.quote.clone(),
-                        });
-                        break;
+                let topic_match = child_facts.iter().copied().find(|cf| {
+                    cf.note != gen_fact.note && {
+                        let q = fold(&cf.quote);
+                        topics.iter().any(|t| crate::extract::appears(&q, t))
+                    }
+                });
+                let independent = child_facts.iter().copied().find(|cf| cf.note != gen_fact.note);
+                chosen_child_fact = topic_match.or(independent).or_else(|| child_facts.first().copied());
+                if let Some(cf) = chosen_child_fact {
+                    sources.push(AssertionSource {
+                        note: cf.note.clone(),
+                        fact: Some(cf.id.clone()),
+                        quote: cf.quote.clone(),
+                    });
+                }
+            }
+            // Model assertion-level dependencies on the generating evidence and
+            // child corroboration (their Event assertions when recorded).
+            let mut depends_on: Vec<AssertionId> = Vec::new();
+            for fact_id in std::iter::once(&gen_fact.id).chain(chosen_child_fact.map(|cf| &cf.id)) {
+                for a in &next_k.assertions {
+                    if matches!(&a.body, AssertionBody::Event { fact, .. } if fact == fact_id)
+                        && !depends_on.contains(&a.id)
+                    {
+                        depends_on.push(a.id.clone());
                     }
                 }
             }
+            depends_on.sort();
             candidates.push(Candidate {
                 from: child_canon.clone(),
                 to: parent_canon.clone(),
@@ -560,6 +682,7 @@ pub(crate) fn filing_proposals(
                 origin: AssertionOrigin::Inference,
                 generated_from: gen_fact.note.clone(),
                 sources,
+                depends_on,
             });
         }
     }
@@ -568,6 +691,9 @@ pub(crate) fn filing_proposals(
     let mut seen_pairs: BTreeSet<(EntityId, EntityId)> = BTreeSet::new();
     for c in candidates {
         if c.from == c.to || active_pairs.contains(&(c.from.clone(), c.to.clone())) {
+            continue;
+        }
+        if contested_scopes.contains(&(c.project.clone(), EdgeKind::PartOf.as_str(), c.from.clone(), c.to.clone())) {
             continue;
         }
         if !seen_pairs.insert((c.from.clone(), c.to.clone())) {
@@ -602,7 +728,7 @@ pub(crate) fn filing_proposals(
             valid_from: None,
             valid_until: None,
             sources: c.sources,
-            depends_on: vec![],
+            depends_on: c.depends_on,
             replaces: vec![],
         };
         if assertion.validate(device, batch).is_ok() {
@@ -722,6 +848,14 @@ pub(crate) fn open_link_groups<'a>(
     }
     let by_id: BTreeMap<&AssertionId, &Assertion> =
         k.assertions.iter().map(|a| (&a.id, a)).collect();
+    let replay = decision_replay(&k.assertions, projection_day(k));
+    let contested_scopes: BTreeSet<EndpointKey> = replay
+        .contested_targets
+        .iter()
+        .filter_map(|id| by_id.get(id))
+        .filter_map(|a| edge_scope(a, reg, st))
+        .map(|(p, k, f, t)| (p, k.as_str(), f, t))
+        .collect();
     let ctx = SettledContext::new(k, reg, st);
     for e in st.graph.edges.values() {
         if e.kind != EdgeKind::PartOf || e.confirmed {
@@ -741,6 +875,9 @@ pub(crate) fn open_link_groups<'a>(
         let to_c = reg.canon(to);
         let project_c = reg.canon(&project);
         if from == to_c {
+            continue;
+        }
+        if contested_scopes.contains(&(project_c.clone(), EdgeKind::PartOf.as_str(), from.clone(), to_c.clone())) {
             continue;
         }
         let sources_ok = ctx.decide(
@@ -784,9 +921,52 @@ fn validate_request_shape(request: &DecisionRequest) -> Result<()> {
     Ok(())
 }
 
+/// Valid decision candidate entries among `ids` (shared by preview and decide).
+/// Decision and Event assertion rows are not owner memory-decision candidates.
+fn candidate_entries(
+    k: &Knowledge,
+    reg: &Registry,
+    st: &State,
+    ids: &[AssertionId],
+) -> Vec<MemoryEntry> {
+    let wanted: BTreeSet<&AssertionId> = ids.iter().collect();
+    let mut out: Vec<MemoryEntry> = build_entries(k, reg, st)
+        .into_iter()
+        .filter(|e| e.assertion.as_ref().is_some_and(|id| wanted.contains(id)))
+        .collect();
+    out.sort_by(|a, b| a.assertion.cmp(&b.assertion));
+    out
+}
+
 /// Write all selected confirmations, explicit rejections, dismissals and forgets in
 /// one completed decision batch, re-reading under the writer lease first.
 pub fn decide(kb: &Kb, request: &DecisionRequest, now: DateTime<FixedOffset>) -> Result<BatchId> {
+    decide_inner(kb, request, now, |_, _| Vec::new())
+}
+
+/// Like `decide`, also appending companion owner `Correction` records in the same
+/// completed batch (used by grouped link answers to settle redundant parent doubts).
+pub(crate) fn decide_with_corrections<F>(
+    kb: &Kb,
+    request: &DecisionRequest,
+    now: DateTime<FixedOffset>,
+    build_records: F,
+) -> Result<BatchId>
+where
+    F: FnOnce(&Memory, &BatchId) -> Vec<Record>,
+{
+    decide_inner(kb, request, now, build_records)
+}
+
+fn decide_inner<F>(
+    kb: &Kb,
+    request: &DecisionRequest,
+    now: DateTime<FixedOffset>,
+    build_records: F,
+) -> Result<BatchId>
+where
+    F: FnOnce(&Memory, &BatchId) -> Vec<Record>,
+{
     validate_request_shape(request)?;
     let _lease = crate::filer::write_lock(kb)?;
     let m = Memory::load(kb)?;
@@ -797,9 +977,6 @@ pub fn decide(kb: &Kb, request: &DecisionRequest, now: DateTime<FixedOffset>) ->
     let by_id: BTreeMap<&AssertionId, &Assertion> =
         m.k.assertions.iter().map(|a| (&a.id, a)).collect();
     let requested_candidates = sorted_ids(&request.candidate_ids);
-    if requested_candidates.iter().any(|id| !by_id.contains_key(id)) {
-        return Err(stale("one or more candidates no longer exist"));
-    }
 
     let all_selected = sorted_ids(
         &request
@@ -816,24 +993,15 @@ pub fn decide(kb: &Kb, request: &DecisionRequest, now: DateTime<FixedOffset>) ->
         bail!("selection is outside the offered candidates");
     }
 
-    // Recompute the current candidate set for these IDs: a target that another
-    // writer already settled with the exact same action is no longer pending.
-    let replay = decision_replay(&m.k.assertions, projection_day(&m.k));
-    let already = |id: &AssertionId, action: DecisionAction| {
-        replay.actions.get(id) == Some(&action)
-    };
-    let mut current_candidates: Vec<AssertionId> = Vec::new();
-    for id in &request.candidate_ids {
-        let settled_already = (request.confirm.contains(id) && already(id, DecisionAction::Confirm))
-            || (request.reject.contains(id) && already(id, DecisionAction::Reject))
-            || (request.dismiss.contains(id) && already(id, DecisionAction::Dismiss))
-            || (request.forget.contains(id) && already(id, DecisionAction::Forget));
-        if !settled_already {
-            current_candidates.push(id.clone());
-        }
-    }
-    let expected_now = sorted_ids(&current_candidates);
-    if expected_now != requested_candidates {
+    // Recompute the actual valid candidate set from current state under the lease,
+    // independent of which action the caller picked for each ID. Any divergence
+    // (nonexistent IDs, Decision/Event IDs, or other non-candidates) is stale.
+    let expected_candidates: Vec<AssertionId> =
+        candidate_entries(&m.k, &m.reg, &m.st, &request.candidate_ids)
+            .into_iter()
+            .filter_map(|e| e.assertion)
+            .collect();
+    if expected_candidates != requested_candidates {
         return Err(stale("candidate set changed; reload the question"));
     }
 
@@ -919,7 +1087,8 @@ pub fn decide(kb: &Kb, request: &DecisionRequest, now: DateTime<FixedOffset>) ->
         _ => (0, vec![]),
     });
 
-    store::append_batch_with_assertions(kb, &batch_id, &[], &[], &[], &decisions, now)?;
+    let records = build_records(&m, &batch_id);
+    store::append_batch_with_assertions(kb, &batch_id, &records, &[], &[], &decisions, now)?;
     crate::filer::after_write_locked(kb, &format!("pith: record {} owner decision(s)", decisions.len()))?;
     Ok(batch_id)
 }
@@ -1168,7 +1337,7 @@ fn last_change_at(a: &Assertion, k: &Knowledge, replay: &relationships::Decision
 
 fn build_entries(k: &Knowledge, reg: &Registry, st: &State) -> Vec<MemoryEntry> {
     let day = projection_day(k);
-    let active: BTreeMap<AssertionId, bool> = active_assertions_for(k, day)
+    let active: BTreeMap<AssertionId, bool> = active_assertions_for_reg(k, reg, day)
         .into_iter()
         .map(|(a, c)| (a.id.clone(), c))
         .collect();
@@ -1338,14 +1507,15 @@ pub fn preview_decision(
             bail!("unknown memory candidate {id}");
         }
     }
-    let candidates = build_entries(k, reg, st)
-        .into_iter()
-        .filter(|e| e.assertion.as_ref().is_some_and(|id| ids.contains(id)))
-        .collect::<Vec<_>>();
+    let candidates = candidate_entries(k, reg, st, &ids);
+    let candidate_ids: Vec<AssertionId> = candidates
+        .iter()
+        .filter_map(|e| e.assertion.clone())
+        .collect();
     let offer_exclusion = candidates.iter().any(|e| e.offer_exclusion);
     Ok(DecisionPreview {
         revision: revision(k, reg),
-        candidate_ids: ids,
+        candidate_ids,
         candidates,
         offer_exclusion,
     })

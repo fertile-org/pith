@@ -428,13 +428,57 @@ pub fn derive(k: &Knowledge, reg: &Registry, state: &State) -> Vec<Question> {
 
     // Only the first fact that creates an item carries NewEntity. Include
     // later updates even if the original fact was dropped or already edited.
+    // In format 2 an owner-settled doubt never resurrects, so record the facts
+    // an effective owner correction already settled once, before the item loop.
+    let settled_new_entity: BTreeSet<FactId> = if k.scoped_identity {
+        let corrections: Vec<Correction> = k
+            .records
+            .iter()
+            .filter_map(|r| if let Record::Correction(c) = r { Some(c.clone()) } else { None })
+            .collect();
+        effective_corrections(&corrections)
+            .into_iter()
+            .filter(|c| {
+                c.source == CorrectionSource::Owner
+                    && c.resolves.as_ref().is_none_or(|r| r.contains(&Doubt::NewEntity))
+                    && (c.status == Status::Confirmed || matches!(c.op, CorrectionOp::Replace { .. }))
+            })
+            .filter_map(|c| match &c.op {
+                CorrectionOp::Confirm { fact } | CorrectionOp::Replace { fact, .. } => Some(fact.clone()),
+                _ => None,
+            })
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
     for (item, st) in &state.items {
-        if k.scoped_identity {
-            // Link selection is asked as a group, never as an identity merge.
-            if link_parent_entities.contains(&reg.canon(item)) {
-                groups.0.remove(&question_id("new_entity", item.as_str()));
-            }
+        // Redundant link parents are asked only through the open group, never as an identity merge.
+        if link_parent_entities.contains(&reg.canon(item)) {
+            groups.0.remove(&question_id("new_entity", item.as_str()));
             continue;
+        }
+        if k.scoped_identity {
+            // Format 2 stamps NewEntity on every new-item reference; once those
+            // doubts are settled, second pass must not invent fresh uncertainty.
+            // Liveness is the live fact map: planned events never join the item
+            // state. An item whose doubted fact was dropped without the doubt
+            // ever being settled still qualifies.
+            let canon_item = reg.canon(item);
+            let mentions_item = |f: &Fact| matches!(&f.body,
+                FactBody::Item { item: fact_item, .. } if reg.canon(fact_item) == canon_item);
+            let has_open_new_entity = state
+                .facts
+                .values()
+                .any(|f| f.doubts.contains(&Doubt::NewEntity) && mentions_item(f))
+                || k.records.iter().any(|r| match r {
+                    Record::Fact(f) if f.doubts.contains(&Doubt::NewEntity)
+                        && !state.facts.contains_key(&f.id)
+                        && !settled_new_entity.contains(&f.id) => mentions_item(f),
+                    _ => false,
+                });
+            if !has_open_new_entity {
+                continue;
+            }
         }
         let Some(e) = reg.get(item).filter(|e| !e.confirmed) else { continue };
         let facts = || st.facts.iter().filter_map(|id| state.facts.get(id));
@@ -627,7 +671,13 @@ fn answer_link(kb: &Kb, q: &Question, choice: &AnswerOption, now: DateTime<Fixed
         AnswerOption::LinkDismiss => (Vec::new(), Vec::new(), all),
         _ => bail!("that answer is not offered for this question"),
     };
-    feedback::decide(
+    // Confirming any link to this parent affirms the parent entity itself. In every
+    // terminal outcome the bundled NewEntity doubt on parent facts is settled so it
+    // never re-emerges as a separate question; parent facts are never retracted and
+    // identity is not confirmed by reject/dismiss.
+    let confirm_parent = matches!(choice, AnswerOption::LinkBoth | AnswerOption::LinkSubset(_));
+    let parent = link.parent.clone();
+    feedback::decide_with_corrections(
         kb,
         &feedback::DecisionRequest {
             expected_revision: link.revision.clone(),
@@ -639,6 +689,35 @@ fn answer_link(kb: &Kb, q: &Question, choice: &AnswerOption, now: DateTime<Fixed
             exclude: false,
         },
         now,
+        move |m, batch_id| {
+            let parent_canon = m.reg.canon(&parent);
+            let mut fact_ids: Vec<FactId> = m.st.facts.values()
+                .filter(|f| f.doubts.contains(&Doubt::NewEntity) && matches!(&f.body,
+                    FactBody::Item { item, .. } if m.reg.canon(item) == parent_canon))
+                .map(|f| f.id.clone())
+                .collect();
+            fact_ids.sort();
+            fact_ids.dedup();
+            let mut records = Vec::new();
+            let mut push = |op: CorrectionOp, resolves: Option<Vec<Doubt>>| {
+                records.push(Record::Correction(Correction {
+                    id: new_fact_id(),
+                    batch: batch_id.clone(),
+                    op,
+                    source: CorrectionSource::Owner,
+                    status: Status::Confirmed,
+                    resolves,
+                    at: now,
+                }));
+            };
+            if confirm_parent && m.reg.get(&parent).is_some_and(|e| !e.confirmed) {
+                push(CorrectionOp::ConfirmEntity { entity: parent.clone() }, None);
+            }
+            for fid in fact_ids {
+                push(CorrectionOp::Confirm { fact: fid }, Some(vec![Doubt::NewEntity]));
+            }
+            records
+        },
     )
 }
 
@@ -1069,55 +1148,96 @@ fn batch_at(k: &Knowledge, batch: &BatchId) -> DateTime<FixedOffset> {
     at.unwrap_or_else(|| DateTime::parse_from_rfc3339("1970-01-01T00:00:00+00:00").unwrap())
 }
 
-fn batch_undone(k: &Knowledge, reg: &Registry, state: &State, batch: &BatchId, live_correction: bool) -> bool {
-    if live_correction { return false; }
-    let mut had = false;
-    let mut all_gone = true;
-    for r in &k.records {
-        if matches!(r, Record::Correction(c) if c.batch == *batch) { had = true; }
-        if let Record::Fact(f) = r {
-            if f.batch == *batch {
-                had = true;
-                if state.facts.contains_key(&f.id) {
-                    all_gone = false;
-                }
-            }
-        }
-    }
-    for e in k.entities.iter().filter(|e| e.batch == *batch) {
-        if let EntityOp::Create { id, .. } = &e.op {
-            had = true;
-            if reg.get(id).is_some() {
-                all_gone = false;
-            }
-        }
-    }
-    had && all_gone
+fn entity_has_alias(reg: &Registry, id: &EntityId, alias: &str) -> bool {
+    reg.get(id).is_some_and(|ent| {
+        let folded = fold(alias);
+        ent.aliases.iter().any(|a| fold(a) == folded)
+    })
 }
 
-fn batch_can_undo(k: &Knowledge, reg: &Registry, state: &State, batch: &BatchId) -> bool {
-    for r in &k.records {
-        if let Record::Fact(f) = r {
-            if f.batch == *batch && state.facts.contains_key(&f.id) {
-                return true;
-            }
-        }
+/// Shared read of undo-relevant state so `list_batches` flags and `undo_batch`
+/// agree on exactly which batches and items can still be undone.
+struct UndoContext {
+    active_ids: BTreeSet<AssertionId>,
+    withdrawn: BTreeSet<AssertionId>,
+    live_corrections: BTreeSet<FactId>,
+}
+
+impl UndoContext {
+    fn new(k: &Knowledge, reg: &Registry) -> Self {
+        let day = relationships::projection_day(k);
+        let active_ids = relationships::active_assertions_for_reg(k, reg, day)
+            .into_iter().map(|(a, _)| a.id.clone()).collect();
+        let withdrawn = relationships::decision_replay(&k.assertions, day).withdrawn;
+        let corrections: Vec<Correction> = k.records.iter().filter_map(|r| match r {
+            Record::Correction(c) => Some(c.clone()),
+            _ => None,
+        }).collect();
+        let live_corrections = resolve_corrections(&corrections, true)
+            .into_iter().map(|c| c.id).collect();
+        Self { active_ids, withdrawn, live_corrections }
     }
-    for e in k.entities.iter().filter(|e| e.batch == *batch) {
-        match &e.op {
-            EntityOp::Create { id, .. } if reg.get(id).is_some() => return true,
-            EntityOp::Alias { id, alias } => {
-                if let Some(ent) = reg.get(id) {
-                    let folded = fold(alias);
-                    if ent.aliases.iter().any(|a| fold(a) == folded) {
-                        return true;
+
+    /// Returns `(undone, can_undo)`. Assertion items are undone once inactive
+    /// (covering Reject, Dismiss, Forget, Edit/supersession and retraction), and
+    /// decision items once withdrawn by an active reversal.
+    fn flags(&self, k: &Knowledge, reg: &Registry, state: &State, batch: &BatchId) -> (bool, bool) {
+        let mut had = false;
+        let mut all_gone = true;
+        let mut can_undo = false;
+        for r in &k.records {
+            match r {
+                Record::Fact(f) if f.batch == *batch => {
+                    had = true;
+                    if state.facts.contains_key(&f.id) {
+                        all_gone = false;
+                        can_undo = true;
                     }
                 }
+                Record::Correction(c) if c.batch == *batch => {
+                    had = true;
+                    if self.live_corrections.contains(&c.id) {
+                        all_gone = false;
+                        can_undo = true;
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
+        let mut created_seen = BTreeSet::new();
+        for e in k.entities.iter().filter(|e| e.batch == *batch) {
+            match &e.op {
+                EntityOp::Create { id, .. } if created_seen.insert(id.clone()) => {
+                    had = true;
+                    if reg.get(id).is_some() {
+                        all_gone = false;
+                        can_undo = true;
+                    }
+                }
+                EntityOp::Alias { id, alias } => {
+                    had = true;
+                    if entity_has_alias(reg, id, alias) {
+                        all_gone = false;
+                        can_undo = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        for a in k.assertions.iter().filter(|a| a.batch == *batch) {
+            had = true;
+            let gone = if matches!(a.body, AssertionBody::Decision { .. }) {
+                self.withdrawn.contains(&a.id)
+            } else {
+                !self.active_ids.contains(&a.id)
+            };
+            if !gone {
+                all_gone = false;
+                can_undo = true;
+            }
+        }
+        (had && all_gone, can_undo)
     }
-    false
 }
 
 /// Newest-first history of complete filing and owner batches.
@@ -1151,13 +1271,7 @@ pub fn list_batches(k: &Knowledge, notes: &[Note], reg: &Registry, state: &State
         _ => None,
     }).collect();
     let target = |id: &FactId| originals.get(id).map_or_else(|| format!("change {id}"), |f| describe(f, reg));
-    let corrections: Vec<_> = k.records.iter().filter_map(|r| match r {
-        Record::Correction(c) => Some(c.clone()),
-        _ => None,
-    }).collect();
-    let live_batches: BTreeSet<_> = resolve_corrections(&corrections, true).into_iter().map(|c| c.batch).collect();
-    let day = relationships::projection_day(k);
-    let replay = relationships::decision_replay(&k.assertions, day);
+    let undo_ctx = UndoContext::new(k, reg);
     let assertion_by_id: BTreeMap<&AssertionId, &Assertion> =
         k.assertions.iter().map(|a| (&a.id, a)).collect();
 
@@ -1237,35 +1351,7 @@ pub fn list_batches(k: &Knowledge, notes: &[Note], reg: &Registry, state: &State
                     NotePreview { id, preview }
                 })
                 .collect();
-            let live_correction = live_batches.contains(&batch);
-            let (undone, can_undo) = if batch_assertions.is_empty() {
-                let undone = batch_undone(k, reg, state, &batch, live_correction);
-                let can_undo = live_correction || (!undone && batch_can_undo(k, reg, state, &batch));
-                (undone, can_undo)
-            } else {
-                let assertion_undone = |a: &Assertion| match &a.body {
-                    AssertionBody::Decision { .. } => replay.withdrawn.contains(&a.id),
-                    _ => matches!(
-                        replay.actions.get(&a.id),
-                        Some(DecisionAction::Reject | DecisionAction::Forget | DecisionAction::Edit)
-                    ),
-                };
-                let has_legacy = k.records.iter().any(|r| match r {
-                    Record::Fact(f) => f.batch == batch,
-                    Record::Correction(c) => c.batch == batch,
-                }) || k.entities.iter().any(|e| e.batch == batch);
-                let legacy_ok = if has_legacy {
-                    batch_undone(k, reg, state, &batch, live_correction)
-                } else {
-                    true
-                };
-                let assertions_all_undone = batch_assertions.iter().all(|a| assertion_undone(a));
-                let undone = legacy_ok && assertions_all_undone;
-                let can_undo = live_correction || (!undone
-                    && (batch_can_undo(k, reg, state, &batch)
-                        || batch_assertions.iter().any(|a| !assertion_undone(a))));
-                (undone, can_undo)
-            };
+            let (undone, can_undo) = undo_ctx.flags(k, reg, state, &batch);
             BatchSummary { batch, at, notes, facts, undone, can_undo }
         })
         .collect();
@@ -1317,27 +1403,34 @@ fn describe_assertion_batch(
 }
 
 /// Undo a batch by appending records: retractions for legacy rows and
-/// `Decision` reversals (or withdrawals) for assertion rows. Re-reading under the
+/// `Decision` reversals (or withdrawals) for assertion rows, all committed in ONE
+/// completed correction batch before a single end marker. Re-reading under the
 /// writer lease keeps unrelated batches and corrections untouched.
 pub fn undo_batch(kb: &Kb, batch: &BatchId, now: DateTime<FixedOffset>) -> Result<BatchId> {
     let _lease = filer::write_lock(kb)?;
     let w = Memory::load(kb)?;
-    let mut b = Batch::new(now);
+    let ctx = UndoContext::new(&w.k, &w.reg);
+
+    let batch_id = new_batch_id();
+    let mut b = Batch { id: batch_id.clone(), now, records: Vec::new(), entities: Vec::new() };
     for r in &w.k.records {
         match r {
-            Record::Fact(f) if f.batch == *batch => b.correct(CorrectionOp::Retract { fact: f.id.clone() }),
-            Record::Correction(c) if c.batch == *batch => b.correct(CorrectionOp::Retract { fact: c.id.clone() }),
+            Record::Fact(f) if f.batch == *batch && w.st.facts.contains_key(&f.id) => {
+                b.correct(CorrectionOp::Retract { fact: f.id.clone() });
+            }
+            Record::Correction(c) if c.batch == *batch && ctx.live_corrections.contains(&c.id) => {
+                b.correct(CorrectionOp::Retract { fact: c.id.clone() });
+            }
             _ => {}
         }
     }
-    let mut created = Vec::new();
+    let mut created = BTreeSet::new();
     for e in w.k.entities.iter().filter(|e| e.batch == *batch) {
         match &e.op {
-            EntityOp::Create { id, .. } if !created.contains(id) => {
-                created.push(id.clone());
+            EntityOp::Create { id, .. } if created.insert(id.clone()) && w.reg.get(id).is_some() => {
                 b.correct(CorrectionOp::RetractEntity { entity: id.clone() });
             }
-            EntityOp::Alias { id, alias } => {
+            EntityOp::Alias { id, alias } if entity_has_alias(&w.reg, id, alias) => {
                 b.correct(CorrectionOp::RetractAlias { entity: id.clone(), alias: alias.clone() })
             }
             _ => {}
@@ -1345,24 +1438,20 @@ pub fn undo_batch(kb: &Kb, batch: &BatchId, now: DateTime<FixedOffset>) -> Resul
     }
 
     let day = relationships::projection_day(&w.k);
-    let active_ids: BTreeSet<AssertionId> = relationships::active_assertions_for(&w.k, day)
-        .into_iter().map(|(a, _)| a.id.clone()).collect();
-    let replay = relationships::decision_replay(&w.k.assertions, day);
     let mut to_reverse: Vec<AssertionId> = Vec::new();
     let mut to_forget: Vec<AssertionId> = Vec::new();
     for a in w.k.assertions.iter().filter(|a| a.batch == *batch) {
         if matches!(a.body, AssertionBody::Decision { .. }) {
-            if !replay.withdrawn.contains(&a.id) {
+            if !ctx.withdrawn.contains(&a.id) {
                 to_reverse.push(a.id.clone());
             }
-        } else if active_ids.contains(&a.id) {
+        } else if ctx.active_ids.contains(&a.id) {
             to_forget.push(a.id.clone());
         }
     }
     to_reverse.sort();
     to_forget.sort();
 
-    let dec_batch_id = new_batch_id();
     let mut dec_assertions: Vec<Assertion> = Vec::new();
     let make = |action: DecisionAction, targets: Vec<AssertionId>, predecessor_heads: Vec<AssertionId>| {
         let project = targets.first()
@@ -1372,7 +1461,7 @@ pub fn undo_batch(kb: &Kb, batch: &BatchId, now: DateTime<FixedOffset>) -> Resul
             v: VERSION,
             id: new_assertion_id(),
             device: kb.device.clone(),
-            batch: dec_batch_id.clone(),
+            batch: batch_id.clone(),
             at: now,
             origin: crate::assertions::AssertionOrigin::Owner,
             status: Status::Confirmed,
@@ -1402,12 +1491,7 @@ pub fn undo_batch(kb: &Kb, batch: &BatchId, now: DateTime<FixedOffset>) -> Resul
     if b.records.is_empty() && dec_assertions.is_empty() {
         bail!("no such batch, or nothing in it to undo: {batch}");
     }
-    if !b.records.is_empty() {
-        store::append_batch(kb, &b.id, &b.records, &b.entities, &[], now)?;
-    }
-    if !dec_assertions.is_empty() {
-        store::append_batch_with_assertions(kb, &dec_batch_id, &[], &[], &[], &dec_assertions, now)?;
-    }
+    store::append_batch_with_assertions(kb, &batch_id, &b.records, &b.entities, &[], &dec_assertions, now)?;
     filer::after_write_locked(kb, &format!("undo batch {batch}"))?;
-    Ok(if !b.records.is_empty() { b.id } else { dec_batch_id })
+    Ok(batch_id)
 }

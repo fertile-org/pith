@@ -495,7 +495,7 @@ pub(crate) fn compute_on(k: &Knowledge, notes: &[Note], reg: &Registry, day: Nai
         AssertionBody::Event { fact, .. } => Some(fact),
         _ => None,
     }).collect();
-    let active: HashSet<_> = crate::relationships::active_assertions_for(k, day).into_iter()
+    let active: HashSet<_> = crate::relationships::active_assertions_for_reg(k, reg, day).into_iter()
         .filter_map(|(assertion, _)| match &assertion.body {
             AssertionBody::Event { fact, .. } => Some(fact),
             _ => None,
