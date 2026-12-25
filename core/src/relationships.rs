@@ -693,23 +693,30 @@ fn claim_project(
     a: &Assertion,
     reg: &Registry,
     state: Option<&State>,
+    inferred: Option<&BTreeMap<EntityId, EntityId>>,
 ) -> Option<EntityId> {
     if let Some(project) = a.project.as_ref() {
         return Some(reg.canon(project));
     }
-    let state = state?;
     let (from, to) = match &a.body {
         AssertionBody::PartOf { from, to }
         | AssertionBody::RelatedTo { from, to }
         | AssertionBody::DependsOn { from, to } => (from, Some(to)),
         AssertionBody::BlockedBy { from, to, .. } => (from, to.as_ref()),
+        AssertionBody::Alias { subject, .. }
+        | AssertionBody::Subtype { subject, .. }
+        | AssertionBody::Preference { subject, .. } => (subject, None),
         _ => return None,
     };
     let from = reg.canon(from);
     let to = to.map(|id| reg.canon(id));
+    let lookup = |id: &EntityId| {
+        state.and_then(|state| item_project(state, id, reg))
+            .or_else(|| inferred.and_then(|projects| projects.get(id).cloned()))
+    };
     let scopes: BTreeSet<_> = std::iter::once(&from)
         .chain(to.as_ref())
-        .filter_map(|id| item_project(state, id, reg))
+        .filter_map(lookup)
         .collect();
     (scopes.len() == 1).then(|| scopes.into_iter().next().expect("one project"))
 }
@@ -719,6 +726,8 @@ fn sources_support_claim(
     retracted_facts: &BTreeSet<FactId>,
     reg: Option<&Registry>,
     state: Option<&State>,
+    inferred: Option<&BTreeMap<EntityId, EntityId>>,
+    speakers: &BTreeMap<FactId, EntityId>,
     honor_exclusions: bool,
 ) -> bool {
     let quotes: Vec<&str> = a.sources.iter()
@@ -730,8 +739,8 @@ fn sources_support_claim(
     }
     let named = |id: &EntityId| {
         quotes.iter().any(|quote| {
-            quote_supports_endpoints(reg, state, a, id, None, quote, honor_exclusions)
-                || quote_names_entity_with_opt(reg, state, a, id, quote, honor_exclusions)
+            quote_supports_endpoints(reg, state, inferred, a, id, None, quote, honor_exclusions)
+                || quote_names_entity_with_opt(reg, state, inferred, a, id, quote, honor_exclusions)
         })
     };
     match &a.body {
@@ -740,7 +749,7 @@ fn sources_support_claim(
         | AssertionBody::DependsOn { from, to } => named(from) && named(to),
         AssertionBody::BlockedBy { from, to, .. } => named(from) && to.as_ref().is_none_or(named),
         _ => quotes.iter().any(|quote| {
-            a.sources.iter().any(|s| s.quote == *quote && source_supports_claim_with(a, s, reg, state, honor_exclusions))
+            a.sources.iter().any(|s| s.quote == *quote && source_supports_claim_with(a, s, reg, state, inferred, speakers, honor_exclusions))
         }),
     }
 }
@@ -748,13 +757,14 @@ fn sources_support_claim(
 fn quote_names_entity_with_opt(
     reg: Option<&Registry>,
     state: Option<&State>,
+    inferred: Option<&BTreeMap<EntityId, EntityId>>,
     a: &Assertion,
     entity: &EntityId,
     quote: &str,
     honor_exclusions: bool,
 ) -> bool {
     if let Some(reg) = reg.filter(|r| r.get(entity).is_some()) {
-        let project = claim_project(a, reg, state);
+        let project = claim_project(a, reg, state, inferred);
         quote_names_entity_with(reg, project.as_ref(), entity, quote, honor_exclusions)
     } else {
         true
@@ -764,6 +774,7 @@ fn quote_names_entity_with_opt(
 fn quote_supports_endpoints(
     reg: Option<&Registry>,
     state: Option<&State>,
+    inferred: Option<&BTreeMap<EntityId, EntityId>>,
     a: &Assertion,
     from: &EntityId,
     to: Option<&EntityId>,
@@ -771,7 +782,7 @@ fn quote_supports_endpoints(
     honor_exclusions: bool,
 ) -> bool {
     if let Some(reg) = reg.filter(|r| r.get(from).is_some() && to.is_none_or(|id| r.get(id).is_some())) {
-        let project = claim_project(a, reg, state);
+        let project = claim_project(a, reg, state, inferred);
         quote_names_entity_with(reg, project.as_ref(), from, quote, honor_exclusions)
             && to.is_none_or(|id| quote_names_entity_with(reg, project.as_ref(), id, quote, honor_exclusions))
     } else {
@@ -780,14 +791,34 @@ fn quote_supports_endpoints(
     }
 }
 
+fn cited_speaker_supports(
+    a: &Assertion,
+    s: &crate::assertions::AssertionSource,
+    reg: Option<&Registry>,
+    state: Option<&State>,
+    speakers: &BTreeMap<FactId, EntityId>,
+) -> bool {
+    let Some(fact) = s.fact.as_ref() else { return false };
+    let speaker = state.and_then(|state| state.facts.get(fact).and_then(|fact| fact.speaker.as_ref()))
+        .or_else(|| speakers.get(fact));
+    let Some(speaker) = speaker else { return false };
+    let subject = match &a.body {
+        AssertionBody::Preference { subject, .. } | AssertionBody::Alias { subject, .. } => subject,
+        _ => return false,
+    };
+    reg.map(|reg| reg.canon(speaker) == reg.canon(subject)).unwrap_or(speaker == subject)
+}
+
 /// Whether a surviving source quote still semantically supports `a` on its own.
 fn source_supports_claim(
     a: &Assertion,
     s: &crate::assertions::AssertionSource,
     reg: Option<&Registry>,
     state: Option<&State>,
+    inferred: Option<&BTreeMap<EntityId, EntityId>>,
+    speakers: &BTreeMap<FactId, EntityId>,
 ) -> bool {
-    source_supports_claim_with(a, s, reg, state, true)
+    source_supports_claim_with(a, s, reg, state, inferred, speakers, true)
 }
 
 fn source_supports_claim_with(
@@ -795,6 +826,8 @@ fn source_supports_claim_with(
     s: &crate::assertions::AssertionSource,
     reg: Option<&Registry>,
     state: Option<&State>,
+    inferred: Option<&BTreeMap<EntityId, EntityId>>,
+    speakers: &BTreeMap<FactId, EntityId>,
     honor_exclusions: bool,
 ) -> bool {
     match &a.body {
@@ -802,17 +835,18 @@ fn source_supports_claim_with(
         AssertionBody::PartOf { from, to }
         | AssertionBody::RelatedTo { from, to }
         | AssertionBody::DependsOn { from, to } => {
-            quote_supports_endpoints(reg, state, a, from, Some(to), &s.quote, honor_exclusions)
+            quote_supports_endpoints(reg, state, inferred, a, from, Some(to), &s.quote, honor_exclusions)
         }
         AssertionBody::BlockedBy { from, to, .. } => {
-            quote_supports_endpoints(reg, state, a, from, to.as_ref(), &s.quote, honor_exclusions)
+            quote_supports_endpoints(reg, state, inferred, a, from, to.as_ref(), &s.quote, honor_exclusions)
         }
         AssertionBody::Alias { subject, value }
         | AssertionBody::Subtype { subject, value }
         | AssertionBody::Preference { subject, value } => {
             let hay = crate::text::fold(&s.quote);
             crate::extract::appears(&hay, &crate::text::fold(value))
-                && quote_names_entity_with_opt(reg, state, a, subject, &s.quote, honor_exclusions)
+                && (quote_names_entity_with_opt(reg, state, inferred, a, subject, &s.quote, honor_exclusions)
+                    || cited_speaker_supports(a, s, reg, state, speakers))
         }
         _ => true,
     }
@@ -823,6 +857,8 @@ fn exclusion_invalidates_quotes(
     retracted_facts: &BTreeSet<FactId>,
     reg: Option<&Registry>,
     state: Option<&State>,
+    inferred: Option<&BTreeMap<EntityId, EntityId>>,
+    speakers: &BTreeMap<FactId, EntityId>,
 ) -> bool {
     if a.origin == AssertionOrigin::Owner
         || !matches!(
@@ -836,9 +872,28 @@ fn exclusion_invalidates_quotes(
         return false;
     }
     let any = a.sources.iter().any(|s| s.fact.as_ref().is_none_or(|fact| !retracted_facts.contains(fact)));
-    let supported_now = sources_support_claim(a, retracted_facts, reg, state, true);
-    let supported_without_exclusions = sources_support_claim(a, retracted_facts, reg, state, false);
+    let supported_now = sources_support_claim(a, retracted_facts, reg, state, inferred, speakers, true);
+    let supported_without_exclusions = sources_support_claim(a, retracted_facts, reg, state, inferred, speakers, false);
     any && !supported_now && supported_without_exclusions
+}
+
+fn fact_speakers(k: &Knowledge) -> BTreeMap<FactId, EntityId> {
+    let mut facts: BTreeMap<FactId, crate::records::Fact> = BTreeMap::new();
+    let mut corrections = Vec::new();
+    for record in &k.records {
+        match record {
+            Record::Fact(fact) => {
+                facts.insert(fact.id.clone(), fact.clone());
+            }
+            Record::Correction(correction) => corrections.push(correction.clone()),
+        }
+    }
+    for correction in effective_corrections(&corrections) {
+        if let CorrectionOp::Retract { fact } = correction.op {
+            facts.remove(&fact);
+        }
+    }
+    facts.into_iter().filter_map(|(id, fact)| fact.speaker.map(|speaker| (id, speaker))).collect()
 }
 
 fn inferred_item_projects(k: &Knowledge, reg: &Registry) -> BTreeMap<EntityId, EntityId> {
@@ -869,10 +924,21 @@ fn inferred_item_projects(k: &Knowledge, reg: &Registry) -> BTreeMap<EntityId, E
             _ => {}
         }
     }
+    let planned: BTreeSet<_> = k.assertions.iter().filter_map(|assertion| match &assertion.body {
+        crate::assertions::AssertionBody::Event { fact, role: crate::assertions::EventRole::Planned, .. } => Some(fact.clone()),
+        _ => None,
+    }).collect();
     let mut ordered: Vec<_> = facts.values().filter(|fact| {
         matches!(fact.body, FactBody::Item { op, .. } if !matches!(op, ItemOp::Plan))
+            && !planned.contains(&fact.id)
     }).collect();
-    ordered.sort_by(|a, b| (a.at, &a.id).cmp(&(b.at, &b.id)));
+    ordered.sort_by(|a, b| {
+        let a_cap = k.captured.get(&a.note).copied().unwrap_or(a.at);
+        let b_cap = k.captured.get(&b.note).copied().unwrap_or(b.at);
+        let a_date = a.when.as_ref().map(crate::state::start_of).unwrap_or_else(|| a_cap.date_naive());
+        let b_date = b.when.as_ref().map(crate::state::start_of).unwrap_or_else(|| b_cap.date_naive());
+        (a_date, a_cap, &a.id).cmp(&(b_date, b_cap, &b.id))
+    });
     let mut assigned: BTreeMap<EntityId, EntityId> = BTreeMap::new();
     let mut latest: BTreeMap<EntityId, EntityId> = BTreeMap::new();
     for fact in ordered {
@@ -941,6 +1007,7 @@ fn active_assertions_inner<'a>(
     registry_exclusions: &[(Correction, BeliefExclusion)],
     state: Option<&State>,
     inferred: Option<&BTreeMap<EntityId, EntityId>>,
+    speakers: &BTreeMap<FactId, EntityId>,
 ) -> (Vec<(&'a Assertion, bool)>, DecisionReplay) {
     let mut replay = decision_replay(assertions, day);
     let by_id: BTreeMap<&AssertionId, &Assertion> =
@@ -1056,6 +1123,11 @@ fn active_assertions_inner<'a>(
     // Least fixed point over depends_on: unsupported cycles never bootstrap
     // themselves. When cited evidence or a dependency fails, surviving sources
     // must still semantically support the claim independently of failed notes.
+    let replaced_now: BTreeSet<AssertionId> = cands
+        .values()
+        .filter(|(_, confirmed)| *confirmed)
+        .flat_map(|(a, _)| a.replaces.iter().cloned())
+        .collect();
     let mut supported: BTreeSet<AssertionId> = BTreeSet::new();
     loop {
         let mut changed = false;
@@ -1064,10 +1136,11 @@ fn active_assertions_inner<'a>(
                 continue;
             }
             let is_active = |d: &AssertionId| {
-                (supported.contains(d) || replay.applied.contains(d))
+                !replaced_now.contains(d)
+                    && (supported.contains(d) || replay.applied.contains(d))
                     && by_id.get(d).is_none_or(|dep| !relationship_excluded_from_graph(dep, &replay, reg, state, inferred))
             };
-            let add = if exclusion_invalidates_quotes(a, retracted_facts, reg, state) {
+            let add = if exclusion_invalidates_quotes(a, retracted_facts, reg, state, inferred, speakers) {
                 false
             } else if !a.depends_on.is_empty() && a.depends_on.iter().all(is_active) {
                 true
@@ -1084,7 +1157,7 @@ fn active_assertions_inner<'a>(
                 }
                 live_sources(a, retracted_facts)
                     .iter()
-                    .any(|s| !tainted.contains(&s.note) && source_supports_claim(a, s, reg, state))
+                    .any(|s| !tainted.contains(&s.note) && source_supports_claim(a, s, reg, state, inferred, speakers))
             };
             if add {
                 supported.insert((*id).clone());
@@ -1135,10 +1208,12 @@ pub(crate) fn active_assertions_for_reg_in<'a>(
     day: NaiveDate,
     state: Option<&State>,
 ) -> Vec<(&'a Assertion, bool)> {
-    let inferred = state.is_none().then(|| inferred_item_projects(k, reg));
+    let inferred = inferred_item_projects(k, reg);
+    let speakers = fact_speakers(k);
     active_assertions_inner(
         &k.assertions, day, &retracted_fact_ids(&k.records), Some(reg), &registry_alias_exclusions(&k.records), state,
-        inferred.as_ref(),
+        Some(&inferred),
+        &speakers,
     ).0
 }
 
@@ -1147,7 +1222,7 @@ pub fn active_assertions(
     assertions: &[Assertion],
     day: NaiveDate,
 ) -> Vec<(&Assertion, bool)> {
-    active_assertions_inner(assertions, day, &BTreeSet::new(), None, &[], None, None).0
+    active_assertions_inner(assertions, day, &BTreeSet::new(), None, &[], None, None, &BTreeMap::new()).0
 }
 
 /// Exclusions from decisions still active on `day`. Withdrawn exclusions drop out.
@@ -1160,7 +1235,7 @@ pub fn unresolved_successors(
     assertions: &[Assertion],
     day: NaiveDate,
 ) -> Vec<BTreeSet<AssertionId>> {
-    active_assertions_inner(assertions, day, &BTreeSet::new(), None, &[], None, None).1.unresolved
+    active_assertions_inner(assertions, day, &BTreeSet::new(), None, &[], None, None, &BTreeMap::new()).1.unresolved
 }
 
 /// Synced decisions quarantined because of dependency cycles (and their dependents).

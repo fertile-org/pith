@@ -53,6 +53,10 @@ impl Cache {
         let m = match self.0.as_ref().filter(|(path, _)| path == &root) {
             Some((_, old)) if same_inputs(old, &notes, &k) => return Arc::clone(old),
             Some((_, old)) => {
+                let mut k = k;
+                for note in &notes {
+                    k.captured.insert(note.id.clone(), note.captured_at);
+                }
                 let reg = Registry::from_knowledge(&k);
                 let (st, _) = state::advance(old, &k, &notes, &reg);
                 Memory { notes, k, reg, st }

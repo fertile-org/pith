@@ -89,7 +89,10 @@ impl Memory {
         Ok(Self::from_parts(notes, k))
     }
 
-    pub fn from_parts(notes: Vec<Note>, k: Knowledge) -> Self {
+    pub fn from_parts(notes: Vec<Note>, mut k: Knowledge) -> Self {
+        for note in &notes {
+            k.captured.insert(note.id.clone(), note.captured_at);
+        }
         let reg = Registry::from_knowledge(&k);
         let st = state::compute(&k, &notes, &reg);
         Self { notes, k, reg, st }

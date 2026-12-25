@@ -35,6 +35,9 @@ pub struct Knowledge {
     pub batch_ends: BTreeMap<BatchId, DateTime<FixedOffset>>,
     /// Lines skipped while loading (path:line: reason).
     pub warnings: Vec<String>,
+    /// Note capture times used to replay item projects the same way State does.
+    /// Not persisted; filled when knowledge is loaded or assembled with notes.
+    pub captured: BTreeMap<NoteId, DateTime<FixedOffset>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -410,25 +413,26 @@ fn load_snapshot(
         Record::Fact(f) => ends.contains_key(&f.batch) && keeps(&f.note, &f.batch),
         Record::Correction(c) => ends.contains_key(&c.batch),
     });
+    let read_notes;
+    let notes = match notes {
+        Some(notes) => notes,
+        None => {
+            read_notes = inbox::read_all(kb)?;
+            &read_notes
+        }
+    };
     let mut assertions = Vec::new();
     if !candidates.is_empty() {
-        let read_notes;
-        let notes = match notes {
-            Some(notes) => notes,
-            None => {
-                read_notes = inbox::read_all(kb)?;
-                &read_notes
-            }
-        };
         let evidence = Evidence::new(notes, records.iter(), &lines);
         assertions.extend(history.values().filter(|assertion| {
             candidates.contains(&assertion.id) && evidence.supports(assertion)
         }).cloned());
     }
     let batch_ends = ends.into_iter().collect();
+    let captured = notes.iter().map(|note| (note.id.clone(), note.captured_at)).collect();
     Ok((Knowledge {
         scoped_identity: format == crate::assertions::VERSION,
-        records, entities, assertions, filed: lines, batch_ends, warnings,
+        records, entities, assertions, filed: lines, batch_ends, warnings, captured,
     }, history))
 }
 

@@ -344,7 +344,7 @@ pub fn derive(k: &Knowledge, reg: &Registry, state: &State) -> Vec<Question> {
                     facts.sort();
                     facts.dedup();
                     let excerpts = a.sources.iter().map(|s| SourceExcerpt {
-                        note: s.note.clone(), quote: s.quote.clone(), fact: s.fact.clone(),
+                        note: s.note.clone(), quote: s.quote.clone(), fact: s.fact.clone(), historical: false,
                     }).collect();
                     group_at = Some(group_at.map_or(a.at, |cur: DateTime<FixedOffset>| cur.max(a.at)));
                     candidates.push(LinkCandidateView {

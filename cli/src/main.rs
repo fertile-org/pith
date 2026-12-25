@@ -256,7 +256,11 @@ fn run_memory(kb: &Kb, command: MemoryCommand, input: &mut dyn BufRead) -> Resul
             }
             println!("{decision:?}: {}", preview.entry.belief);
             for excerpt in &preview.entry.excerpts {
-                println!("  “{}”", excerpt.quote);
+                if excerpt.historical {
+                    println!("  Historical: “{}”", excerpt.quote);
+                } else {
+                    println!("  “{}”", excerpt.quote);
+                }
             }
             if reviewed(input)? {
                 println!("{}", feedback::decide_registry(kb, &key, &revision, decision, now())?);

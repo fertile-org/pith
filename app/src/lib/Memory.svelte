@@ -300,7 +300,9 @@
           <p class="muted"><strong>Affected:</strong> {entry.affected.map(name).join(", ")}</p>
         {/if}
         {#each entry.excerpts as excerpt}
-          <blockquote>“{excerpt.quote}” <a href={"#library?note=" + encodeURIComponent(excerpt.note)}>Source note</a></blockquote>
+          <blockquote class:historical={excerpt.historical}>
+            {#if excerpt.historical}<span class="muted">Historical:</span> {/if}“{excerpt.quote}” <a href={"#library?note=" + encodeURIComponent(excerpt.note)}>Source note</a>
+          </blockquote>
         {/each}
         <div class="row">
           {#if entry.kind === "exclusion"}
@@ -380,7 +382,9 @@
   {:else if review?.kind === "registry"}
     <p>{review.preview.entry.belief}</p>
     {#each review.preview.entry.excerpts as excerpt}
-      <blockquote>“{excerpt.quote}”</blockquote>
+      <blockquote class:historical={excerpt.historical}>
+        {#if excerpt.historical}<span class="muted">Historical:</span> {/if}“{excerpt.quote}”
+      </blockquote>
     {/each}
     {#if review.decision === "confirm"}
       <p>Accept this identity without merging it with another one.</p>

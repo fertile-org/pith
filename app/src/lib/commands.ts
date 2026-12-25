@@ -87,7 +87,7 @@ export type QuestionOption = {
   merge_into?: string | null;
 };
 
-export type SourceExcerpt = { note: string; quote: string; fact: string | null };
+export type SourceExcerpt = { note: string; quote: string; fact: string | null; historical?: boolean };
 export type LinkCandidate = {
   assertion: string;
   child: string;

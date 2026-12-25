@@ -207,10 +207,46 @@ fn project_supported_by_allowed_evidence(reg: &Registry, note: &str, written: &s
     if !named.is_empty() && !named.iter().any(|id| reg.canon(id) == reg.canon(resolved)) {
         return false;
     }
-    let excluded_only = supporting_names(reg, note, written, resolved).iter().any(|name| {
-        fold(name) != fold(&entity.name) && excluded_alias_match(reg, resolved, name, Some(resolved))
-    });
-    !excluded_only
+    false
+}
+
+fn stored_project_from_clause(
+    reg: &Registry,
+    name: Option<&String>,
+    ck: &Checks,
+    p: &mut Pending,
+) -> Option<EntityId> {
+    let name = name?;
+    let evidence = local_project_evidence(ck);
+    let scoped = reg.uses_scoped_identity();
+    let resolution = if scoped {
+        reg.resolve_scoped(EntityKind::Project, name, None, &ck.state.items)
+    } else {
+        reg.resolve(EntityKind::Project, name)
+    };
+    match resolution {
+        Resolution::Known(id) if project_supported_by_allowed_evidence(reg, &evidence, name, &id) => Some(id),
+        Resolution::New(_) | Resolution::Ambiguous { .. }
+            if appears(&evidence, &fold(name))
+                || crate::extract::named_projects(reg, &evidence).iter().any(|id| {
+                    reg.get(id).is_some_and(|e| fold(&e.name) == fold(name))
+                }) =>
+        {
+            Some(resolve(reg, EntityKind::Project, name, None, ck, p))
+        }
+        _ => {
+            p.doubt(Doubt::AmbiguousEntity);
+            None
+        }
+    }
+}
+
+fn project_named_in_evidence(reg: &Registry, evidence: &str, name: &str) -> bool {
+    appears(evidence, &fold(name))
+        || crate::extract::named_projects(reg, evidence).iter().any(|id| {
+            reg.canon(id).as_str() == name
+                || reg.get(id).is_some_and(|e| fold(&e.name) == fold(name) || e.id.as_str() == name)
+        })
 }
 
 fn evidence_excluded_in_scopes(
@@ -339,7 +375,7 @@ fn split_clauses(line: &str) -> Vec<String> {
     let chars: Vec<(usize, char)> = line.char_indices().collect();
     for (i, (idx, ch)) in chars.iter().enumerate() {
         let boundary = match ch {
-            ';' | '!' | '?' => true,
+            ';' | '!' | '?' | '\n' => true,
             '.' => {
                 if abbreviation_period(&line[start..*idx]) {
                     false
@@ -364,8 +400,15 @@ fn split_clauses(line: &str) -> Vec<String> {
     parts
 }
 
+fn folded_clauses(text: &str) -> Vec<String> {
+    text.lines()
+        .flat_map(|line| split_clauses(&fold(line)))
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
 fn clause_text_for_quote(line: &str, quote: &str, focus: Option<&str>) -> String {
-    let parts = split_clauses(line);
+    let parts = folded_clauses(line);
     let matches: Vec<_> = parts.iter().filter(|part| clause_quote_matches(part, quote)).cloned().collect();
     if matches.len() == 1 {
         return matches.into_iter().next().expect("one clause");
@@ -386,22 +429,25 @@ fn clause_text_for_quote(line: &str, quote: &str, focus: Option<&str>) -> String
             return focused_matches.into_iter().next().expect("one focused match");
         }
     }
-    if matches.len() > 1 {
-        return matches.into_iter().next().expect("first matching clause");
+    if parts.len() > 1 {
+        return String::new();
     }
-    line.to_string()
+    parts.into_iter().next().unwrap_or_else(|| fold(line))
 }
 
 fn located_line(ck: &Checks, quote: &str) -> String {
     locate(ck.prepared, quote)
-        .map(|i| fold(&ck.prepared.lines[i].text))
-        .unwrap_or_else(|| ck.note.to_string())
+        .map(|i| ck.prepared.lines[i].text.clone())
+        .unwrap_or_else(|| ck.prepared.note.text.clone())
 }
 
 fn clause_projects_for(reg: &Registry, ck: &Checks, quote: &str) -> Vec<EntityId> {
-    let from_quote = crate::extract::named_projects(reg, quote);
-    if !from_quote.is_empty() {
-        return from_quote;
+    let quote_clauses = folded_clauses(quote);
+    if quote_clauses.len() == 1 {
+        let from_quote = crate::extract::named_projects(reg, quote);
+        if !from_quote.is_empty() {
+            return from_quote;
+        }
     }
     let line = located_line(ck, quote);
     let clause = clause_text_for_quote(&line, quote, ck.focus);
@@ -409,12 +455,13 @@ fn clause_projects_for(reg: &Registry, ck: &Checks, quote: &str) -> Vec<EntityId
     if !from_clause.is_empty() {
         return from_clause;
     }
-    let from_line = crate::extract::named_projects(reg, &line);
-    if from_line.len() == 1 {
-        from_line
-    } else {
-        from_quote
+    if folded_clauses(&line).len() == 1 {
+        let from_line = crate::extract::named_projects(reg, &fold(&line));
+        if from_line.len() == 1 {
+            return from_line;
+        }
     }
+    Vec::new()
 }
 
 fn clause_projects(reg: &Registry, ck: &Checks) -> Vec<EntityId> {
@@ -423,7 +470,15 @@ fn clause_projects(reg: &Registry, ck: &Checks) -> Vec<EntityId> {
 
 fn local_project_evidence(ck: &Checks) -> String {
     let line = located_line(ck, ck.quote);
-    clause_text_for_quote(&line, ck.quote, ck.focus)
+    let clause = clause_text_for_quote(&line, ck.quote, ck.focus);
+    if !clause.is_empty() {
+        return clause;
+    }
+    if folded_clauses(ck.quote).len() == 1 {
+        ck.quote.to_string()
+    } else {
+        String::new()
+    }
 }
 
 fn speaker_scopes(
@@ -662,8 +717,19 @@ fn resolve_item(
             if fold(item) != title || !quote_in(&ck.prepared.note.text, &raw.quote) {
                 return None;
             }
-            let scope = scope.as_ref().map(|name| {
-                resolve(reg, EntityKind::Project, name, None, ck, &mut Pending::default())
+            let scope = scope.as_ref().and_then(|name| {
+                let evidence = fold(&raw.quote);
+                if !project_named_in_evidence(reg, &evidence, name) {
+                    return None;
+                }
+                match if reg.uses_scoped_identity() {
+                    reg.resolve_scoped(EntityKind::Project, name, None, &ck.state.items)
+                } else {
+                    reg.resolve(EntityKind::Project, name)
+                } {
+                    Resolution::Known(id) => Some(id),
+                    _ => None,
+                }
             });
             (project.is_none() || scope.as_ref() == project).then_some(scope)
         }).collect();
@@ -683,7 +749,7 @@ fn resolve_item(
 fn convert(reg: &Registry, raw: &RawFact, ck: &Checks, p: &mut Pending) -> FactBody {
     match &raw.body {
         RawBody::Item { op, item, to, to_status, due, project, text } => {
-            let stored_project = project.as_ref().map(|n| resolve(reg, EntityKind::Project, n, None, ck, p));
+            let stored_project = stored_project_from_clause(reg, project.as_ref(), ck, p);
             let clause = clause_projects(reg, ck);
             let mut scopes = item_person_scopes(reg, raw, item, stored_project.as_ref(), ck);
             let scope = scopes.first().cloned()
@@ -699,7 +765,7 @@ fn convert(reg: &Registry, raw: &RawFact, ck: &Checks, p: &mut Pending) -> FactB
             FactBody::Item { op: *op, item, to, to_status: *to_status, due: due.clone(), project: stored_project, text: text.clone() }
         }
         RawBody::Decision { op, project, text, target } => {
-            let project = project.as_ref().map(|n| resolve(reg, EntityKind::Project, n, None, ck, p));
+            let project = stored_project_from_clause(reg, project.as_ref(), ck, p);
             let target = match target {
                 Some(t) if (ck.known_fact)(t) => Some(t.clone()),
                 Some(_) => {
@@ -713,7 +779,7 @@ fn convert(reg: &Registry, raw: &RawFact, ck: &Checks, p: &mut Pending) -> FactB
         RawBody::Shipped { what, project, impact } => FactBody::Shipped {
             to_status: None,
             what: what.clone(),
-            project: project.as_ref().map(|n| resolve(reg, EntityKind::Project, n, None, ck, p)),
+            project: stored_project_from_clause(reg, project.as_ref(), ck, p),
             impact: impact.clone(),
         },
         RawBody::Metric { name, value, unit } => {
