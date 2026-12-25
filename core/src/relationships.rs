@@ -58,7 +58,6 @@ impl Graph {
         state: &State,
         day: NaiveDate,
     ) -> Self {
-        let items = &state.items;
         let mut graph = Self::default();
         let assertions: BTreeSet<_> = k.assertions.iter().map(|a| &a.id).collect();
         let replay = decision_replay(&k.assertions, day);
@@ -103,18 +102,18 @@ impl Graph {
             }
             let scopes: BTreeSet<_> = std::iter::once(&from)
                 .chain(to.as_ref())
-                .filter_map(|id| items.get(id).and_then(|item| item.project.as_ref()))
+                .filter_map(|id| item_project(state, id, reg))
                 .collect();
             if kind == EdgeKind::PartOf
                 && (scopes.len() > 1
                     || project
                         .as_ref()
-                        .is_some_and(|p| scopes.iter().any(|s| *s != p)))
+                        .is_some_and(|p| scopes.iter().any(|s| s != p)))
             {
                 continue;
             }
             let project = project.or_else(|| {
-                (scopes.len() == 1).then(|| (*scopes.first().expect("one project")).clone())
+                (scopes.len() == 1).then(|| scopes.first().expect("one project").clone())
             });
             if project.as_ref().is_some_and(|id| reg.is_retracted(id))
                 || is_excluded(&replay.exclusions, reg, project.as_ref(), kind, &from, to.as_ref())
@@ -656,7 +655,15 @@ fn quote_names_entity_with(
 ) -> bool {
     let Some(e) = reg.get(entity) else { return false };
     let hay = crate::text::fold(quote);
-    let scoped: Vec<String> = reg.scoped_aliases(project, entity).map(str::to_owned).collect();
+    let scoped: Vec<String> = if honor_exclusions {
+        reg.scoped_aliases(project, entity).map(str::to_owned).collect()
+    } else {
+        reg.historical_scoped_aliases(project, entity)
+            .chain(reg.historical_scoped_aliases(None, entity))
+            .chain(project.into_iter().flat_map(|id| reg.historical_scoped_aliases(Some(id), entity)))
+            .map(str::to_owned)
+            .collect()
+    };
     let aliases: Vec<&str> = if honor_exclusions {
         reg.aliases_in_scope(e, project).map(String::as_str).collect()
     } else {
@@ -694,6 +701,25 @@ fn claim_project(
     (scopes.len() == 1).then(|| scopes.into_iter().next().expect("one project"))
 }
 
+fn quote_supports_endpoints(
+    reg: Option<&Registry>,
+    state: Option<&State>,
+    a: &Assertion,
+    from: &EntityId,
+    to: Option<&EntityId>,
+    quote: &str,
+    honor_exclusions: bool,
+) -> bool {
+    if let Some(reg) = reg.filter(|r| r.get(from).is_some() && to.is_none_or(|id| r.get(id).is_some())) {
+        let project = claim_project(a, reg, state);
+        quote_names_entity_with(reg, project.as_ref(), from, quote, honor_exclusions)
+            && to.is_none_or(|id| quote_names_entity_with(reg, project.as_ref(), id, quote, honor_exclusions))
+    } else {
+        // Synthetic assertions without registered endpoints fall back to source-note support.
+        true
+    }
+}
+
 /// Whether a surviving source quote still semantically supports `a` on its own.
 fn source_supports_claim(
     a: &Assertion,
@@ -713,15 +739,13 @@ fn source_supports_claim_with(
 ) -> bool {
     match &a.body {
         AssertionBody::Event { fact, .. } => s.fact.as_ref() == Some(fact),
-        AssertionBody::PartOf { from, to } => {
-            if let Some(reg) = reg.filter(|r| r.get(from).is_some() && r.get(to).is_some()) {
-                let project = claim_project(a, reg, state);
-                quote_names_entity_with(reg, project.as_ref(), from, &s.quote, honor_exclusions)
-                    && quote_names_entity_with(reg, project.as_ref(), to, &s.quote, honor_exclusions)
-            } else {
-                // Synthetic assertions without registered endpoints fall back to source-note support.
-                true
-            }
+        AssertionBody::PartOf { from, to }
+        | AssertionBody::RelatedTo { from, to }
+        | AssertionBody::DependsOn { from, to } => {
+            quote_supports_endpoints(reg, state, a, from, Some(to), &s.quote, honor_exclusions)
+        }
+        AssertionBody::BlockedBy { from, to, .. } => {
+            quote_supports_endpoints(reg, state, a, from, to.as_ref(), &s.quote, honor_exclusions)
         }
         _ => true,
     }

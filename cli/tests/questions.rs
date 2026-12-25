@@ -256,3 +256,85 @@ fn identity_preview_discloses_assertion_only_alias_loss() {
     assert!(impact["aliases_removed"].as_array().unwrap().iter().any(|alias| alias == "Lan"),
         "CLI preview must disclose the assertion-only alias the merge removes: {impact}");
 }
+
+#[test]
+fn identity_preview_discloses_scoped_alias_loss() {
+    use pith_core::assertions::{Assertion, AssertionBody, AssertionOrigin, VERSION};
+    use pith_core::feedback::{self, DecisionRequest};
+    use pith_core::ids::new_assertion_id;
+    use pith_core::memory::Memory;
+
+    let dir = tempfile::tempdir().unwrap();
+    let kb = Kb::init(&dir.path().join("kb"), "Minh", &[]).unwrap();
+    std::fs::write(kb.facts_root().join("FORMAT"), "2\n").unwrap();
+    let at = DateTime::parse_from_rfc3339("2026-12-11T09:00:00+07:00").unwrap();
+    let from = EntityId::new("person/lan-tran");
+    let into = EntityId::new("person/lan-nguyen");
+    let topup = EntityId::new("project/topup");
+    let gift = EntityId::new("project/gift");
+    store::append_batch(&kb, &BatchId::new("b0"), &[], &[
+        EntityRecord { batch: BatchId::new("b0"), at, status: Status::Confirmed,
+            op: EntityOp::Create { id: topup.clone(), kind: EntityKind::Project, name: "Topup".into() } },
+        EntityRecord { batch: BatchId::new("b0"), at, status: Status::Confirmed,
+            op: EntityOp::Create { id: gift.clone(), kind: EntityKind::Project, name: "Gift".into() } },
+        EntityRecord { batch: BatchId::new("b0"), at, status: Status::Confirmed,
+            op: EntityOp::Create { id: from.clone(), kind: EntityKind::Person, name: "Lan Tran".into() } },
+        EntityRecord { batch: BatchId::new("b0"), at, status: Status::Confirmed,
+            op: EntityOp::Create { id: into.clone(), kind: EntityKind::Person, name: "Lan Nguyen".into() } },
+    ], &[], at).unwrap();
+    let save_alias = |subject: &EntityId, value: &str, project: &EntityId, batch: &str| {
+        let assertion = Assertion {
+            v: VERSION,
+            id: new_assertion_id(),
+            device: kb.device.clone(),
+            batch: BatchId::new(batch),
+            at,
+            origin: AssertionOrigin::Owner,
+            status: Status::Confirmed,
+            project: Some(project.clone()),
+            generated_from: None,
+            body: AssertionBody::Alias { subject: subject.clone(), value: value.into() },
+            valid_from: None,
+            valid_until: None,
+            sources: vec![],
+            depends_on: vec![],
+            replaces: vec![],
+        };
+        feedback::save_assertion(&kb, &assertion).unwrap();
+        assertion.id
+    };
+    save_alias(&into, "Lan", &gift, "b_gift_lan");
+    save_alias(&into, "Lan", &topup, "b_topup_lan");
+    let source_lan = save_alias(&from, "Lan", &topup, "b_source_lan");
+    save_alias(&from, "LT", &topup, "b_source_lt");
+    let kept_lt = save_alias(&into, "LT", &topup, "b_kept_lt");
+
+    let before = Memory::load(&kb).unwrap();
+    feedback::decide(&kb, &DecisionRequest {
+        expected_revision: before.decision_revision(),
+        candidate_ids: vec![source_lan.clone()],
+        forget: vec![source_lan],
+        exclude: true,
+        ..Default::default()
+    }, at).unwrap();
+    let after_lan = Memory::load(&kb).unwrap();
+    feedback::decide(&kb, &DecisionRequest {
+        expected_revision: after_lan.decision_revision(),
+        candidate_ids: vec![kept_lt.clone()],
+        forget: vec![kept_lt],
+        exclude: true,
+        ..Default::default()
+    }, at).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_pith"))
+        .args(["--kb", kb.root.to_str().unwrap(), "memory", "identity-preview", from.as_str(), into.as_str()])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let impact: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let removed = impact["aliases_removed"].as_array().unwrap();
+    assert!(removed.iter().any(|alias| alias.as_str().is_some_and(|value| value.contains("Lan"))),
+        "CLI preview must disclose Topup Lan loss even when Gift still has Lan: {impact}");
+    assert!(removed.iter().any(|alias| alias.as_str().is_some_and(|value| value.contains("LT"))),
+        "CLI preview must disclose source-side LT lost to the kept exclusion: {impact}");
+}

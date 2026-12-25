@@ -56,6 +56,8 @@ struct Checks<'a> {
     state: &'a State,
     /// The folded note text.
     note: &'a str,
+    /// The folded quote for the fact or correction being checked.
+    quote: &'a str,
     /// Folded names the owner @mentioned in their own text.
     owner_mentions: &'a [String],
     known_fact: &'a dyn Fn(&FactId) -> bool,
@@ -92,7 +94,15 @@ pub fn supported(
 
 fn excluded_alias_match(reg: &Registry, id: &EntityId, name: &str, project: Option<&EntityId>) -> bool {
     reg.get(id).is_some_and(|e| {
-        fold(&e.name) != fold(name) && reg.alias_excluded_in_scope(id, name, project)
+        if fold(&e.name) == fold(name) {
+            return false;
+        }
+        if reg.alias_excluded_in_scope(id, name, project) {
+            return true;
+        }
+        e.kind == EntityKind::Project
+            && project.is_none()
+            && reg.alias_excluded_in_scope(id, name, Some(id))
     })
 }
 
@@ -274,7 +284,7 @@ fn resolve_person(
 ) -> EntityId {
     let project = scopes.first();
     let resolved = resolve(reg, EntityKind::Person, name, project, ck, p);
-    if evidence_excluded_in_scopes(reg, ck.note, name, &resolved, scopes) {
+    if evidence_excluded_in_scopes(reg, ck.quote, name, &resolved, scopes) {
         p.doubt(Doubt::AmbiguousEntity);
         let id = if reg.uses_scoped_identity() {
             Registry::captured_entity_id(EntityKind::Person, name, &ck.prepared.note.id, project)
@@ -335,8 +345,11 @@ fn resolve(
             id
         }
         Resolution::Known(id) => {
-            if !supported(reg, ck.note, name, &id, project)
-                && !reg.scoped_aliases(project, &id).any(|a| appears(ck.note, &fold(a)))
+            // Person evidence comes from the fact quote. Project and item names
+            // can still be supported by the rest of the note.
+            let evidence = if kind == EntityKind::Person { ck.quote } else { ck.note };
+            if !supported(reg, evidence, name, &id, project)
+                && !reg.scoped_aliases(project, &id).any(|a| appears(evidence, &fold(a)))
             {
                 p.doubt(Doubt::AmbiguousEntity);
             }
@@ -564,11 +577,13 @@ fn build_fact(
 ) -> (Fact, Vec<String>) {
     let note_folded = fold(&prep.note.text);
     let owner_mentions: Vec<String> = prep.owner_mentions.iter().map(|m| fold(m)).collect();
+    let quote_folded = fold(&raw.quote);
     let ck = Checks {
         prepared: prep,
         note_facts,
         state,
         note: &note_folded,
+        quote: &quote_folded,
         owner_mentions: &owner_mentions,
         known_fact,
     };
@@ -598,7 +613,7 @@ fn build_fact(
     let speaker_project = speaker_scopes.first().cloned();
     let speaker = speaker_name.as_ref().map(|n| {
         let resolved = resolve(&run.reg, EntityKind::Person, n, speaker_project.as_ref(), &ck, p);
-        if evidence_excluded_in_scopes(&run.reg, ck.note, n, &resolved, &speaker_scopes) {
+        if evidence_excluded_in_scopes(&run.reg, ck.quote, n, &resolved, &speaker_scopes) {
             p.doubt(Doubt::AmbiguousEntity);
             let id = if run.reg.uses_scoped_identity() {
                 Registry::captured_entity_id(EntityKind::Person, n, &ck.prepared.note.id, speaker_project.as_ref())
@@ -785,11 +800,14 @@ pub(crate) fn validate_for_device(
             let op = match (c.op.as_str(), &c.with) {
                 ("retract", _) => CorrectionOp::Retract { fact: c.fact.clone() },
                 ("replace", Some(w)) => {
+                    let note_folded = fold(&prep.note.text);
+                    let quote_folded = fold(&c.quote);
                     let checks = Checks {
                         prepared: prep,
                         note_facts: &[],
                         state,
-                        note: &fold(&prep.note.text),
+                        note: &note_folded,
+                        quote: &quote_folded,
                         owner_mentions: &prep.owner_mentions.iter().map(|m| fold(m)).collect::<Vec<_>>(),
                         known_fact: &known_target,
                     };

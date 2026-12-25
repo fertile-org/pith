@@ -195,6 +195,11 @@ fn scoped_alias_hit(reg: &Registry, entity: &crate::entities::Entity, text: &str
 }
 
 fn alias_usable(reg: &Registry, entity: &crate::entities::Entity, alias: &str, projects: &[EntityId]) -> bool {
+    if entity.kind == EntityKind::Project
+        && reg.alias_excluded_in_scope(&entity.id, alias, Some(&entity.id))
+    {
+        return false;
+    }
     projects.is_empty()
         || projects.iter().all(|project| !reg.alias_excluded_in_scope(&entity.id, alias, Some(project)))
 }

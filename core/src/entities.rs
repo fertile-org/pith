@@ -71,6 +71,7 @@ pub struct Registry {
     retracted: BTreeSet<EntityId>,
     alias_history: BTreeMap<(EntityId, String), (BatchId, DateTime<FixedOffset>)>,
     scoped_aliases: BTreeMap<(Option<EntityId>, EntityId), BTreeSet<String>>,
+    historical_scoped_aliases: BTreeMap<(Option<EntityId>, EntityId), BTreeSet<String>>,
     scoped_alias_exclusions: BTreeMap<(EntityId, EntityId), BTreeSet<String>>,
     subtypes: BTreeMap<(Option<EntityId>, EntityId), String>,
     scoped_identity: bool,
@@ -159,6 +160,18 @@ impl Registry {
         }
         for (id, value) in blocked {
             reg.entities.get_mut(&id).expect("registry alias subject").aliases.retain(|a| a != &value);
+        }
+        for a in &k.assertions {
+            if a.status != crate::records::Status::Confirmed {
+                continue;
+            }
+            if let AssertionBody::Alias { subject, value } = &a.body {
+                let id = reg.canon(subject);
+                if reg.entities.contains_key(&id) {
+                    let project = a.project.as_ref().map(|project| reg.canon(project));
+                    reg.historical_scoped_aliases.entry((project, id)).or_default().insert(crate::text::nfc(value));
+                }
+            }
         }
         let mut assertions = active_assertions_for_reg(k, &reg, day);
         assertions.sort_by_key(|(a, _)| (a.at, &a.id));
@@ -358,6 +371,12 @@ impl Registry {
             .flat_map(|(_, names)| names.iter().map(String::as_str))
     }
 
+    /// Confirmed assertion aliases, including ones later forgotten or excluded.
+    pub fn historical_scoped_aliases(&self, project: Option<&EntityId>, id: &EntityId) -> impl Iterator<Item = &str> {
+        let key = (project.map(|p| self.canon(p)), self.canon(id));
+        self.historical_scoped_aliases.get(&key).into_iter().flatten().map(String::as_str)
+    }
+
     /// True when a scoped owner exclusion hides this registry alias in `project`.
     pub fn alias_excluded_in_scope(&self, id: &EntityId, alias: &str, project: Option<&EntityId>) -> bool {
         let Some(project) = project else { return false };
@@ -401,15 +420,24 @@ impl Registry {
         for e in self.entities.values().filter(|e| e.kind == kind) {
             let in_scope = kind != EntityKind::Item
                 || items.get(&e.id).and_then(|item| item.project.as_ref()) == project.as_ref();
-            let aliases = self.aliases_in_scope(e, project.as_ref());
+            let alias_project = if kind == EntityKind::Project {
+                Some(project.clone().unwrap_or_else(|| e.id.clone()))
+            } else {
+                project.clone()
+            };
+            let aliases = self.aliases_in_scope(e, alias_project.as_ref());
             let names = std::iter::once(e.name.as_str()).chain(aliases.map(String::as_str))
                 .filter(|_| in_scope)
-                .chain(self.scoped_aliases(project.as_ref(), &e.id))
+                .chain(self.scoped_aliases(project.as_ref(), &e.id).filter(|alias| {
+                    kind != EntityKind::Project
+                        || !self.alias_excluded_in_scope(&e.id, alias, alias_project.as_ref())
+                }))
                 .chain(
                     (kind == EntityKind::Project && project.is_none())
                         .then(|| self.scoped_aliases(Some(&e.id), &e.id))
                         .into_iter()
-                        .flatten(),
+                        .flatten()
+                        .filter(|alias| !self.alias_excluded_in_scope(&e.id, alias, Some(&e.id))),
                 );
             let mut matched = false;
             let mut similar_name = false;
