@@ -7,7 +7,7 @@ use crate::assertions::{
 use crate::conflicts::contradictory_actions;
 use crate::entities::Registry;
 use crate::ids::{AssertionId, EntityId, FactId, NoteId};
-use crate::records::{effective_corrections, Correction, CorrectionOp, Record, Status};
+use crate::records::{effective_corrections, Correction, CorrectionOp, FactBody, ItemOp, Record, Status};
 use crate::state::{item_project, State};
 use crate::store::Knowledge;
 use chrono::NaiveDate;
@@ -807,6 +807,13 @@ fn source_supports_claim_with(
         AssertionBody::BlockedBy { from, to, .. } => {
             quote_supports_endpoints(reg, state, a, from, to.as_ref(), &s.quote, honor_exclusions)
         }
+        AssertionBody::Alias { subject, value }
+        | AssertionBody::Subtype { subject, value }
+        | AssertionBody::Preference { subject, value } => {
+            let hay = crate::text::fold(&s.quote);
+            crate::extract::appears(&hay, &crate::text::fold(value))
+                && quote_names_entity_with_opt(reg, state, a, subject, &s.quote, honor_exclusions)
+        }
         _ => true,
     }
 }
@@ -834,11 +841,65 @@ fn exclusion_invalidates_quotes(
     any && !supported_now && supported_without_exclusions
 }
 
+fn inferred_item_projects(k: &Knowledge, reg: &Registry) -> BTreeMap<EntityId, EntityId> {
+    let mut facts: BTreeMap<FactId, crate::records::Fact> = BTreeMap::new();
+    let mut corrections = Vec::new();
+    for record in &k.records {
+        match record {
+            Record::Fact(fact) => {
+                facts.insert(fact.id.clone(), fact.clone());
+            }
+            Record::Correction(correction) => corrections.push(correction.clone()),
+        }
+    }
+    let originals = facts.clone();
+    for correction in effective_corrections(&corrections) {
+        match correction.op {
+            CorrectionOp::Retract { fact } => {
+                facts.remove(&fact);
+            }
+            CorrectionOp::Replace { fact, with, when } => {
+                if let Some(current) = facts.get_mut(&fact) {
+                    current.body = with;
+                    if when.is_some() {
+                        current.when = when;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut ordered: Vec<_> = facts.values().filter(|fact| {
+        matches!(fact.body, FactBody::Item { op, .. } if !matches!(op, ItemOp::Plan))
+    }).collect();
+    ordered.sort_by(|a, b| (a.at, &a.id).cmp(&(b.at, &b.id)));
+    let mut assigned: BTreeMap<EntityId, EntityId> = BTreeMap::new();
+    let mut latest: BTreeMap<EntityId, EntityId> = BTreeMap::new();
+    for fact in ordered {
+        let FactBody::Item { op, item, project, .. } = &fact.body else { continue };
+        let Some(project) = project else { continue };
+        let id = reg.canon(item);
+        latest.insert(id.clone(), reg.canon(project));
+        let assignment = matches!(op, ItemOp::Create | ItemOp::Assign);
+        let original_project = originals.get(&fact.id).and_then(|original| match &original.body {
+            FactBody::Item { project, .. } => project.as_ref(),
+            _ => None,
+        });
+        if assignment || matches!(op, ItemOp::LinkProject) || original_project != Some(project) {
+            assigned.insert(id, reg.canon(project));
+        }
+    }
+    let mut projects = latest;
+    projects.extend(assigned);
+    projects
+}
+
 fn relationship_excluded_from_graph(
     a: &Assertion,
     replay: &DecisionReplay,
     reg: Option<&Registry>,
     state: Option<&State>,
+    inferred: Option<&BTreeMap<EntityId, EntityId>>,
 ) -> bool {
     let Some(reg) = reg else { return false };
     let (kind, from, to) = match &a.body {
@@ -850,16 +911,21 @@ fn relationship_excluded_from_graph(
     };
     let from = reg.canon(from);
     let to = to.map(|id| reg.canon(id));
+    if reg.is_retracted(&from) || to.as_ref().is_some_and(|id| reg.is_retracted(id)) {
+        return true;
+    }
     let mut project = a.project.as_ref().map(|id| reg.canon(id));
     if project.is_none() {
-        if let Some(state) = state {
-            let scopes: BTreeSet<_> = std::iter::once(&from)
-                .chain(to.as_ref())
-                .filter_map(|id| item_project(state, id, reg))
-                .collect();
-            if scopes.len() == 1 {
-                project = Some(scopes.into_iter().next().expect("one project"));
-            }
+        let lookup = |id: &EntityId| {
+            state.and_then(|state| item_project(state, id, reg))
+                .or_else(|| inferred.and_then(|projects| projects.get(id).cloned()))
+        };
+        let scopes: BTreeSet<_> = std::iter::once(&from)
+            .chain(to.as_ref())
+            .filter_map(lookup)
+            .collect();
+        if scopes.len() == 1 {
+            project = Some(scopes.into_iter().next().expect("one project"));
         }
     }
     project.as_ref().is_some_and(|id| reg.is_retracted(id))
@@ -874,6 +940,7 @@ fn active_assertions_inner<'a>(
     reg: Option<&Registry>,
     registry_exclusions: &[(Correction, BeliefExclusion)],
     state: Option<&State>,
+    inferred: Option<&BTreeMap<EntityId, EntityId>>,
 ) -> (Vec<(&'a Assertion, bool)>, DecisionReplay) {
     let mut replay = decision_replay(assertions, day);
     let by_id: BTreeMap<&AssertionId, &Assertion> =
@@ -998,7 +1065,7 @@ fn active_assertions_inner<'a>(
             }
             let is_active = |d: &AssertionId| {
                 (supported.contains(d) || replay.applied.contains(d))
-                    && by_id.get(d).is_none_or(|dep| !relationship_excluded_from_graph(dep, &replay, reg, state))
+                    && by_id.get(d).is_none_or(|dep| !relationship_excluded_from_graph(dep, &replay, reg, state, inferred))
             };
             let add = if exclusion_invalidates_quotes(a, retracted_facts, reg, state) {
                 false
@@ -1068,8 +1135,10 @@ pub(crate) fn active_assertions_for_reg_in<'a>(
     day: NaiveDate,
     state: Option<&State>,
 ) -> Vec<(&'a Assertion, bool)> {
+    let inferred = state.is_none().then(|| inferred_item_projects(k, reg));
     active_assertions_inner(
         &k.assertions, day, &retracted_fact_ids(&k.records), Some(reg), &registry_alias_exclusions(&k.records), state,
+        inferred.as_ref(),
     ).0
 }
 
@@ -1078,7 +1147,7 @@ pub fn active_assertions(
     assertions: &[Assertion],
     day: NaiveDate,
 ) -> Vec<(&Assertion, bool)> {
-    active_assertions_inner(assertions, day, &BTreeSet::new(), None, &[], None).0
+    active_assertions_inner(assertions, day, &BTreeSet::new(), None, &[], None, None).0
 }
 
 /// Exclusions from decisions still active on `day`. Withdrawn exclusions drop out.
@@ -1091,7 +1160,7 @@ pub fn unresolved_successors(
     assertions: &[Assertion],
     day: NaiveDate,
 ) -> Vec<BTreeSet<AssertionId>> {
-    active_assertions_inner(assertions, day, &BTreeSet::new(), None, &[], None).1.unresolved
+    active_assertions_inner(assertions, day, &BTreeSet::new(), None, &[], None, None).1.unresolved
 }
 
 /// Synced decisions quarantined because of dependency cycles (and their dependents).

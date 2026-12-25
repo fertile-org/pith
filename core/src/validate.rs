@@ -61,6 +61,8 @@ struct Checks<'a> {
     /// Folded names the owner @mentioned in their own text.
     owner_mentions: &'a [String],
     known_fact: &'a dyn Fn(&FactId) -> bool,
+    /// Folded item title used to isolate a clause when the quote spans the line.
+    focus: Option<&'a str>,
 }
 
 /// True when the note names this entity: the written name, or any name or
@@ -201,6 +203,10 @@ fn project_supported_by_allowed_evidence(reg: &Registry, note: &str, written: &s
     if allowed {
         return true;
     }
+    let named = crate::extract::named_projects(reg, note);
+    if !named.is_empty() && !named.iter().any(|id| reg.canon(id) == reg.canon(resolved)) {
+        return false;
+    }
     let excluded_only = supporting_names(reg, note, written, resolved).iter().any(|name| {
         fold(name) != fold(&entity.name) && excluded_alias_match(reg, resolved, name, Some(resolved))
     });
@@ -321,12 +327,69 @@ fn clause_quote_matches(part: &str, quote: &str) -> bool {
     !stripped.is_empty() && fold(part).contains(stripped)
 }
 
-fn clause_text_for_quote(line: &str, quote: &str) -> String {
-    line.split(|c| c == '.' || c == ';')
-        .map(str::trim)
-        .find(|part| !part.is_empty() && clause_quote_matches(part, quote))
-        .unwrap_or(line)
-        .to_string()
+fn abbreviation_period(before: &str) -> bool {
+    let word = before.rsplit(|c: char| !c.is_alphanumeric()).next().unwrap_or("");
+    matches!(word, "dr" | "mr" | "mrs" | "ms" | "prof" | "st" | "jr" | "sr" | "vs" | "etc" | "mt" | "ft")
+        || word.chars().count() == 1
+}
+
+fn split_clauses(line: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let chars: Vec<(usize, char)> = line.char_indices().collect();
+    for (i, (idx, ch)) in chars.iter().enumerate() {
+        let boundary = match ch {
+            ';' | '!' | '?' => true,
+            '.' => {
+                if abbreviation_period(&line[start..*idx]) {
+                    false
+                } else {
+                    chars.get(i + 1).map(|(_, next)| next.is_whitespace()).unwrap_or(true)
+                }
+            }
+            _ => false,
+        };
+        if boundary {
+            let part = line[start..*idx].trim();
+            if !part.is_empty() {
+                parts.push(part.to_string());
+            }
+            start = idx + ch.len_utf8();
+        }
+    }
+    let tail = line[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail.to_string());
+    }
+    parts
+}
+
+fn clause_text_for_quote(line: &str, quote: &str, focus: Option<&str>) -> String {
+    let parts = split_clauses(line);
+    let matches: Vec<_> = parts.iter().filter(|part| clause_quote_matches(part, quote)).cloned().collect();
+    if matches.len() == 1 {
+        return matches.into_iter().next().expect("one clause");
+    }
+    if let Some(focus) = focus.filter(|focus| !focus.is_empty()) {
+        let focused: Vec<_> = parts.iter()
+            .filter(|part| appears(part, focus) || fold(part).contains(focus))
+            .cloned()
+            .collect();
+        if focused.len() == 1 {
+            return focused.into_iter().next().expect("one focused clause");
+        }
+        let focused_matches: Vec<_> = matches.iter()
+            .filter(|part| appears(part, focus) || fold(part).contains(focus))
+            .cloned()
+            .collect();
+        if focused_matches.len() == 1 {
+            return focused_matches.into_iter().next().expect("one focused match");
+        }
+    }
+    if matches.len() > 1 {
+        return matches.into_iter().next().expect("first matching clause");
+    }
+    line.to_string()
 }
 
 fn located_line(ck: &Checks, quote: &str) -> String {
@@ -341,7 +404,7 @@ fn clause_projects_for(reg: &Registry, ck: &Checks, quote: &str) -> Vec<EntityId
         return from_quote;
     }
     let line = located_line(ck, quote);
-    let clause = clause_text_for_quote(&line, quote);
+    let clause = clause_text_for_quote(&line, quote, ck.focus);
     let from_clause = crate::extract::named_projects(reg, &clause);
     if !from_clause.is_empty() {
         return from_clause;
@@ -360,8 +423,7 @@ fn clause_projects(reg: &Registry, ck: &Checks) -> Vec<EntityId> {
 
 fn local_project_evidence(ck: &Checks) -> String {
     let line = located_line(ck, ck.quote);
-    let clause = clause_text_for_quote(&line, ck.quote);
-    format!("{} {}", ck.quote, clause)
+    clause_text_for_quote(&line, ck.quote, ck.focus)
 }
 
 fn speaker_scopes(
@@ -773,6 +835,10 @@ fn build_fact(
     let note_folded = fold(&prep.note.text);
     let owner_mentions: Vec<String> = prep.owner_mentions.iter().map(|m| fold(m)).collect();
     let quote_folded = fold(&raw.quote);
+    let item_focus = match &raw.body {
+        RawBody::Item { item, .. } => Some(fold(item)),
+        _ => None,
+    };
     let ck = Checks {
         prepared: prep,
         note_facts,
@@ -781,6 +847,7 @@ fn build_fact(
         quote: &quote_folded,
         owner_mentions: &owner_mentions,
         known_fact,
+        focus: item_focus.as_deref(),
     };
     let mut body = convert(&run.reg, raw, &ck, p);
     if let Some(event) = event {
@@ -815,6 +882,7 @@ fn build_fact(
         quote: chat_evidence.as_deref().unwrap_or(ck.quote),
         owner_mentions: ck.owner_mentions,
         known_fact: ck.known_fact,
+        focus: ck.focus,
     };
     let speaker = speaker_name.as_ref().map(|n| {
         let resolved = resolve(&run.reg, EntityKind::Person, n, speaker_project.as_ref(), &speaker_ck, p);
@@ -1005,6 +1073,10 @@ pub(crate) fn validate_for_device(
                 ("replace", Some(w)) => {
                     let note_folded = fold(&prep.note.text);
                     let quote_folded = fold(&c.quote);
+                    let item_focus = match &w.body {
+                        RawBody::Item { item, .. } => Some(fold(item)),
+                        _ => None,
+                    };
                     let checks = Checks {
                         prepared: prep,
                         note_facts: &[],
@@ -1013,6 +1085,7 @@ pub(crate) fn validate_for_device(
                         quote: &quote_folded,
                         owner_mentions: &prep.owner_mentions.iter().map(|m| fold(m)).collect::<Vec<_>>(),
                         known_fact: &known_target,
+                        focus: item_focus.as_deref(),
                     };
                     let mut body = convert(&run.reg, w, &checks, &mut p);
                     let mut when = w.when.clone();

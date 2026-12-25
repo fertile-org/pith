@@ -70,14 +70,20 @@ function installBackend() {
     ...entry, key: "entity:item/feature", kind: "entity", assertion: null, batch: null,
     belief: "Inferred item Topup voucher feature", affected: ["item/feature"], offer_exclusion: false,
   }
+  const supersession = {
+    ...entry, key: "assertion:a_super", assertion: "a_super", kind: "supersession",
+    belief: "Later claim supersedes earlier claim", confirmed: true, origin: "owner",
+    basis: "owner", affected: ["a_old", "a_new"], offer_exclusion: false,
+  }
   let showInferred = false
+  let showSupersession = false
   let remembered = true
   const entities = {
     people: [], items: [{ id: "item/a_ui", name: "Voucher UI", kind: "item" }],
     projects: [{ id: "project/topup", name: "Topup", kind: "project" }],
   }
   Object.assign(window, {
-    __memoryTest: { writes, attempts, filters, stale: () => { version++ }, infer: () => { showInferred = true } },
+    __memoryTest: { writes, attempts, filters, stale: () => { version++ }, infer: () => { showInferred = true }, supersede: () => { showSupersession = true } },
     __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
     __TAURI_INTERNALS__: {
       metadata: { currentWindow: { label: "main" } },
@@ -108,15 +114,21 @@ function installBackend() {
           case "memory_list": {
             const filter = args.filter as unknown as { project?: string; kind?: string; search?: string; confirmed?: boolean }
             filters.push(args.filter as unknown as Record<string, string>)
-            const entries = [...(remembered ? [entry] : []), ...(showInferred ? [inferred] : [])].filter(row =>
+            const entries = [...(remembered ? [entry] : []), ...(showInferred ? [inferred] : []), ...(showSupersession ? [supersession] : [])].filter(row =>
               (!filter.project || filter.project === row.project) && (!filter.kind || filter.kind === row.kind)
               && (filter.confirmed === undefined || filter.confirmed === row.confirmed)
               && (!filter.search || row.belief.toLowerCase().includes(filter.search.toLowerCase())))
             return { entries, entities, undoable: [], writable: true }
           }
-          case "memory_preview":
+          case "memory_preview": {
+            const ids = (args.candidateIds ?? args.candidate_ids ?? []) as unknown as string[]
+            if (ids.includes("a_super")) {
+              return { revision: `${version}`, candidate_ids: ["a_super"], candidates: [supersession], offer_exclusion: false,
+                body: { kind: "supersedes", from: "a_old", to: "a_new" } }
+            }
             return { revision: `${version}`, candidate_ids: ["a_ui"], candidates: [entry], offer_exclusion: true,
               body: { kind: "part_of", from: "item/a_ui", to: "item/feature" } }
+          }
           case "memory_registry_preview":
             return { revision: `${version}`, entry: inferred, actions: ["confirm", "reject"] }
           case "memory_decide": {
@@ -360,5 +372,30 @@ describe.skipIf(!chrome)("owner workflow in Chromium", () => {
     expect(await evaluate(`window.__memoryTest.writes.at(-1)[1]`)).toMatchObject({
       action: "registry", key: "entity:item/feature", decision: "confirm",
     })
+  }, 15_000)
+
+  test("Memory offers Edit on supersession assertions and writes nothing on cancellation", async () => {
+    const writeCount = await evaluate(`window.__memoryTest.writes.length`)
+    await evaluate(`window.__memoryTest.supersede(); location.hash = '#changes'`)
+    await waitFor(`!!document.querySelector('a[href="#changes"][aria-current="page"]')`)
+    await evaluate(`location.hash = '#memory'`)
+    await waitFor(`document.querySelector('main.memory')`)
+    await evaluate(`(() => {
+      const controls = document.querySelectorAll('main.memory :is(select, input)');
+      ['', '', '', ''].forEach((value, i) => {
+        controls[i].value = value;
+        controls[i].dispatchEvent(new Event(i === 3 ? 'input' : 'change', { bubbles: true }));
+      });
+    })()`)
+    await waitFor(`document.querySelector('main.memory')?.innerText.includes('Later claim supersedes earlier claim')`)
+    const supersessionEdit = `Array.from(document.querySelectorAll('main.memory article')).find(article => article.innerText.includes('Later claim supersedes earlier claim'))?.querySelectorAll('button')`
+    expect(await evaluate(`Array.from(${supersessionEdit} ?? []).some(b => b.textContent.trim() === 'Edit')`)).toBe(true)
+    await evaluate(`Array.from(${supersessionEdit} ?? []).find(b => b.textContent.trim() === 'Edit').focus()`)
+    await key("Enter")
+    await waitFor(`document.querySelector('dialog[open] h2')?.textContent.trim() === 'Edit memory'`)
+    expect(await evaluate(`document.querySelector('dialog[open]').innerText`)).toContain("The new version replaces this belief")
+    await key("Escape")
+    await waitFor(`!document.querySelector('dialog[open]')`)
+    expect(await evaluate(`window.__memoryTest.writes.length`)).toBe(writeCount)
   }, 15_000)
 })

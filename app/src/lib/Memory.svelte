@@ -56,7 +56,10 @@
     const body = candidateBody;
     if (!body) return null;
     if ("value" in body) return editValue.trim() ? { ...body, value: editValue.trim() } : null;
-    if (body.kind === "supersedes") return null;
+    if (body.kind === "supersedes") {
+      return editFrom.trim() && editTo.trim() && editFrom.trim() !== editTo.trim()
+        ? { ...body, from: editFrom.trim(), to: editTo.trim() } : null;
+    }
     if (!editFrom || editFrom === editTo) return null;
     if (body.kind === "blocked_by") {
       return editTo || editReason.trim() ? { ...body, from: editFrom, to: editTo || null, reason: editReason.trim() || null } : null;
@@ -310,7 +313,7 @@
             {#each (["Confirm", "Edit", "Reject", "Forget", "Exclude"] as const) as action}
               {#if (action !== "Exclude" || entry.offer_exclusion)
                 && (action !== "Confirm" || !entry.confirmed || !entry.active)
-                && (action !== "Edit" || entry.kind !== "supersession")}
+                && (action !== "Edit" || entry.assertion)}
                 <button class="btn btn-sm" type="button" disabled={busy} onclick={() => void inspect(entry, action)}>{action}</button>
               {/if}
             {/each}
@@ -343,7 +346,10 @@
     {#if review.action === "Edit" && candidateBody}
       {#if "value" in candidateBody}
         <label class="lbl">New wording <input class="field" bind:value={editValue} disabled={saving} /></label>
-      {:else if candidateBody.kind !== "supersedes"}
+      {:else if candidateBody.kind === "supersedes"}
+        <label class="lbl">From assertion <input class="field" bind:value={editFrom} disabled={saving} /></label>
+        <label class="lbl">To assertion <input class="field" bind:value={editTo} disabled={saving} /></label>
+      {:else}
         <label class="lbl">From item
           <select class="field" bind:value={editFrom} disabled={saving}>
             {#each result?.entities.items ?? [] as e (e.id)}<option value={e.id}>{e.name}</option>{/each}

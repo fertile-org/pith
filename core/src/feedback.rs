@@ -1891,19 +1891,20 @@ fn fact_scope_changes(
         Record::Correction(correction) => Some(correction.clone()),
         _ => None,
     }).collect();
-    let mut events: Vec<(DateTime<FixedOffset>, String)> = Vec::new();
-    for fact in originals.values() {
-        if matches!(fact.body, FactBody::Item { op, .. } if !matches!(op, crate::records::ItemOp::Plan))
-            && !planned.contains(&fact.id)
-        {
-            events.push((fact.at, fact.id.as_str().to_string()));
-        }
+    let record_batch = |record: &Record| match record {
+        Record::Fact(fact) => fact.batch.clone(),
+        Record::Correction(correction) => correction.batch.clone(),
+    };
+    let record_at = |record: &Record| match record {
+        Record::Fact(fact) => fact.at,
+        Record::Correction(correction) => correction.at,
+    };
+    let mut batch_times = k.batch_ends.clone();
+    for record in &k.records {
+        batch_times.entry(record_batch(record)).or_insert_with(|| record_at(record));
     }
-    for correction in &corrections {
-        events.push((correction.at, correction.id.as_str().to_string()));
-    }
-    events.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-    events.dedup();
+    let mut batches: Vec<_> = batch_times.into_iter().map(|(batch, at)| (at, batch)).collect();
+    batches.sort_by(|a, b| (a.0, a.1.as_str()).cmp(&(b.0, b.1.as_str())));
     let mut previous_item: BTreeMap<EntityId, Option<EntityId>> = BTreeMap::new();
     let mut previous_edge: BTreeMap<AssertionId, Option<EntityId>> = BTreeMap::new();
     let stamp = |at: DateTime<FixedOffset>,
@@ -1918,7 +1919,8 @@ fn fact_scope_changes(
         ids.extend(previous_item.keys().cloned());
         for id in ids {
             let displayed = displayed_item_project(assigned, latest, &id);
-            if previous_item.get(&id).is_some_and(|before| before != &displayed) {
+            let before = previous_item.get(&id).cloned().flatten();
+            if before != displayed && (previous_item.contains_key(&id) || displayed.is_some()) {
                 if let Some(entity) = reg.get(&id) {
                     for alias in &entity.aliases {
                         aliases.entry(registry_alias_key(&id, alias))
@@ -1947,7 +1949,8 @@ fn fact_scope_changes(
                     continue;
                 }
                 let scope = displayed_edge_scope(assertion, assigned, latest, reg);
-                if previous_edge.get(&assertion.id).is_some_and(|before| before != &scope) {
+                let before = previous_edge.get(&assertion.id).cloned().flatten();
+                if before != scope && (previous_edge.contains_key(&assertion.id) || scope.is_some()) {
                     assertions.entry(assertion.id.clone())
                         .and_modify(|existing: &mut DateTime<FixedOffset>| *existing = (*existing).max(at))
                         .or_insert(at);
@@ -1956,12 +1959,17 @@ fn fact_scope_changes(
             }
         }
     };
-    for (at, id) in events {
+    let mut completed = BTreeSet::new();
+    for (at, batch) in batches {
+        completed.insert(batch);
         let prefix: Vec<_> = corrections.iter()
-            .filter(|correction| (correction.at, correction.id.as_str()) <= (at, id.as_str()))
+            .filter(|correction| completed.contains(&correction.batch))
             .cloned()
             .collect();
-        let mut live = originals.clone();
+        let mut live: BTreeMap<_, _> = originals.iter()
+            .filter(|(_, fact)| completed.contains(&fact.batch))
+            .map(|(id, fact)| (id.clone(), fact.clone()))
+            .collect();
         for correction in crate::records::effective_corrections(&prefix) {
             match correction.op {
                 CorrectionOp::Retract { fact } => {
@@ -1978,7 +1986,6 @@ fn fact_scope_changes(
                 _ => {}
             }
         }
-        live.retain(|_, fact| fact.at <= at);
         let mut ordered: Vec<_> = live.values().filter(|fact| {
             matches!(fact.body, FactBody::Item { op, .. } if !matches!(op, crate::records::ItemOp::Plan))
                 && !planned.contains(&fact.id)
@@ -1995,6 +2002,7 @@ fn fact_scope_changes(
         for fact in ordered {
             let FactBody::Item { op, item, project, .. } = &fact.body else { continue };
             let id = reg.canon(item);
+            latest.entry(id.clone()).or_insert(None);
             if let Some(project) = project {
                 latest.insert(id.clone(), Some(reg.canon(project)));
                 let assignment = matches!(op, crate::records::ItemOp::Create | crate::records::ItemOp::Assign);
@@ -2055,6 +2063,7 @@ fn registry_last_changes(k: &Knowledge, notes: &[Note], reg: &Registry, st: &Sta
             }
             CorrectionOp::RetractAlias { entity, alias, .. } => {
                 changed.entry(registry_alias_key(&reg.canon(entity), alias)).or_insert(at);
+                changed.entry(format!("exclusion:{}", correction.id)).or_insert(at);
             }
             CorrectionOp::MergeEntity { from, into } => {
                 for key in merge_registry_keys(k, from, into, correction) {
@@ -2479,7 +2488,7 @@ pub fn identity_impact_at(
     let mut warnings = Vec::new();
     let mut cycle_risk = false;
     let mut status_after = m.st.items.get(&into_canon).map(|s| s.status);
-    let mut project_after = m.st.items.get(&into_canon).and_then(|s| s.project.clone());
+    let mut project_after = item_project(&m.st, &into_canon, &m.reg);
     let mut due_after = m.st.items.get(&into_canon).and_then(|s| s.due.clone());
     let mut aliases_added = Vec::new();
     let mut aliases_removed = Vec::new();
@@ -2605,7 +2614,7 @@ pub fn identity_impact_at(
             }
         }
         status_after = next_st.items.get(&into_canon).map(|s| s.status);
-        project_after = next_st.items.get(&into_canon).and_then(|s| s.project.clone());
+        project_after = item_project(&next_st, &into_canon, &next_reg);
         due_after = next_st.items.get(&into_canon).and_then(|s| s.due.clone());
         let after_mem = Memory { notes: m.notes.clone(), k: next_k, reg: next_reg, st: next_st };
         if relationships::validate_change(m, &after_mem).is_err() {
@@ -2634,7 +2643,7 @@ pub fn identity_impact_at(
         affected_relationships: affected_relationships.into_iter().collect(),
         status_before: m.st.items.get(&into_canon).map(|s| s.status),
         status_after,
-        project_before: m.st.items.get(&into_canon).and_then(|s| s.project.clone()),
+        project_before: item_project(&m.st, &into_canon, &m.reg),
         project_after,
         due_before: m.st.items.get(&into_canon).and_then(|s| s.due.clone()),
         due_after,
