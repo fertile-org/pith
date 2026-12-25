@@ -667,7 +667,9 @@ fn quote_names_entity_with(
     let aliases: Vec<&str> = if honor_exclusions {
         reg.aliases_in_scope(e, project).map(String::as_str).collect()
     } else {
-        e.aliases.iter().map(String::as_str).collect()
+        e.aliases.iter().map(String::as_str)
+            .chain(reg.globally_excluded_aliases(entity))
+            .collect()
     };
     let names: Vec<&str> = std::iter::once(e.name.as_str())
         .chain(aliases)

@@ -874,15 +874,15 @@ pub fn answer_identity(
     let _lease = filer::write_lock(kb)?;
     let m = Memory::load(kb)?;
     let refresh = || feedback::RefreshRequired("The question changed; preview the merge again.".into());
-    if m.decision_revision() != revision {
-        return Err(refresh().into());
-    }
     let q = derive(&m.k, &m.reg, &m.st).into_iter().find(|q| q.id == question_id).ok_or_else(refresh)?;
     let choice = q.options.iter().find(|choice| answer_identity_pair(&q, choice) == Some((from, into)))
         .ok_or_else(refresh)?;
     let write_at = feedback::merge_write_at(&m.k, from, into, now);
     let ended_at = now.max(write_at);
     let impact = m.identity_impact_at(from, into, ended_at)?;
+    if impact.revision != revision {
+        return Err(refresh().into());
+    }
     if !impact.compatible || impact.cycle_risk {
         bail!("this identity merge is not safe to apply");
     }

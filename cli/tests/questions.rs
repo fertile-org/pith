@@ -422,3 +422,164 @@ fn identity_preview_reports_only_actual_scoped_alias_losses() {
     assert!(!project_removed.iter().any(|alias| alias.as_str().is_some_and(|value| value.contains("Lan"))),
         "CLI project-merge preview must not treat a surviving scoped alias as removed: {project_impact}");
 }
+
+fn backdate_init_writes(kb: &Kb, day: chrono::NaiveDate) {
+    let today = chrono::Local::now().date_naive().to_string();
+    let replacement = day.to_string();
+    fn rewrite(path: &std::path::Path, today: &str, replacement: &str) {
+        if path.is_dir() {
+            for entry in std::fs::read_dir(path).unwrap() {
+                rewrite(&entry.unwrap().path(), today, replacement);
+            }
+        } else if path.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
+            let text = std::fs::read_to_string(path).unwrap();
+            std::fs::write(path, text.replace(today, replacement)).unwrap();
+        }
+    }
+    rewrite(&kb.facts_root(), &today, &replacement);
+}
+
+fn cli_merge(kb: &Kb, from: &EntityId, into: &EntityId, revision: &str) -> std::process::Output {
+    let mut merge = Command::new(env!("CARGO_BIN_EXE_pith"))
+        .args(["--kb", kb.root.to_str().unwrap(), "memory", "merge", from.as_str(), into.as_str(),
+            "--revision", revision])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().unwrap();
+    merge.stdin.take().unwrap().write_all(b"save\n").unwrap();
+    merge.wait_with_output().unwrap()
+}
+
+#[test]
+fn identity_merge_rejects_preview_from_a_previous_projection_day() {
+    use pith_core::assertions::{Assertion, AssertionBody, AssertionOrigin, VERSION};
+    use pith_core::feedback;
+    use pith_core::ids::new_assertion_id;
+    use pith_core::memory::Memory;
+
+    let dir = tempfile::tempdir().unwrap();
+    let kb = Kb::init(&dir.path().join("kb"), "Minh", &[]).unwrap();
+    std::fs::write(kb.facts_root().join("FORMAT"), "2\n").unwrap();
+    let seed_day = chrono::Local::now().date_naive().pred_opt().expect("yesterday");
+    backdate_init_writes(&kb, seed_day);
+    let at = DateTime::parse_from_rfc3339(&format!("{seed_day}T09:00:00+07:00")).unwrap();
+    let from = EntityId::new("person/lan-tran");
+    let into = EntityId::new("person/lan-nguyen");
+    let child = EntityId::new("item/payment-retry");
+    let parent = EntityId::new("item/voucher-feature");
+    store::append_batch(&kb, &BatchId::new("b0"), &[], &[
+        EntityRecord { batch: BatchId::new("b0"), at, status: Status::Confirmed,
+            op: EntityOp::Create { id: from.clone(), kind: EntityKind::Person, name: "Lan Tran".into() } },
+        EntityRecord { batch: BatchId::new("b0"), at, status: Status::Confirmed,
+            op: EntityOp::Create { id: into.clone(), kind: EntityKind::Person, name: "Lan Nguyen".into() } },
+        EntityRecord { batch: BatchId::new("b0"), at, status: Status::Confirmed,
+            op: EntityOp::Create { id: child.clone(), kind: EntityKind::Item, name: "Payment retry".into() } },
+        EntityRecord { batch: BatchId::new("b0"), at, status: Status::Confirmed,
+            op: EntityOp::Create { id: parent.clone(), kind: EntityKind::Item, name: "Voucher feature".into() } },
+    ], &[], at).unwrap();
+    let live_day = pith_core::relationships::projection_day(&Memory::load(&kb).unwrap().k);
+    assert_eq!(live_day, seed_day, "CLI rollover needs a projection day before today");
+    let link = Assertion {
+        v: VERSION,
+        id: new_assertion_id(),
+        device: kb.device.clone(),
+        batch: BatchId::new("b_link"),
+        at,
+        origin: AssertionOrigin::Owner,
+        status: Status::Confirmed,
+        project: None,
+        generated_from: None,
+        body: AssertionBody::RelatedTo { from: child, to: parent },
+        valid_from: None,
+        valid_until: Some(live_day),
+        sources: vec![],
+        depends_on: vec![],
+        replaces: vec![],
+    };
+    feedback::save_assertion(&kb, &link).unwrap();
+    let evening = DateTime::parse_from_rfc3339(&format!("{live_day}T23:50:00+07:00")).unwrap();
+    let stale = Memory::load(&kb).unwrap().identity_impact_at(&from, &into, evening).unwrap();
+    let output = cli_merge(&kb, &from, &into, &stale.revision);
+    assert!(!output.status.success(),
+        "CLI Save must fail closed when the reviewed preview is from a previous projection day: {output:?}");
+    let after = Memory::load(&kb).unwrap();
+    assert_eq!(after.reg.get(&from).map(|e| e.id.clone()), Some(from.clone()),
+        "a rejected CLI merge must write nothing");
+
+    let preview = Command::new(env!("CARGO_BIN_EXE_pith"))
+        .args(["--kb", kb.root.to_str().unwrap(), "memory", "identity-preview", from.as_str(), into.as_str()])
+        .output()
+        .unwrap();
+    assert!(preview.status.success(), "{preview:?}");
+    let impact: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+    let revision = impact["revision"].as_str().expect("preview revision");
+    let saved = cli_merge(&kb, &from, &into, revision);
+    assert!(saved.status.success(),
+        "same-day CLI preview and Save with unchanged impact must succeed: {saved:?}");
+    assert_eq!(Memory::load(&kb).unwrap().reg.get(&from).map(|e| e.id.clone()), Some(into.clone()),
+        "same-day CLI Save applies the reviewed merge");
+}
+
+#[test]
+fn identity_preview_discloses_third_party_alias_loss() {
+    use pith_core::assertions::{Assertion, AssertionBody, AssertionOrigin, VERSION};
+    use pith_core::feedback::{self, DecisionRequest};
+    use pith_core::ids::new_assertion_id;
+    use pith_core::memory::Memory;
+
+    let dir = tempfile::tempdir().unwrap();
+    let kb = Kb::init(&dir.path().join("kb"), "Minh", &[]).unwrap();
+    std::fs::write(kb.facts_root().join("FORMAT"), "2\n").unwrap();
+    let at = DateTime::parse_from_rfc3339("2026-12-11T09:00:00+07:00").unwrap();
+    let person = EntityId::new("person/lan-nguyen");
+    let topup = EntityId::new("project/topup");
+    let gift = EntityId::new("project/gift");
+    store::append_batch(&kb, &BatchId::new("b0"), &[], &[
+        EntityRecord { batch: BatchId::new("b0"), at, status: Status::Confirmed,
+            op: EntityOp::Create { id: topup.clone(), kind: EntityKind::Project, name: "Topup".into() } },
+        EntityRecord { batch: BatchId::new("b0"), at, status: Status::Confirmed,
+            op: EntityOp::Create { id: gift.clone(), kind: EntityKind::Project, name: "Gift".into() } },
+        EntityRecord { batch: BatchId::new("b0"), at, status: Status::Confirmed,
+            op: EntityOp::Create { id: person.clone(), kind: EntityKind::Person, name: "Lan Nguyen".into() } },
+    ], &[], at).unwrap();
+    let save_alias = |project: &EntityId, batch: &str| {
+        let assertion = Assertion {
+            v: VERSION,
+            id: new_assertion_id(),
+            device: kb.device.clone(),
+            batch: BatchId::new(batch),
+            at,
+            origin: AssertionOrigin::Owner,
+            status: Status::Confirmed,
+            project: Some(project.clone()),
+            generated_from: None,
+            body: AssertionBody::Alias { subject: person.clone(), value: "Lan".into() },
+            valid_from: None,
+            valid_until: None,
+            sources: vec![],
+            depends_on: vec![],
+            replaces: vec![],
+        };
+        feedback::save_assertion(&kb, &assertion).unwrap();
+        assertion.id
+    };
+    save_alias(&gift, "b_gift_lan");
+    let topup_alias = save_alias(&topup, "b_topup_lan");
+    let before = Memory::load(&kb).unwrap();
+    feedback::decide(&kb, &DecisionRequest {
+        expected_revision: before.decision_revision(),
+        candidate_ids: vec![topup_alias.clone()],
+        forget: vec![topup_alias],
+        exclude: true,
+        ..Default::default()
+    }, at).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_pith"))
+        .args(["--kb", kb.root.to_str().unwrap(), "memory", "identity-preview", topup.as_str(), gift.as_str()])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let impact: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let removed = impact["aliases_removed"].as_array().unwrap();
+    assert!(removed.iter().any(|alias| alias.as_str().is_some_and(|value| value.contains("Lan"))),
+        "CLI preview must disclose Lan lost from a third-party identity: {impact}");
+}

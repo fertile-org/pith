@@ -73,6 +73,7 @@ pub struct Registry {
     scoped_aliases: BTreeMap<(Option<EntityId>, EntityId), BTreeSet<String>>,
     historical_scoped_aliases: BTreeMap<(Option<EntityId>, EntityId), BTreeSet<String>>,
     scoped_alias_exclusions: BTreeMap<(EntityId, EntityId), BTreeSet<String>>,
+    global_alias_exclusions: BTreeMap<EntityId, BTreeSet<String>>,
     subtypes: BTreeMap<(Option<EntityId>, EntityId), String>,
     scoped_identity: bool,
 }
@@ -147,6 +148,11 @@ impl Registry {
                     .or_default().insert(fold(value));
             }
         }
+        for (_, scope) in &legacy {
+            if let BeliefKey::Alias { subject, value } = &scope.belief {
+                reg.global_alias_exclusions.entry(reg.canon(subject)).or_default().insert(fold(value));
+            }
+        }
         let mut blocked = Vec::new();
         for e in reg.all() {
             for value in &e.aliases {
@@ -164,7 +170,7 @@ impl Registry {
         let owner_confirmed: BTreeSet<_> = k.assertions.iter().filter_map(|decision| {
             match &decision.body {
                 AssertionBody::Decision { action: DecisionAction::Confirm, targets, .. }
-                    if !replay.withdrawn.contains(&decision.id) && !replay.quarantined.contains(&decision.id) =>
+                    if !replay.quarantined.contains(&decision.id) =>
                 {
                     Some(targets.iter().cloned())
                 }
@@ -395,16 +401,27 @@ impl Registry {
             .flat_map(|(_, names)| names.iter().map(String::as_str))
     }
 
-    /// Folded alias spellings held by a scoped exclusion for this entity.
+    /// Folded alias spellings held by a scoped or global exclusion for this entity.
     pub fn excluded_alias_names(&self, id: &EntityId) -> impl Iterator<Item = &str> {
         let id = self.canon(id);
+        let scoped_id = id.clone();
+        let global = self.global_alias_exclusions.get(&id).into_iter().flatten().map(String::as_str);
         self.scoped_alias_exclusions.iter()
-            .filter(move |((_, subject), _)| *subject == id)
+            .filter(move |((_, subject), _)| *subject == scoped_id)
             .flat_map(|(_, names)| names.iter().map(String::as_str))
+            .chain(global)
+    }
+
+    /// Registry aliases withdrawn by a global owner exclusion.
+    pub fn globally_excluded_aliases(&self, id: &EntityId) -> impl Iterator<Item = &str> {
+        self.global_alias_exclusions.get(&self.canon(id)).into_iter().flatten().map(String::as_str)
     }
 
     /// True when a scoped owner exclusion hides this registry alias in `project`.
     pub fn alias_excluded_in_scope(&self, id: &EntityId, alias: &str, project: Option<&EntityId>) -> bool {
+        if self.global_alias_exclusions.get(&self.canon(id)).is_some_and(|names| names.contains(&fold(alias))) {
+            return true;
+        }
         let Some(project) = project else { return false };
         self.scoped_alias_exclusions
             .get(&(self.canon(project), self.canon(id)))
