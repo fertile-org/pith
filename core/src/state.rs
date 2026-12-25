@@ -11,6 +11,21 @@ use crate::text::fold;
 use chrono::NaiveDate;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+/// Effective project of an item, including project context on status/due facts.
+pub(crate) fn item_project(st: &State, id: &EntityId, reg: &Registry) -> Option<EntityId> {
+    if let Some(p) = st.items.get(id).and_then(|s| s.project.as_ref()) {
+        return Some(reg.canon(p));
+    }
+    st.items.get(id).and_then(|s| {
+        s.facts.iter().rev().find_map(|fid| {
+            st.facts.get(fid).and_then(|f| match &f.body {
+                FactBody::Item { project, .. } => project.as_ref(),
+                _ => None,
+            })
+        })
+    }).map(|p| reg.canon(p))
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ItemState {
     pub owner: Option<EntityId>,
@@ -509,14 +524,14 @@ pub(crate) fn compute_on(k: &Knowledge, notes: &[Note], reg: &Registry, day: Nai
     facts.retain(|_, fact| included(fact));
     retracted.retain(included);
     let mut state = fold_effective(k, notes, reg, facts, retracted, work_merges);
-    state.graph = crate::relationships::Graph::at(k, reg, &state.items, day);
+    state.graph = crate::relationships::Graph::at(k, reg, &state, day);
     state
 }
 
 impl State {
     fn update_graph(&mut self, k: &Knowledge, reg: &Registry) {
         self.graph = crate::relationships::Graph::at(
-            k, reg, &self.items, crate::relationships::projection_day(k),
+            k, reg, self, crate::relationships::projection_day(k),
         );
     }
 }

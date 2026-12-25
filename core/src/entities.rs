@@ -404,7 +404,13 @@ impl Registry {
             let aliases = self.aliases_in_scope(e, project.as_ref());
             let names = std::iter::once(e.name.as_str()).chain(aliases.map(String::as_str))
                 .filter(|_| in_scope)
-                .chain(self.scoped_aliases(project.as_ref(), &e.id));
+                .chain(self.scoped_aliases(project.as_ref(), &e.id))
+                .chain(
+                    (kind == EntityKind::Project && project.is_none())
+                        .then(|| self.scoped_aliases(Some(&e.id), &e.id))
+                        .into_iter()
+                        .flatten(),
+                );
             let mut matched = false;
             let mut similar_name = false;
             for n in names {

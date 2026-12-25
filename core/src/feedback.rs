@@ -12,8 +12,8 @@ use crate::inbox::Note;
 use crate::kb::Kb;
 use crate::memory::Memory;
 use crate::records::{
-    Correction, CorrectionOp, CorrectionSource, Fact, FactBody, FiledLine, ItemStatus, Outcome,
-    Record, Status,
+    resolve_corrections, Correction, CorrectionOp, CorrectionSource, Fact, FactBody, FiledLine,
+    ItemStatus, Outcome, Record, Status,
 };
 use crate::relationships::{
     self, active_assertions_for_reg, active_exclusions, causal_predecessor_heads, decision_replay,
@@ -54,20 +54,7 @@ fn entity_name(reg: &Registry, id: &EntityId) -> String {
         .map_or_else(|| id.as_str().to_string(), |e| e.name.clone())
 }
 
-/// Effective project of an item, including project context on status/due facts.
-pub(crate) fn item_project(st: &State, id: &EntityId, reg: &Registry) -> Option<EntityId> {
-    if let Some(p) = st.items.get(id).and_then(|s| s.project.as_ref()) {
-        return Some(reg.canon(p));
-    }
-    st.items.get(id).and_then(|s| {
-        s.facts.iter().rev().find_map(|fid| {
-            st.facts.get(fid).and_then(|f| match &f.body {
-                FactBody::Item { project, .. } => project.as_ref(),
-                _ => None,
-            })
-        })
-    }).map(|p| reg.canon(p))
-}
+pub(crate) use crate::state::item_project;
 
 fn topic_words(e: &Entity, project: Option<&Entity>, reg: &Registry) -> BTreeSet<String> {
     let mut set = BTreeSet::new();
@@ -1429,12 +1416,11 @@ fn original_fact<'a>(k: &'a Knowledge, id: &FactId) -> Option<&'a Fact> {
 
 fn historical_fact(k: &Knowledge, id: &FactId, before: Option<&Correction>) -> Option<Fact> {
     let mut fact = original_fact(k, id)?.clone();
-    let mut corrections: Vec<&Correction> = k.records.iter().filter_map(|record| match record {
-        Record::Correction(correction) => Some(correction),
+    let corrections: Vec<Correction> = k.records.iter().filter_map(|record| match record {
+        Record::Correction(correction) => Some(correction.clone()),
         _ => None,
     }).collect();
-    corrections.sort_by(|a, b| (a.at, &a.id).cmp(&(b.at, &b.id)));
-    for correction in corrections {
+    for correction in resolve_corrections(&corrections, false) {
         if before.is_some_and(|limit| (correction.at, &correction.id) >= (limit.at, &limit.id)) {
             break;
         }
@@ -1641,16 +1627,34 @@ fn names_moved_by_merge(k: &Knowledge, id: &EntityId) -> Vec<String> {
     names
 }
 
-fn merge_registry_keys(k: &Knowledge, from: &EntityId, into: &EntityId) -> Vec<String> {
+fn knowledge_before(k: &Knowledge, before: &Correction) -> Knowledge {
+    let mut prior = k.clone();
+    prior.entities.retain(|record| record.at < before.at);
+    prior.records.retain(|record| match record {
+        Record::Fact(fact) => fact.at < before.at,
+        Record::Correction(correction) => (correction.at, &correction.id) < (before.at, &before.id),
+    });
+    prior.assertions.retain(|assertion| assertion.at < before.at);
+    prior
+}
+
+fn live_registry_names(k: &Knowledge, id: &EntityId) -> BTreeSet<String> {
+    let reg = Registry::from_knowledge(k);
+    let canon = reg.canon(id);
+    let mut names = BTreeSet::new();
+    if let Some(entity) = reg.get(&canon) {
+        names.insert(fold(&entity.name));
+        names.extend(entity.aliases.iter().map(|alias| fold(alias)));
+    }
+    names
+}
+
+fn merge_registry_keys(k: &Knowledge, from: &EntityId, into: &EntityId, merge: &Correction) -> Vec<String> {
     let mut keys: Vec<String> = vec![format!("entity:{from}")];
     // Names that belonged to the merge-from identity, including names that
     // arrived through an earlier merge, move or return on undo.
-    let from_absorbed = absorbed_into(k, from);
-    let into_prior: BTreeSet<String> = absorbed_into(k, into)
-        .difference(&from_absorbed)
-        .flat_map(|id| recorded_names(k, id))
-        .map(|name| fold(&name))
-        .collect();
+    let prior = knowledge_before(k, merge);
+    let into_prior = live_registry_names(&prior, into);
     for name in names_moved_by_merge(k, from) {
         keys.push(registry_alias_key(from, &name));
         if !into_prior.contains(&fold(&name)) {
@@ -1662,16 +1666,28 @@ fn merge_registry_keys(k: &Knowledge, from: &EntityId, into: &EntityId) -> Vec<S
     keys
 }
 
+fn latest_item_project_fact(st: &State, id: &EntityId) -> Option<EntityId> {
+    st.items.get(id).and_then(|item| {
+        item.facts.iter().rev().find_map(|fact_id| {
+            st.facts.get(fact_id).and_then(|fact| match &fact.body {
+                FactBody::Item { project, .. } => project.clone(),
+                _ => None,
+            })
+        })
+    })
+}
+
 fn item_scope_ids(st: &State, reg: &Registry, id: &EntityId) -> Vec<EntityId> {
     let mut ids = vec![id.clone(), reg.canon(id)];
     let canon = reg.canon(id);
-    if let Some(item) = st.items.get(&canon).or_else(|| st.items.get(id)) {
-        ids.extend(item.project.clone());
-        for fact_id in &item.facts {
-            if let Some(FactBody::Item { project: Some(project), .. }) = st.facts.get(fact_id).map(|fact| &fact.body) {
-                ids.push(project.clone());
-            }
-        }
+    if let Some(project) = item_project(st, &canon, reg) {
+        ids.push(project);
+    }
+    // Keep the latest raw project id so a project-identity merge still touches
+    // rows whose displayed scope now canonicalizes to the kept project.
+    if let Some(project) = latest_item_project_fact(st, &canon).or_else(|| latest_item_project_fact(st, id)) {
+        ids.push(reg.canon(&project));
+        ids.push(project);
     }
     ids
 }
@@ -1821,15 +1837,6 @@ fn last_changes<'a>(k: &'a Knowledge, replay: &relationships::DecisionReplay) ->
     result
 }
 
-fn item_original_projects(st: &State, item: &crate::state::ItemState) -> Vec<EntityId> {
-    item.facts.iter().filter_map(|fact_id| {
-        st.facts.get(fact_id).and_then(|fact| match &fact.body {
-            FactBody::Item { project, .. } => project.clone(),
-            _ => None,
-        })
-    }).collect()
-}
-
 fn registry_last_changes(k: &Knowledge, reg: &Registry, st: &State) -> BTreeMap<String, DateTime<FixedOffset>> {
     let by_id = owner_corrections(k);
     let mut changed = BTreeMap::new();
@@ -1842,7 +1849,7 @@ fn registry_last_changes(k: &Knowledge, reg: &Registry, st: &State) -> BTreeMap<
                 changed.entry(registry_alias_key(&reg.canon(entity), alias)).or_insert(at);
             }
             CorrectionOp::MergeEntity { from, into } => {
-                for key in merge_registry_keys(k, from, into) {
+                for key in merge_registry_keys(k, from, into, correction) {
                     changed.entry(key).or_insert(at);
                 }
                 let moved = absorbed_into(k, from);
@@ -1858,8 +1865,12 @@ fn registry_last_changes(k: &Knowledge, reg: &Registry, st: &State) -> BTreeMap<
                         changed.entry(format!("exclusion:{}", exclusion.id)).or_insert(at);
                     }
                 }
-                for (id, item) in &st.items {
-                    if item_original_projects(st, item).iter().any(|project| moved.contains(project)) {
+                for id in st.items.keys() {
+                    let current = item_project(st, id, reg);
+                    let latest = latest_item_project_fact(st, id);
+                    if current.as_ref().is_some_and(|project| moved.contains(project))
+                        || latest.as_ref().is_some_and(|project| moved.contains(project) || moved.contains(&reg.canon(project)))
+                    {
                         if let Some(entity) = reg.get(id) {
                             for alias in &entity.aliases {
                                 changed.entry(registry_alias_key(id, alias)).or_insert(at);
@@ -1895,7 +1906,7 @@ fn registry_alias_key(id: &EntityId, value: &str) -> String {
 
 fn build_entries(k: &Knowledge, reg: &Registry, st: &State) -> Vec<MemoryEntry> {
     let day = projection_day(k);
-    let active: BTreeMap<AssertionId, bool> = crate::relationships::active_assertions_for_reg_in(k, reg, day, Some(&st.items))
+    let active: BTreeMap<AssertionId, bool> = crate::relationships::active_assertions_for_reg_in(k, reg, day, Some(st))
         .into_iter()
         .map(|(a, c)| (a.id.clone(), c))
         .collect();
@@ -2248,7 +2259,7 @@ pub fn identity_impact(m: &Memory, from: &EntityId, into: &EntityId) -> Result<I
 
     if !compatible {
         warnings.push("Entities must exist, differ, and share the same kind.".into());
-    } else if let Some(ie) = into_e {
+    } else if into_e.is_some() {
         let mut next_k = m.k.clone();
         let batch = new_batch_id();
         let last_at = m.k.records.iter().map(|r| match r {
@@ -2266,10 +2277,18 @@ pub fn identity_impact(m: &Memory, from: &EntityId, into: &EntityId) -> Result<I
             at: last_at + chrono::Duration::seconds(1),
         }));
         let next_reg = Registry::from_knowledge(&next_k);
-        if let Some(merged) = next_reg.get(&into_canon) {
-            aliases_added.extend(merged.aliases.iter().filter(|a| !ie.aliases.contains(a)).cloned());
-            aliases_removed.extend(ie.aliases.iter().filter(|a| !merged.aliases.contains(a)).cloned());
-        }
+        let visible = |reg: &Registry, id: &EntityId| {
+            let mut names = BTreeSet::new();
+            if let Some(entity) = reg.get(id) {
+                names.extend(entity.aliases.iter().cloned());
+            }
+            names.extend(reg.scoped_alias_names(id).map(str::to_owned));
+            names
+        };
+        let before_aliases = visible(&m.reg, &into_canon);
+        let after_aliases = visible(&next_reg, &into_canon);
+        aliases_added.extend(after_aliases.difference(&before_aliases).cloned());
+        aliases_removed.extend(before_aliases.difference(&after_aliases).cloned());
         let next_st = state::compute(&next_k, &m.notes, &next_reg);
         // Compare projections to include scope-only changes, disappearances,
         // and any links that become visible after recanonicalization.

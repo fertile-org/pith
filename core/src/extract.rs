@@ -168,13 +168,19 @@ pub(crate) fn appears(hay: &str, needle: &str) -> bool {
     false
 }
 
+fn project_alias_in_scope<'a>(reg: &'a Registry, project: &'a crate::entities::Entity) -> impl Iterator<Item = &'a str> + 'a {
+    reg.aliases_in_scope(project, Some(&project.id)).map(String::as_str)
+        .chain(reg.scoped_aliases(None, &project.id))
+        .chain(reg.scoped_aliases(Some(&project.id), &project.id))
+        .filter(|alias| !reg.alias_excluded_in_scope(&project.id, alias, Some(&project.id)))
+}
+
 pub(crate) fn named_projects(reg: &Registry, text: &str) -> Vec<EntityId> {
     reg.all()
         .filter(|e| e.kind == EntityKind::Project)
         .filter(|e| {
             appears(text, &fold(&e.name))
-                || e.aliases.iter().any(|alias| appears(text, &fold(alias)))
-                || reg.scoped_alias_names(&e.id).any(|alias| appears(text, &fold(alias)))
+                || project_alias_in_scope(reg, e).any(|alias| appears(text, &fold(alias)))
         })
         .map(|e| e.id.clone())
         .collect()
@@ -185,7 +191,6 @@ fn scoped_alias_hit(reg: &Registry, entity: &crate::entities::Entity, text: &str
     for project in projects {
         aliases.extend(reg.scoped_aliases(Some(project), &entity.id));
     }
-    aliases.extend(reg.scoped_alias_names(&entity.id));
     aliases.into_iter().any(|alias| appears(text, &fold(alias)) && alias_usable(reg, entity, alias, projects))
 }
 

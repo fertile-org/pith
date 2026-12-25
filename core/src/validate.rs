@@ -96,6 +96,49 @@ fn excluded_alias_match(reg: &Registry, id: &EntityId, name: &str, project: Opti
     })
 }
 
+/// Names in the note that actually support resolving `written` to `resolved`.
+fn supporting_names(
+    reg: &Registry,
+    note: &str,
+    written: &str,
+    resolved: &EntityId,
+) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut push = |name: &str| {
+        if appears(note, &fold(name)) && !names.iter().any(|existing| fold(existing) == fold(name)) {
+            names.push(name.to_string());
+        }
+    };
+    push(written);
+    if let Some(e) = reg.get(resolved) {
+        push(&e.name);
+        for alias in &e.aliases {
+            push(alias);
+        }
+        for alias in reg.scoped_alias_names(resolved) {
+            push(alias);
+        }
+    }
+    names
+}
+
+fn evidence_excluded_in_scopes(
+    reg: &Registry,
+    note: &str,
+    written: &str,
+    resolved: &EntityId,
+    scopes: &[EntityId],
+) -> bool {
+    let Some(entity) = reg.get(resolved) else { return false };
+    if appears(note, &fold(&entity.name)) {
+        return false;
+    }
+    let evidence = supporting_names(reg, note, written, resolved);
+    evidence.iter().any(|name| {
+        scopes.iter().any(|scope| excluded_alias_match(reg, resolved, name, Some(scope)))
+    })
+}
+
 fn existing_item_project(reg: &Registry, name: &str, ck: &Checks) -> Option<EntityId> {
     let id = if let Some(&key) = ticket_keys(name).first() {
         entity_id(EntityKind::Item, key)
@@ -231,7 +274,7 @@ fn resolve_person(
 ) -> EntityId {
     let project = scopes.first();
     let resolved = resolve(reg, EntityKind::Person, name, project, ck, p);
-    if scopes.iter().any(|scope| excluded_alias_match(reg, &resolved, name, Some(scope))) {
+    if evidence_excluded_in_scopes(reg, ck.note, name, &resolved, scopes) {
         p.doubt(Doubt::AmbiguousEntity);
         let id = if reg.uses_scoped_identity() {
             Registry::captured_entity_id(EntityKind::Person, name, &ck.prepared.note.id, project)
@@ -555,7 +598,7 @@ fn build_fact(
     let speaker_project = speaker_scopes.first().cloned();
     let speaker = speaker_name.as_ref().map(|n| {
         let resolved = resolve(&run.reg, EntityKind::Person, n, speaker_project.as_ref(), &ck, p);
-        if speaker_scopes.iter().any(|project| excluded_alias_match(&run.reg, &resolved, n, Some(project))) {
+        if evidence_excluded_in_scopes(&run.reg, ck.note, n, &resolved, &speaker_scopes) {
             p.doubt(Doubt::AmbiguousEntity);
             let id = if run.reg.uses_scoped_identity() {
                 Registry::captured_entity_id(EntityKind::Person, n, &ck.prepared.note.id, speaker_project.as_ref())

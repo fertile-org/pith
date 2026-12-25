@@ -199,3 +199,60 @@ fn identity_preview_discloses_aliases_removed_by_exclusion() {
     assert!(impact["aliases_removed"].as_array().unwrap().iter().any(|alias| alias == "Lan"),
         "CLI preview must disclose the alias the merge removes: {impact}");
 }
+
+#[test]
+fn identity_preview_discloses_assertion_only_alias_loss() {
+    use pith_core::assertions::{Assertion, AssertionBody, AssertionOrigin, VERSION};
+    use pith_core::feedback::{self, MemoryFilter};
+    use pith_core::ids::new_assertion_id;
+    use pith_core::memory::Memory;
+
+    let dir = tempfile::tempdir().unwrap();
+    let kb = Kb::init(&dir.path().join("kb"), "Minh", &[]).unwrap();
+    std::fs::write(kb.facts_root().join("FORMAT"), "2\n").unwrap();
+    let at = DateTime::parse_from_rfc3339("2026-12-11T09:00:00+07:00").unwrap();
+    let from = EntityId::new("person/lan-tran");
+    let into = EntityId::new("person/lan-nguyen");
+    store::append_batch(&kb, &BatchId::new("b0"), &[], &[
+        EntityRecord { batch: BatchId::new("b0"), at, status: Status::Confirmed,
+            op: EntityOp::Create { id: from.clone(), kind: EntityKind::Person, name: "Lan Tran".into() } },
+        EntityRecord { batch: BatchId::new("b0"), at, status: Status::Confirmed,
+            op: EntityOp::Alias { id: from.clone(), alias: "Lan".into() } },
+        EntityRecord { batch: BatchId::new("b0"), at, status: Status::Confirmed,
+            op: EntityOp::Create { id: into.clone(), kind: EntityKind::Person, name: "Lan Nguyen".into() } },
+    ], &[], at).unwrap();
+    feedback::save_assertion(&kb, &Assertion {
+        v: VERSION,
+        id: new_assertion_id(),
+        device: kb.device.clone(),
+        batch: BatchId::new("b_alias"),
+        at,
+        origin: AssertionOrigin::Owner,
+        status: Status::Confirmed,
+        project: None,
+        generated_from: None,
+        body: AssertionBody::Alias { subject: into.clone(), value: "Lan".into() },
+        valid_from: None,
+        valid_until: None,
+        sources: vec![],
+        depends_on: vec![],
+        replaces: vec![],
+    }).unwrap();
+    let alias = Memory::load(&kb).unwrap().memory_entries(&MemoryFilter {
+        kind: Some("alias".into()), search: Some("Lan".into()), ..Default::default()
+    }).into_iter().find(|e| e.key.starts_with("registry-alias:") && e.belief.contains("Lan Tran"))
+        .expect("source alias");
+    let preview = feedback::registry_preview(&Memory::load(&kb).unwrap(), &alias.key).unwrap();
+    feedback::decide_registry(
+        &kb, &preview.entry.key, &preview.revision, feedback::RegistryAction::Exclude, at,
+    ).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_pith"))
+        .args(["--kb", kb.root.to_str().unwrap(), "memory", "identity-preview", from.as_str(), into.as_str()])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let impact: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(impact["aliases_removed"].as_array().unwrap().iter().any(|alias| alias == "Lan"),
+        "CLI preview must disclose the assertion-only alias the merge removes: {impact}");
+}

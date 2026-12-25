@@ -1254,15 +1254,19 @@ fn entity_has_alias(reg: &Registry, id: &EntityId, alias: &str) -> bool {
 /// agree on exactly which batches and items can still be undone.
 struct UndoContext {
     active_ids: BTreeSet<AssertionId>,
+    live_relationships: BTreeSet<AssertionId>,
     withdrawn: BTreeSet<AssertionId>,
     live_corrections: BTreeSet<FactId>,
 }
 
 impl UndoContext {
-    fn new(k: &Knowledge, reg: &Registry, items: &BTreeMap<EntityId, crate::state::ItemState>) -> Self {
+    fn new(k: &Knowledge, reg: &Registry, state: &State) -> Self {
         let day = relationships::projection_day(k);
-        let active_ids = relationships::active_assertions_for_reg_in(k, reg, day, Some(items))
+        let active_ids = relationships::active_assertions_for_reg_in(k, reg, day, Some(state))
             .into_iter().map(|(a, _)| a.id.clone()).collect();
+        let live_relationships = state.graph.edges.keys().cloned()
+            .chain(state.graph.supersessions.keys().cloned())
+            .collect();
         let withdrawn = relationships::decision_replay(&k.assertions, day).withdrawn;
         let corrections: Vec<Correction> = k.records.iter().filter_map(|r| match r {
             Record::Correction(c) => Some(c.clone()),
@@ -1270,7 +1274,17 @@ impl UndoContext {
         }).collect();
         let live_corrections = resolve_corrections(&corrections, true)
             .into_iter().map(|c| c.id).collect();
-        Self { active_ids, withdrawn, live_corrections }
+        Self { active_ids, live_relationships, withdrawn, live_corrections }
+    }
+
+    fn assertion_live(&self, a: &Assertion) -> bool {
+        match &a.body {
+            AssertionBody::Decision { .. } => !self.withdrawn.contains(&a.id),
+            AssertionBody::PartOf { .. } | AssertionBody::RelatedTo { .. }
+            | AssertionBody::DependsOn { .. } | AssertionBody::BlockedBy { .. }
+            | AssertionBody::Supersedes { .. } => self.live_relationships.contains(&a.id),
+            _ => self.active_ids.contains(&a.id),
+        }
     }
 
     /// Returns `(undone, can_undo)`. Assertion items are undone once inactive
@@ -1321,11 +1335,7 @@ impl UndoContext {
         }
         for a in k.assertions.iter().filter(|a| a.batch == *batch) {
             had = true;
-            let gone = if matches!(a.body, AssertionBody::Decision { .. }) {
-                self.withdrawn.contains(&a.id)
-            } else {
-                !self.active_ids.contains(&a.id)
-            };
+            let gone = !self.assertion_live(a);
             if !gone {
                 all_gone = false;
                 can_undo = true;
@@ -1366,7 +1376,7 @@ pub fn list_batches(k: &Knowledge, notes: &[Note], reg: &Registry, state: &State
         _ => None,
     }).collect();
     let target = |id: &FactId| originals.get(id).map_or_else(|| format!("change {id}"), |f| describe(f, reg));
-    let undo_ctx = UndoContext::new(k, reg, &state.items);
+    let undo_ctx = UndoContext::new(k, reg, state);
     let assertion_by_id: BTreeMap<&AssertionId, &Assertion> =
         k.assertions.iter().map(|a| (&a.id, a)).collect();
 
@@ -1507,7 +1517,7 @@ fn describe_assertion_batch(
 pub fn undo_batch(kb: &Kb, batch: &BatchId, now: DateTime<FixedOffset>) -> Result<BatchId> {
     let _lease = filer::write_lock(kb)?;
     let w = Memory::load(kb)?;
-    let ctx = UndoContext::new(&w.k, &w.reg, &w.st.items);
+    let ctx = UndoContext::new(&w.k, &w.reg, &w.st);
 
     let batch_id = new_batch_id();
     let mut b = Batch { id: batch_id.clone(), now, records: Vec::new(), entities: Vec::new() };
@@ -1540,10 +1550,10 @@ pub fn undo_batch(kb: &Kb, batch: &BatchId, now: DateTime<FixedOffset>) -> Resul
     let mut to_forget: Vec<AssertionId> = Vec::new();
     for a in w.k.assertions.iter().filter(|a| a.batch == *batch) {
         if matches!(a.body, AssertionBody::Decision { .. }) {
-            if !ctx.withdrawn.contains(&a.id) {
+            if ctx.assertion_live(a) {
                 to_reverse.push(a.id.clone());
             }
-        } else if ctx.active_ids.contains(&a.id) {
+        } else if ctx.assertion_live(a) {
             to_forget.push(a.id.clone());
         }
     }

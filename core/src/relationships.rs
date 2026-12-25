@@ -8,7 +8,7 @@ use crate::conflicts::contradictory_actions;
 use crate::entities::Registry;
 use crate::ids::{AssertionId, EntityId, FactId, NoteId};
 use crate::records::{effective_corrections, Correction, CorrectionOp, Record, Status};
-use crate::state::ItemState;
+use crate::state::{item_project, State};
 use crate::store::Knowledge;
 use chrono::NaiveDate;
 use std::collections::{BTreeMap, BTreeSet};
@@ -55,13 +55,14 @@ impl Graph {
     pub fn at(
         k: &Knowledge,
         reg: &Registry,
-        items: &BTreeMap<EntityId, ItemState>,
+        state: &State,
         day: NaiveDate,
     ) -> Self {
+        let items = &state.items;
         let mut graph = Self::default();
         let assertions: BTreeSet<_> = k.assertions.iter().map(|a| &a.id).collect();
         let replay = decision_replay(&k.assertions, day);
-        for (a, confirmed) in active_assertions_for_reg_in(k, reg, day, Some(items)) {
+        for (a, confirmed) in active_assertions_for_reg_in(k, reg, day, Some(state)) {
             use AssertionBody::*;
             let project = a.project.as_ref().map(|id| reg.canon(id));
             if project.as_ref().is_some_and(|id| reg.is_retracted(id)) {
@@ -238,8 +239,8 @@ pub(crate) fn validate_change(
         days.extend(a.valid_until.and_then(|day| day.succ_opt()));
     }
     for day in days {
-        let old = Graph::at(&before.k, &before.reg, &before.st.items, day);
-        let new = Graph::at(&after.k, &after.reg, &after.st.items, day);
+        let old = Graph::at(&before.k, &before.reg, &before.st, day);
+        let new = Graph::at(&after.k, &after.reg, &after.st, day);
         for conflict in new.conflicts {
             anyhow::ensure!(
                 old.conflicts.iter().any(|previous| {
@@ -646,12 +647,23 @@ fn reaches_replaces(
     false
 }
 
-fn quote_names_entity(reg: &Registry, project: Option<&EntityId>, entity: &EntityId, quote: &str) -> bool {
+fn quote_names_entity_with(
+    reg: &Registry,
+    project: Option<&EntityId>,
+    entity: &EntityId,
+    quote: &str,
+    honor_exclusions: bool,
+) -> bool {
     let Some(e) = reg.get(entity) else { return false };
     let hay = crate::text::fold(quote);
     let scoped: Vec<String> = reg.scoped_aliases(project, entity).map(str::to_owned).collect();
+    let aliases: Vec<&str> = if honor_exclusions {
+        reg.aliases_in_scope(e, project).map(String::as_str).collect()
+    } else {
+        e.aliases.iter().map(String::as_str).collect()
+    };
     let names: Vec<&str> = std::iter::once(e.name.as_str())
-        .chain(reg.aliases_in_scope(e, project).map(String::as_str))
+        .chain(aliases)
         .chain(scoped.iter().map(String::as_str))
         .collect();
     names.iter().any(|n| crate::extract::appears(&hay, &crate::text::fold(n)))
@@ -660,12 +672,12 @@ fn quote_names_entity(reg: &Registry, project: Option<&EntityId>, entity: &Entit
 fn claim_project(
     a: &Assertion,
     reg: &Registry,
-    items: Option<&BTreeMap<EntityId, ItemState>>,
+    state: Option<&State>,
 ) -> Option<EntityId> {
     if let Some(project) = a.project.as_ref() {
         return Some(reg.canon(project));
     }
-    let items = items?;
+    let state = state?;
     let (from, to) = match &a.body {
         AssertionBody::PartOf { from, to }
         | AssertionBody::RelatedTo { from, to }
@@ -677,7 +689,7 @@ fn claim_project(
     let to = to.map(|id| reg.canon(id));
     let scopes: BTreeSet<_> = std::iter::once(&from)
         .chain(to.as_ref())
-        .filter_map(|id| items.get(id).and_then(|item| item.project.as_ref()).map(|project| reg.canon(project)))
+        .filter_map(|id| item_project(state, id, reg))
         .collect();
     (scopes.len() == 1).then(|| scopes.into_iter().next().expect("one project"))
 }
@@ -687,15 +699,25 @@ fn source_supports_claim(
     a: &Assertion,
     s: &crate::assertions::AssertionSource,
     reg: Option<&Registry>,
-    items: Option<&BTreeMap<EntityId, ItemState>>,
+    state: Option<&State>,
+) -> bool {
+    source_supports_claim_with(a, s, reg, state, true)
+}
+
+fn source_supports_claim_with(
+    a: &Assertion,
+    s: &crate::assertions::AssertionSource,
+    reg: Option<&Registry>,
+    state: Option<&State>,
+    honor_exclusions: bool,
 ) -> bool {
     match &a.body {
         AssertionBody::Event { fact, .. } => s.fact.as_ref() == Some(fact),
         AssertionBody::PartOf { from, to } => {
             if let Some(reg) = reg.filter(|r| r.get(from).is_some() && r.get(to).is_some()) {
-                let project = claim_project(a, reg, items);
-                quote_names_entity(reg, project.as_ref(), from, &s.quote)
-                    && quote_names_entity(reg, project.as_ref(), to, &s.quote)
+                let project = claim_project(a, reg, state);
+                quote_names_entity_with(reg, project.as_ref(), from, &s.quote, honor_exclusions)
+                    && quote_names_entity_with(reg, project.as_ref(), to, &s.quote, honor_exclusions)
             } else {
                 // Synthetic assertions without registered endpoints fall back to source-note support.
                 true
@@ -705,13 +727,45 @@ fn source_supports_claim(
     }
 }
 
+fn exclusion_invalidates_quotes(
+    a: &Assertion,
+    retracted_facts: &BTreeSet<FactId>,
+    reg: Option<&Registry>,
+    state: Option<&State>,
+) -> bool {
+    if a.origin == AssertionOrigin::Owner
+        || !matches!(
+            a.body,
+            AssertionBody::PartOf { .. }
+                | AssertionBody::RelatedTo { .. }
+                | AssertionBody::DependsOn { .. }
+                | AssertionBody::BlockedBy { .. }
+        )
+    {
+        return false;
+    }
+    let sources = a
+        .sources
+        .iter()
+        .filter(|s| s.fact.as_ref().is_none_or(|fact| !retracted_facts.contains(fact)));
+    let mut any = false;
+    let mut supported_now = false;
+    let mut supported_without_exclusions = false;
+    for source in sources {
+        any = true;
+        supported_now |= source_supports_claim_with(a, source, reg, state, true);
+        supported_without_exclusions |= source_supports_claim_with(a, source, reg, state, false);
+    }
+    any && !supported_now && supported_without_exclusions
+}
+
 fn active_assertions_inner<'a>(
     assertions: &'a [Assertion],
     day: NaiveDate,
     retracted_facts: &BTreeSet<FactId>,
     reg: Option<&Registry>,
     registry_exclusions: &[(Correction, BeliefExclusion)],
-    items: Option<&BTreeMap<EntityId, ItemState>>,
+    state: Option<&State>,
 ) -> (Vec<(&'a Assertion, bool)>, DecisionReplay) {
     let mut replay = decision_replay(assertions, day);
     let by_id: BTreeMap<&AssertionId, &Assertion> =
@@ -837,7 +891,9 @@ fn active_assertions_inner<'a>(
             let is_active = |d: &AssertionId| {
                 supported.contains(d) || replay.applied.contains(d)
             };
-            let add = if !a.depends_on.is_empty() && a.depends_on.iter().all(is_active) {
+            let add = if exclusion_invalidates_quotes(a, retracted_facts, reg, state) {
+                false
+            } else if !a.depends_on.is_empty() && a.depends_on.iter().all(is_active) {
                 true
             } else if a.depends_on.is_empty() && retracted_source_notes(a).is_empty() {
                 true
@@ -852,7 +908,7 @@ fn active_assertions_inner<'a>(
                 }
                 live_sources(a, retracted_facts)
                     .iter()
-                    .any(|s| !tainted.contains(&s.note) && source_supports_claim(a, s, reg, items))
+                    .any(|s| !tainted.contains(&s.note) && source_supports_claim(a, s, reg, state))
             };
             if add {
                 supported.insert((*id).clone());
@@ -901,10 +957,10 @@ pub(crate) fn active_assertions_for_reg_in<'a>(
     k: &'a Knowledge,
     reg: &Registry,
     day: NaiveDate,
-    items: Option<&BTreeMap<EntityId, ItemState>>,
+    state: Option<&State>,
 ) -> Vec<(&'a Assertion, bool)> {
     active_assertions_inner(
-        &k.assertions, day, &retracted_fact_ids(&k.records), Some(reg), &registry_alias_exclusions(&k.records), items,
+        &k.assertions, day, &retracted_fact_ids(&k.records), Some(reg), &registry_alias_exclusions(&k.records), state,
     ).0
 }
 
