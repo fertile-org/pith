@@ -656,7 +656,18 @@ fn quote_names_entity_with(
     let Some(e) = reg.get(entity) else { return false };
     let hay = crate::text::fold(quote);
     let scoped: Vec<String> = if honor_exclusions {
-        reg.scoped_aliases(project, entity).map(str::to_owned).collect()
+        let mut names: Vec<String> = reg.scoped_aliases(project, entity)
+            .filter(|alias| !reg.alias_excluded_in_scope(entity, alias, project))
+            .map(str::to_owned)
+            .collect();
+        if project.is_some() {
+            names.extend(
+                reg.scoped_aliases(None, entity)
+                    .filter(|alias| !reg.alias_excluded_in_scope(entity, alias, project))
+                    .map(str::to_owned),
+            );
+        }
+        names
     } else {
         reg.historical_scoped_aliases(project, entity)
             .chain(reg.historical_scoped_aliases(None, entity))

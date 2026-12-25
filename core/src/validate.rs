@@ -312,6 +312,14 @@ fn same_note_item_project(reg: &Registry, raw: &RawFact, ck: &Checks, p: &mut Pe
     })
 }
 
+fn clause_text_for_quote(line: &str, quote: &str) -> String {
+    line.split('.')
+        .map(str::trim)
+        .find(|part| !part.is_empty() && quote_in(part, quote))
+        .unwrap_or(line)
+        .to_string()
+}
+
 fn clause_projects(reg: &Registry, ck: &Checks) -> Vec<EntityId> {
     let from_quote = crate::extract::named_projects(reg, ck.quote);
     if !from_quote.is_empty() {
@@ -320,6 +328,11 @@ fn clause_projects(reg: &Registry, ck: &Checks) -> Vec<EntityId> {
     let line = locate(ck.prepared, ck.quote)
         .map(|i| fold(&ck.prepared.lines[i].text))
         .unwrap_or_else(|| ck.note.to_string());
+    let clause = clause_text_for_quote(&line, ck.quote);
+    let from_clause = crate::extract::named_projects(reg, &clause);
+    if !from_clause.is_empty() {
+        return from_clause;
+    }
     let from_line = crate::extract::named_projects(reg, &line);
     if from_line.len() == 1 {
         from_line
@@ -360,9 +373,16 @@ fn speaker_scopes(
         let line = locate(ck.prepared, ck.quote)
             .map(|i| fold(&ck.prepared.lines[i].text))
             .unwrap_or_else(|| ck.note.to_string());
-        let named = crate::extract::named_projects(reg, &line);
-        if named.len() == 1 {
-            push_scope(reg, &mut scopes, named[0].clone());
+        let clause = clause_text_for_quote(&line, evidence);
+        let mut named = crate::extract::named_projects(reg, &clause);
+        if named.is_empty() {
+            named = crate::extract::named_projects(reg, &line);
+            if named.len() != 1 {
+                named.clear();
+            }
+        }
+        for project in named {
+            push_scope(reg, &mut scopes, project);
         }
     }
     scopes
@@ -383,20 +403,25 @@ fn item_person_scopes(
     ck: &Checks,
 ) -> Vec<EntityId> {
     let mut scopes = Vec::new();
+    let clause = clause_projects(reg, ck);
     if let Some(project) = stored_project {
         push_scope(reg, &mut scopes, project.clone());
     }
-    if let Some(project) = existing_item_in_scope(reg, item, stored_project, ck)
+    for project in &clause {
+        push_scope(reg, &mut scopes, project.clone());
+    }
+    if let Some(project) = existing_item_in_scope(reg, item, stored_project.or(clause.first()), ck)
         .and_then(|id| crate::state::item_project(ck.state, &id, reg))
         .or_else(|| existing_item_project(reg, item, ck))
     {
-        push_scope(reg, &mut scopes, project);
+        if clause.is_empty() || clause.iter().any(|scope| scope == &project) {
+            push_scope(reg, &mut scopes, project);
+        }
     }
     if let Some(project) = same_note_item_project(reg, raw, ck, &mut Pending::default()) {
-        push_scope(reg, &mut scopes, project);
-    }
-    for project in clause_projects(reg, ck) {
-        push_scope(reg, &mut scopes, project);
+        if clause.is_empty() || clause.iter().any(|scope| scope == &project) {
+            push_scope(reg, &mut scopes, project);
+        }
     }
     scopes
 }
@@ -490,12 +515,20 @@ fn resolve(
             id
         }
         Resolution::New(id) => {
-            let id = if scoped { local_id() } else { id };
+            let mut id = if scoped { local_id() } else { id };
+            // A merged-away ID still resolves through the redirect. After the
+            // surviving alias is excluded, do not bind the kept identity.
+            if !scoped && reg.canon(&id) != id {
+                p.doubt(Doubt::AmbiguousEntity);
+                id = Registry::captured_entity_id(kind, name, &ck.prepared.note.id, project);
+            }
             // Ruling 24: a name the owner @mentioned themselves is a person they meant.
             if kind == EntityKind::Person && ck.owner_mentions.contains(&fold(name)) {
                 p.creates.push((id.clone(), kind, name.trim().to_string(), Status::Confirmed));
             } else {
-                p.doubt(Doubt::NewEntity);
+                if reg.canon(&id) == id {
+                    p.doubt(Doubt::NewEntity);
+                }
                 if reg.get(&id).is_none() {
                     p.creates.push((id.clone(), kind, name.trim().to_string(), Status::Unconfirmed));
                 }

@@ -137,11 +137,15 @@ pub fn exclusion_scope(a: &Assertion, reg: &Registry, st: &State) -> Option<Scop
 }
 
 fn memory_exclusion(a: &Assertion, reg: &Registry, st: &State) -> Option<MemoryExclusion> {
+    let project = st.graph.edges.get(&a.id).and_then(|edge| edge.project.clone())
+        .or_else(|| edge_scope(a, reg, st).map(|scope| scope.0))
+        .or_else(|| a.project.as_ref().map(|p| reg.canon(p)));
+    if matches!(&a.body, AssertionBody::BlockedBy { to: None, .. }) {
+        return BeliefExclusion::for_body(&a.body, project).map(MemoryExclusion::Belief);
+    }
     if let Some(scope) = exclusion_scope(a, reg, st) {
         return Some(MemoryExclusion::Edge(scope));
     }
-    let project = st.graph.edges.get(&a.id).and_then(|edge| edge.project.clone())
-        .or_else(|| a.project.as_ref().map(|p| reg.canon(p)));
     BeliefExclusion::for_body(&a.body, project).map(MemoryExclusion::Belief)
 }
 
@@ -1895,7 +1899,7 @@ fn fact_scope_changes(
     enum ScopeEvent<'a> {
         Fact(&'a Fact),
         Replace(&'a Correction),
-        UndoReplace(FactId),
+        UndoReplace { fact: FactId, replace: FactId },
     }
     let mut events: Vec<(DateTime<FixedOffset>, String, ScopeEvent)> = Vec::new();
     for fact in originals.values() {
@@ -1914,7 +1918,7 @@ fn fact_scope_changes(
                 if let Some(replace) = corrections.iter().find(|candidate| candidate.id == *fact) {
                     if let CorrectionOp::Replace { fact: target, .. } = &replace.op {
                         events.push((correction.at, correction.id.as_str().to_string(),
-                            ScopeEvent::UndoReplace(target.clone())));
+                            ScopeEvent::UndoReplace { fact: target.clone(), replace: replace.id.clone() }));
                     }
                 }
             }
@@ -1923,6 +1927,7 @@ fn fact_scope_changes(
     }
     events.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
     let mut live: BTreeMap<FactId, Fact> = BTreeMap::new();
+    let mut live_replaces: BTreeMap<FactId, Vec<FactId>> = BTreeMap::new();
     let mut previous_item: BTreeMap<EntityId, Option<EntityId>> = BTreeMap::new();
     let mut previous_edge: BTreeMap<AssertionId, Option<EntityId>> = BTreeMap::new();
     let stamp = |at: DateTime<FixedOffset>,
@@ -1986,12 +1991,30 @@ fn fact_scope_changes(
                         if when.is_some() {
                             current.when = when.clone();
                         }
+                        live_replaces.entry(fact.clone()).or_default().push(correction.id.clone());
                     }
                 }
             }
-            ScopeEvent::UndoReplace(target) => {
-                if let Some(original) = originals.get(&target) {
-                    live.insert(target, original.clone());
+            ScopeEvent::UndoReplace { fact, replace } => {
+                if let Some(ids) = live_replaces.get_mut(&fact) {
+                    ids.retain(|id| id != &replace);
+                }
+                if let Some(original) = originals.get(&fact) {
+                    live.insert(fact.clone(), original.clone());
+                    if let Some(ids) = live_replaces.get(&fact) {
+                        for replace_id in ids {
+                            if let Some(correction) = corrections.iter().find(|candidate| candidate.id == *replace_id) {
+                                if let CorrectionOp::Replace { with, when, .. } = &correction.op {
+                                    if let Some(current) = live.get_mut(&fact) {
+                                        current.body = with.clone();
+                                        if when.is_some() {
+                                            current.when = when.clone();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2014,7 +2037,11 @@ fn fact_scope_changes(
             if let Some(project) = project {
                 latest.insert(id.clone(), Some(reg.canon(project)));
                 let assignment = matches!(op, crate::records::ItemOp::Create | crate::records::ItemOp::Assign);
-                if assignment || matches!(op, crate::records::ItemOp::LinkProject) {
+                let original_project = originals.get(&fact.id).and_then(|original| match &original.body {
+                    FactBody::Item { project, .. } => project.as_ref(),
+                    _ => None,
+                });
+                if assignment || matches!(op, crate::records::ItemOp::LinkProject) || original_project != Some(project) {
                     assigned.insert(id.clone(), Some(reg.canon(project)));
                 }
             }
@@ -2531,7 +2558,9 @@ pub fn identity_impact_at(
                     || reg.scoped_aliases(scope, id).any(|alias| {
                         fold(alias) == q && !reg.alias_excluded_in_scope(id, alias, scope)
                     })
-                    || (scope.is_none() && reg.scoped_aliases(None, id).any(|alias| fold(alias) == q))
+                    || reg.scoped_aliases(None, id).any(|alias| {
+                        fold(alias) == q && !reg.alias_excluded_in_scope(id, alias, scope)
+                    })
             })
         };
         let scoped_slots = |reg: &Registry, id: &EntityId| {
