@@ -767,7 +767,7 @@ async fn memory_identity_preview(
     let kb = open_kb(&state)?;
     block(move || {
         let m = Memory::shared(&kb)?;
-        m.identity_impact(&from, &into)
+        m.identity_impact_at(&from, &into, chrono::Local::now().fixed_offset())
     }).await
 }
 

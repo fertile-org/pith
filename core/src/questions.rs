@@ -880,11 +880,18 @@ pub fn answer_identity(
     let q = derive(&m.k, &m.reg, &m.st).into_iter().find(|q| q.id == question_id).ok_or_else(refresh)?;
     let choice = q.options.iter().find(|choice| answer_identity_pair(&q, choice) == Some((from, into)))
         .ok_or_else(refresh)?;
-    let impact = m.identity_impact(from, into)?;
+    let write_at = feedback::merge_write_at(&m.k, from, into, now);
+    let ended_at = now.max(write_at);
+    let impact = m.identity_impact_at(from, into, ended_at)?;
     if !impact.compatible || impact.cycle_risk {
         bail!("this identity merge is not safe to apply");
     }
-    answer_non_link_locked(kb, &m, &q, choice, now)
+    let batch = answer_non_link_locked(kb, &m, &q, choice, write_at)?;
+    let after = Memory::load(kb)?;
+    if after.reg.get(from).map(|e| e.id.clone()) != Some(after.reg.get(into).map(|e| e.id.clone()).unwrap_or_else(|| into.clone())) {
+        bail!("merge did not apply");
+    }
+    Ok(batch)
 }
 
 fn answer_non_link_locked(kb: &Kb, w: &Memory, q: &Question, choice: &AnswerOption, now: DateTime<FixedOffset>) -> Result<BatchId> {

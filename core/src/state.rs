@@ -215,7 +215,7 @@ impl Ctx<'_> {
     }
 }
 
-fn start_of(w: &When) -> NaiveDate {
+pub(crate) fn start_of(w: &When) -> NaiveDate {
     match w {
         When::Day(d) => *d,
         When::Range { from, .. } => *from,

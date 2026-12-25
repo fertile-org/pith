@@ -116,7 +116,7 @@ impl Memory {
         &self,
         filter: &crate::feedback::MemoryFilter,
     ) -> Vec<crate::feedback::MemoryEntry> {
-        crate::feedback::entries(&self.k, &self.reg, &self.st, filter)
+        crate::feedback::entries(&self.k, &self.notes, &self.reg, &self.st, filter)
     }
 
     pub fn decision_revision(&self) -> String {
@@ -127,7 +127,7 @@ impl Memory {
         &self,
         ids: &[crate::ids::AssertionId],
     ) -> Result<crate::feedback::DecisionPreview> {
-        crate::feedback::preview_decision(&self.k, &self.reg, &self.st, ids)
+        crate::feedback::preview_decision(&self.k, &self.notes, &self.reg, &self.st, ids)
     }
 
     pub fn identity_impact(
@@ -136,6 +136,15 @@ impl Memory {
         into: &crate::ids::EntityId,
     ) -> Result<crate::feedback::IdentityImpact> {
         crate::feedback::identity_impact(self, from, into)
+    }
+
+    pub fn identity_impact_at(
+        &self,
+        from: &crate::ids::EntityId,
+        into: &crate::ids::EntityId,
+        now: chrono::DateTime<chrono::FixedOffset>,
+    ) -> Result<crate::feedback::IdentityImpact> {
+        crate::feedback::identity_impact_at(self, from, into, now)
     }
 
     pub fn approved_preferences(&self) -> Vec<&crate::assertions::Assertion> {

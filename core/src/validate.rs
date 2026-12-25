@@ -128,8 +128,40 @@ fn supporting_names(
         for alias in reg.scoped_alias_names(resolved) {
             push(alias);
         }
+        for alias in reg.historical_scoped_alias_names(resolved) {
+            push(alias);
+        }
+        for alias in reg.excluded_alias_names(resolved) {
+            push(alias);
+        }
     }
     names
+}
+
+fn project_supported_by_allowed_evidence(reg: &Registry, note: &str, written: &str, resolved: &EntityId) -> bool {
+    let Some(entity) = reg.get(resolved) else { return false };
+    if entity.kind != EntityKind::Project {
+        return true;
+    }
+    if appears(note, &fold(&entity.name)) || appears(note, &fold(written)) && fold(written) == fold(&entity.name) {
+        return true;
+    }
+    if appears(note, &fold(resolved.as_str())) {
+        return true;
+    }
+    let allowed = reg.aliases_in_scope(entity, Some(resolved))
+        .any(|alias| appears(note, &fold(alias)))
+        || reg.scoped_aliases(Some(resolved), resolved).any(|alias| appears(note, &fold(alias)))
+        || reg.scoped_aliases(None, resolved).any(|alias| {
+            appears(note, &fold(alias)) && !reg.alias_excluded_in_scope(resolved, alias, Some(resolved))
+        });
+    if allowed {
+        return true;
+    }
+    let excluded_only = supporting_names(reg, note, written, resolved).iter().any(|name| {
+        fold(name) != fold(&entity.name) && excluded_alias_match(reg, resolved, name, Some(resolved))
+    });
+    !excluded_only
 }
 
 fn evidence_excluded_in_scopes(
@@ -336,7 +368,9 @@ fn resolve(
     };
     let local_id = || Registry::captured_entity_id(kind, name, &ck.prepared.note.id, project);
     match resolution {
-        Resolution::Known(id) if excluded_alias_match(reg, &id, name, project) => {
+        Resolution::Known(id) if excluded_alias_match(reg, &id, name, project)
+            || (kind == EntityKind::Project && !project_supported_by_allowed_evidence(reg, ck.note, name, &id)) =>
+        {
             let id = if scoped { local_id() } else { entity_id(kind, name) };
             p.doubt(Doubt::AmbiguousEntity);
             if reg.get(&id).is_none() {
@@ -608,12 +642,22 @@ fn build_fact(
             }
         }
     }
-    let speaker_name = chat_speaker.or_else(|| raw.speaker.clone());
+    let speaker_name = chat_speaker.clone().or_else(|| raw.speaker.clone());
     let speaker_scopes = speaker_scopes(&run.reg, &body, raw, state, &ck);
     let speaker_project = speaker_scopes.first().cloned();
+    let chat_evidence = chat_speaker.as_ref().zip(line).map(|(who, line)| fold(&format!("{who}: {}", line.text)));
+    let speaker_ck = Checks {
+        prepared: ck.prepared,
+        note_facts: ck.note_facts,
+        state: ck.state,
+        note: ck.note,
+        quote: chat_evidence.as_deref().unwrap_or(ck.quote),
+        owner_mentions: ck.owner_mentions,
+        known_fact: ck.known_fact,
+    };
     let speaker = speaker_name.as_ref().map(|n| {
-        let resolved = resolve(&run.reg, EntityKind::Person, n, speaker_project.as_ref(), &ck, p);
-        if evidence_excluded_in_scopes(&run.reg, ck.quote, n, &resolved, &speaker_scopes) {
+        let resolved = resolve(&run.reg, EntityKind::Person, n, speaker_project.as_ref(), &speaker_ck, p);
+        if evidence_excluded_in_scopes(&run.reg, speaker_ck.quote, n, &resolved, &speaker_scopes) {
             p.doubt(Doubt::AmbiguousEntity);
             let id = if run.reg.uses_scoped_identity() {
                 Registry::captured_entity_id(EntityKind::Person, n, &ck.prepared.note.id, speaker_project.as_ref())

@@ -7178,3 +7178,662 @@ fn merge_revision_changes_after_next_day_no_facts_batch() {
     assert!(feedback::apply_identity_merge(&kb, &from, &into, &preview.revision, next_day + common::secs(1)).is_err(),
         "applying a merge with the old revision must fail closed");
 }
+
+#[test]
+fn identity_merge_apply_matches_preview_after_future_create_and_next_day() {
+    use pith_core::entities::{EntityKind, EntityOp, EntityRecord};
+    use pith_core::questions::{self, AnswerOption};
+
+    let (_dir, kb) = common::setup();
+    format_two(&kb);
+    let from = EntityId::new("person/lan-tran");
+    let into = EntityId::new("person/lan-nguyen");
+    let child = item_id("payment-retry");
+    let parent = item_id("voucher-feature");
+    let at = common::t0();
+    let future = at + chrono::Duration::days(2);
+    let seed = new_batch_id();
+    store::append_batch(&kb, &seed, &[], &[
+        EntityRecord { batch: seed.clone(), at, status: Status::Confirmed,
+            op: EntityOp::Create { id: from.clone(), kind: EntityKind::Person, name: "Lan Tran".into() } },
+        EntityRecord { batch: seed.clone(), at: future, status: Status::Confirmed,
+            op: EntityOp::Create { id: into.clone(), kind: EntityKind::Person, name: "Lan Nguyen".into() } },
+        EntityRecord { batch: seed.clone(), at, status: Status::Confirmed,
+            op: EntityOp::Create { id: child.clone(), kind: EntityKind::Item, name: "Payment retry".into() } },
+        EntityRecord { batch: seed.clone(), at, status: Status::Confirmed,
+            op: EntityOp::Create { id: parent.clone(), kind: EntityKind::Item, name: "Voucher feature".into() } },
+    ], &[], at).unwrap();
+
+    let before = memory::Memory::load(&kb).unwrap();
+    let preview = before.identity_impact(&from, &into).unwrap();
+    assert!(preview.compatible, "{preview:?}");
+    feedback::apply_identity_merge(&kb, &from, &into, &preview.revision, at + common::secs(1)).unwrap();
+    let merged = memory::Memory::load(&kb).unwrap();
+    assert_eq!(merged.reg.get(&from).map(|e| e.id.clone()), Some(into.clone()),
+        "Save must not succeed unless the previewed merge actually applies");
+    assert!(merged.reg.all().all(|e| e.id != from),
+        "future-stamped kept identity must still absorb the source");
+
+    let (_dir2, kb2) = common::setup();
+    format_two(&kb2);
+    store::append_batch(&kb2, &seed, &[], &[
+        EntityRecord { batch: seed.clone(), at, status: Status::Confirmed,
+            op: EntityOp::Create { id: from.clone(), kind: EntityKind::Person, name: "Lan Tran".into() } },
+        EntityRecord { batch: seed.clone(), at, status: Status::Confirmed,
+            op: EntityOp::Create { id: into.clone(), kind: EntityKind::Person, name: "Lan Nguyen".into() } },
+        EntityRecord { batch: seed.clone(), at, status: Status::Confirmed,
+            op: EntityOp::Create { id: child.clone(), kind: EntityKind::Item, name: "Payment retry".into() } },
+        EntityRecord { batch: seed.clone(), at, status: Status::Confirmed,
+            op: EntityOp::Create { id: parent.clone(), kind: EntityKind::Item, name: "Voucher feature".into() } },
+    ], &[], at).unwrap();
+    let live_day = pith_core::relationships::projection_day(&memory::Memory::load(&kb2).unwrap().k);
+    let mut link = owner_relationship(&kb2, AssertionBody::RelatedTo { from: child.clone(), to: parent.clone() });
+    link.project = None;
+    link.valid_until = Some(live_day);
+    feedback::save_assertion(&kb2, &link).unwrap();
+    let next_day = live_day.succ_opt().unwrap().and_hms_opt(10, 0, 0).unwrap()
+        .and_local_timezone(*at.offset()).unwrap();
+    let day_before = memory::Memory::load(&kb2).unwrap();
+    assert!(day_before.st.graph.edges.contains_key(&link.id), "relationship is live on the seed day");
+    let day_preview = day_before.identity_impact_at(&from, &into, next_day).unwrap();
+    feedback::apply_identity_merge(&kb2, &from, &into, &day_preview.revision, next_day).unwrap();
+    let day_merged = memory::Memory::load(&kb2).unwrap();
+    assert_eq!(day_merged.reg.get(&from).map(|e| e.id.clone()), Some(into.clone()),
+        "next-day merge still applies");
+    assert!(!day_merged.st.graph.edges.contains_key(&link.id),
+        "first write on a new day expires the relationship");
+    assert!(day_preview.affected_relationships.contains(&link.id),
+        "preview must use the same projection day as apply: {day_preview:?}");
+
+    let (_dir3, kb3) = common::setup();
+    format_two(&kb3);
+    let kept = EntityId::new("person/lân");
+    let incoming = EntityId::new("person/lan");
+    let item = item_id("hotfix");
+    let qseed = new_batch_id();
+    let qnote = common::add(&kb3, "Lan takes Hotfix", at);
+    let mut qfact = fact(&qseed, &qnote);
+    qfact.status = Status::Unconfirmed;
+    qfact.doubts = vec![pith_core::records::Doubt::NewEntity];
+    qfact.body = FactBody::Item {
+        op: pith_core::records::ItemOp::Assign, item: item.clone(), to: Some(incoming.clone()),
+        to_status: None, due: None, project: None, text: None,
+    };
+    store::append_batch(&kb3, &qseed, &[Record::Fact(qfact)], &[
+        EntityRecord { batch: qseed.clone(), at, status: Status::Confirmed,
+            op: EntityOp::Create { id: kept.clone(), kind: EntityKind::Person, name: "Lân".into() } },
+        EntityRecord { batch: qseed.clone(), at: future, status: Status::Unconfirmed,
+            op: EntityOp::Create { id: incoming.clone(), kind: EntityKind::Person, name: "Lan".into() } },
+        EntityRecord { batch: qseed.clone(), at, status: Status::Confirmed,
+            op: EntityOp::Create { id: item.clone(), kind: EntityKind::Item, name: "Hotfix".into() } },
+    ], &[filing(&qseed, &qnote, Outcome::Filed)], at).unwrap();
+    let qmem = memory::Memory::load(&kb3).unwrap();
+    let question = questions::derive(&qmem.k, &qmem.reg, &qmem.st).into_iter()
+        .find(|q| q.kind == pith_core::records::Doubt::NewEntity && q.entity.as_ref() == Some(&incoming))
+        .expect("new identity question");
+    assert!(question.options.contains(&AnswerOption::PickEntity(kept.clone())));
+    let qpreview = qmem.identity_impact(&incoming, &kept).unwrap();
+    questions::answer_identity(
+        &kb3, &question.id, &incoming, &kept, &qpreview.revision, at + common::secs(1),
+    ).unwrap();
+    let qmerged = memory::Memory::load(&kb3).unwrap();
+    assert_eq!(qmerged.reg.get(&incoming).map(|e| e.id.clone()), Some(kept.clone()),
+        "Questions identity merge must apply even when the kept or source create is future-stamped");
+}
+
+#[test]
+fn project_validation_rejects_canonical_or_id_when_only_excluded_alias_appears() {
+    use pith_core::config::Config;
+    use pith_core::entities::{EntityKind, EntityOp, EntityRecord};
+    use pith_core::extract::{self, ExtractOutput};
+    use pith_core::records::ItemOp;
+    use pith_core::validate;
+
+    let (_dir, kb) = common::setup();
+    format_two(&kb);
+    let topup = EntityId::new("project/topup");
+    let retry = item_id("payment-retry");
+    let at = common::t0();
+    let seed = new_batch_id();
+    let record = |op| EntityRecord { batch: seed.clone(), op, status: Status::Confirmed, at };
+    let seed_note = common::add(&kb, "Payment retry is in Topup.", at);
+    let mut retry_fact = fact(&seed, &seed_note);
+    retry_fact.body = FactBody::Item {
+        op: ItemOp::Create, item: retry.clone(), to: None, to_status: None, due: None,
+        project: Some(topup.clone()), text: None,
+    };
+    store::append_batch(&kb, &seed, &[Record::Fact(retry_fact)], &[
+        record(EntityOp::Create { id: topup.clone(), kind: EntityKind::Project, name: "Topup".into() }),
+        record(EntityOp::Alias { id: topup.clone(), alias: "Reload".into() }),
+        record(EntityOp::Create { id: retry.clone(), kind: EntityKind::Item, name: "Payment retry".into() }),
+    ], &[filing(&seed, &seed_note, Outcome::Filed)], at).unwrap();
+    seed_reload_project_alias(&kb, &topup);
+    let before = memory::Memory::load(&kb).unwrap();
+    let reload_row = before.memory_entries(&feedback::MemoryFilter {
+        kind: Some("alias".into()), search: Some("Reload".into()), ..Default::default()
+    }).into_iter().find(|e| e.assertion.is_some() && e.belief.contains("Reload"))
+        .expect("scoped Reload assertion");
+    feedback::decide(&kb, &DecisionRequest {
+        expected_revision: before.decision_revision(),
+        candidate_ids: vec![reload_row.assertion.clone().unwrap()],
+        forget: vec![reload_row.assertion.unwrap()],
+        exclude: true,
+        ..Default::default()
+    }, at + common::secs(1)).unwrap();
+
+    let validate_note = |note: &Note, project: &str| {
+        let m = memory::Memory::load(&kb).unwrap();
+        let ctx = extract::gather(&m.k, &m.notes, std::slice::from_ref(note), &m.reg, &m.st, &Config::default());
+        let out: ExtractOutput = serde_json::from_value(json!({
+            "notes": [{
+                "note": note.id, "no_facts": false, "corrections": [],
+                "facts": [{
+                    "type": "item", "op": "status", "item": "Payment retry", "to_status": "blocked",
+                    "project": project, "quote": note.text
+                }]
+            }]
+        })).unwrap();
+        validate::validate(out, &ctx, &m.reg, &m.st, "test", &new_batch_id(), note.captured_at)
+    };
+
+    let reload_note = common::add(&kb, "Reload: Payment retry is blocked", at + common::secs(2));
+    for project in ["Topup", "project/topup"] {
+        let out = validate_note(&reload_note, project);
+        let stored = out.records.iter().find_map(|r| match r {
+            Record::Fact(f) => Some(f), _ => None,
+        }).expect("project fact kept");
+        match &stored.body {
+            FactBody::Item { project: stored_project, .. } => {
+                assert_ne!(stored_project.as_ref(), Some(&topup),
+                    "model output {project} must not file against Topup when the only evidence is excluded Reload: {stored_project:?}");
+            }
+            other => panic!("expected item fact, got {other:?}"),
+        }
+        assert_ne!(stored.status, Status::Confirmed,
+            "excluded-alias evidence must not confirm a Topup fact from {project}");
+    }
+
+    let named = common::add(&kb, "Topup: Payment retry is blocked", at + common::secs(3));
+    let named_out = validate_note(&named, "Topup");
+    let named_fact = named_out.records.iter().find_map(|r| match r {
+        Record::Fact(f) => Some(f), _ => None,
+    }).expect("canonical project fact kept");
+    match &named_fact.body {
+        FactBody::Item { project, .. } => {
+            assert_eq!(project.as_ref(), Some(&topup),
+                "canonical project names that appear in the note still resolve: {project:?}");
+        }
+        other => panic!("expected item fact, got {other:?}"),
+    }
+}
+
+#[test]
+fn person_exclusion_blocks_canonical_or_id_when_no_live_alias_remains() {
+    use pith_core::config::Config;
+    use pith_core::entities::{EntityKind, EntityOp, EntityRecord};
+    use pith_core::extract::{self, ExtractOutput};
+    use pith_core::records::ItemOp;
+    use pith_core::validate;
+
+    let (_dir, kb) = common::setup();
+    format_two(&kb);
+    let topup = EntityId::new("project/topup");
+    let person = EntityId::new("person/lan-nguyen");
+    let retry = item_id("payment-retry");
+    let at = common::t0();
+    let seed = new_batch_id();
+    let record = |op| EntityRecord { batch: seed.clone(), op, status: Status::Confirmed, at };
+    let seed_note = common::add(&kb, "Payment retry is in Topup.", at);
+    let mut retry_fact = fact(&seed, &seed_note);
+    retry_fact.body = FactBody::Item {
+        op: ItemOp::Create, item: retry.clone(), to: Some(person.clone()), to_status: None, due: None,
+        project: Some(topup.clone()), text: None,
+    };
+    store::append_batch(&kb, &seed, &[Record::Fact(retry_fact)], &[
+        record(EntityOp::Create { id: topup.clone(), kind: EntityKind::Project, name: "Topup".into() }),
+        record(EntityOp::Create { id: person.clone(), kind: EntityKind::Person, name: "Lan Nguyen".into() }),
+        record(EntityOp::Create { id: retry.clone(), kind: EntityKind::Item, name: "Payment retry".into() }),
+    ], &[filing(&seed, &seed_note, Outcome::Filed)], at).unwrap();
+    let mut topup_alias = owner_relationship(&kb, AssertionBody::Alias {
+        subject: person.clone(), value: "Lan".into(),
+    });
+    topup_alias.project = Some(topup.clone());
+    feedback::save_assertion(&kb, &topup_alias).unwrap();
+    let before = memory::Memory::load(&kb).unwrap();
+    feedback::decide(&kb, &DecisionRequest {
+        expected_revision: before.decision_revision(),
+        candidate_ids: vec![topup_alias.id.clone()],
+        forget: vec![topup_alias.id],
+        exclude: true,
+        ..Default::default()
+    }, at + common::secs(1)).unwrap();
+    let excluded = memory::Memory::load(&kb).unwrap();
+    assert!(excluded.reg.scoped_aliases(Some(&topup), &person).all(|a| a != "Lan"));
+    assert!(excluded.reg.scoped_alias_names(&person).all(|a| a != "Lan"),
+        "no live copy of Lan remains in another scope");
+
+    let validate_to = |note: &Note, to: &str| {
+        let m = memory::Memory::load(&kb).unwrap();
+        let ctx = extract::gather(&m.k, &m.notes, std::slice::from_ref(note), &m.reg, &m.st, &Config::default());
+        let out: ExtractOutput = serde_json::from_value(json!({
+            "notes": [{
+                "note": note.id, "no_facts": false, "corrections": [],
+                "facts": [{
+                    "type": "item", "op": "assign", "item": "Payment retry", "to": to,
+                    "project": "Topup", "quote": note.text
+                }]
+            }]
+        })).unwrap();
+        validate::validate(out, &ctx, &m.reg, &m.st, "test", &new_batch_id(), note.captured_at)
+    };
+
+    let alias_note = common::add(&kb, "Topup: Assign Payment retry to Lan.", at + common::secs(2));
+    for emitted in ["Lan Nguyen", "person/lan-nguyen"] {
+        let out = validate_to(&alias_note, emitted);
+        let stored = out.records.iter().find_map(|r| match r {
+            Record::Fact(f) => Some(f), _ => None,
+        }).expect("assign fact kept");
+        match &stored.body {
+            FactBody::Item { to, .. } => {
+                assert_ne!(to.as_ref(), Some(&person),
+                    "excluded alias Lan must not bind {emitted} when no live copy remains: {to:?}");
+            }
+            other => panic!("expected item fact, got {other:?}"),
+        }
+    }
+
+    let named = common::add(&kb, "Topup: Assign Payment retry to Lan Nguyen.", at + common::secs(3));
+    let named_out = validate_to(&named, "Lan Nguyen");
+    let named_fact = named_out.records.iter().find_map(|r| match r {
+        Record::Fact(f) => Some(f), _ => None,
+    }).expect("canonical person fact kept");
+    match &named_fact.body {
+        FactBody::Item { to, .. } => {
+            assert_eq!(to.as_ref(), Some(&person),
+                "a genuine canonical name inside the fact quote remains allowed: {to:?}");
+        }
+        other => panic!("expected item fact, got {other:?}"),
+    }
+}
+
+#[test]
+fn memory_confirm_then_exclude_invalidates_alias_only_relationships() {
+    use pith_core::entities::{EntityKind, EntityOp, EntityRecord};
+    use pith_core::records::ItemOp;
+
+    let (dir, kb) = common::setup();
+    format_two(&kb);
+    let topup = EntityId::new("project/topup");
+    let child = item_id("payment-retry");
+    let parent = item_id("voucher-feature");
+    let other = item_id("gift-card");
+    let at = common::t0();
+    let seed = new_batch_id();
+    let record = |op| EntityRecord { batch: seed.clone(), op, status: Status::Confirmed, at };
+    let seed_note = common::add(&kb, "Payment retry, Voucher feature, and Gift card are in Topup.", at);
+    let item_fact = |fid: &str, id: &EntityId| {
+        let mut f = fact(&seed, &seed_note);
+        f.id = pith_core::ids::FactId::new(fid);
+        f.body = FactBody::Item {
+            op: ItemOp::Create, item: id.clone(), to: None, to_status: None, due: None,
+            project: Some(topup.clone()), text: None,
+        };
+        Record::Fact(f)
+    };
+    store::append_batch(&kb, &seed, &[
+        item_fact("f_create_child", &child),
+        item_fact("f_create_parent", &parent),
+        item_fact("f_create_other", &other),
+    ], &[
+        record(EntityOp::Create { id: topup.clone(), kind: EntityKind::Project, name: "Topup".into() }),
+        record(EntityOp::Create { id: child.clone(), kind: EntityKind::Item, name: "Payment retry".into() }),
+        record(EntityOp::Create { id: parent.clone(), kind: EntityKind::Item, name: "Voucher feature".into() }),
+        record(EntityOp::Create { id: other.clone(), kind: EntityKind::Item, name: "Gift card".into() }),
+    ], &[filing(&seed, &seed_note, Outcome::Filed)], at).unwrap();
+
+    let alias_note = common::add(&kb, "Payment retry is also called Ranker", at);
+    common::personal::file_note(&kb, &dir.path().join("ranker-alias"), &alias_note, vec![json!({
+        "type": "note", "quote": alias_note.text
+    })]);
+    let alias_loaded = memory::Memory::load(&kb).unwrap();
+    let alias_fact = alias_loaded.st.facts.values().find(|f| f.note == alias_note.id).unwrap().clone();
+    let mut ranker = claim(&kb, &new_batch_id(), vec![
+        AssertionSource { note: alias_note.id.clone(), fact: Some(alias_fact.id.clone()), quote: alias_fact.quote.clone() },
+    ]);
+    ranker.body = AssertionBody::Alias { subject: child.clone(), value: "Ranker".into() };
+    ranker.project = Some(topup.clone());
+    ranker.at = at;
+    store_claim(&kb, &ranker).unwrap();
+    let unconfirmed = memory::Memory::load(&kb).unwrap();
+    feedback::decide(&kb, &DecisionRequest {
+        expected_revision: unconfirmed.decision_revision(),
+        candidate_ids: vec![ranker.id.clone()],
+        confirm: vec![ranker.id.clone()],
+        ..Default::default()
+    }, at + common::secs(1)).unwrap();
+    let confirmed = memory::Memory::load(&kb).unwrap();
+    assert!(confirmed.reg.scoped_aliases(Some(&topup), &child).any(|a| a == "Ranker"),
+        "Memory Confirm makes the assertion-only alias live");
+
+    let store_alias_claim = |body: AssertionBody, quote: &str, secs: i64| {
+        let note = common::add(&kb, quote, at + common::secs(secs));
+        common::personal::file_note(&kb, &dir.path().join(format!("confirm-claim-{secs}")), &note, vec![json!({
+            "type": "note", "quote": note.text
+        })]);
+        let loaded = memory::Memory::load(&kb).unwrap();
+        let source_fact = loaded.st.facts.values().find(|f| f.note == note.id).unwrap().clone();
+        let mut assertion = claim(&kb, &new_batch_id(), vec![
+            AssertionSource { note: note.id.clone(), fact: Some(source_fact.id.clone()), quote: source_fact.quote.clone() },
+        ]);
+        assertion.body = body;
+        assertion.project = Some(topup.clone());
+        assertion.at = at + common::secs(secs);
+        store_claim(&kb, &assertion).unwrap();
+        assertion
+    };
+    let part = store_alias_claim(
+        AssertionBody::PartOf { from: child.clone(), to: parent.clone() },
+        "Ranker belongs with Voucher feature", 2,
+    );
+    let related = store_alias_claim(
+        AssertionBody::RelatedTo { from: child.clone(), to: other.clone() },
+        "Ranker is related to Gift card", 3,
+    );
+    let depends = store_alias_claim(
+        AssertionBody::DependsOn { from: child.clone(), to: other.clone() },
+        "Ranker depends on Gift card", 4,
+    );
+    let blocked = store_alias_claim(
+        AssertionBody::BlockedBy { from: child.clone(), to: Some(other.clone()), reason: None },
+        "Ranker is blocked by Gift card", 5,
+    );
+    let live = memory::Memory::load(&kb).unwrap();
+    for id in [&part.id, &related.id, &depends.id, &blocked.id] {
+        assert!(live.st.graph.edges.contains_key(id), "alias-only claim starts projected: {id}");
+    }
+
+    feedback::decide(&kb, &DecisionRequest {
+        expected_revision: live.decision_revision(),
+        candidate_ids: vec![ranker.id.clone()],
+        forget: vec![ranker.id],
+        exclude: true,
+        ..Default::default()
+    }, at + common::secs(6)).unwrap();
+    let after = memory::Memory::load(&kb).unwrap();
+    for (id, label) in [
+        (&part.id, "PartOf"),
+        (&related.id, "RelatedTo"),
+        (&depends.id, "DependsOn"),
+        (&blocked.id, "BlockedBy"),
+    ] {
+        let row = after.memory_entries(&feedback::MemoryFilter::default())
+            .into_iter().find(|e| e.assertion.as_ref() == Some(id))
+            .unwrap_or_else(|| panic!("{label} remains inspectable"));
+        assert!(!row.active, "Memory Confirm then Exclude must invalidate {label}");
+        assert!(!after.st.graph.edges.contains_key(id), "Graph must drop unsupported {label}");
+    }
+}
+
+#[test]
+fn memory_last_change_follows_latest_scope_move_and_capture_order() {
+    use pith_core::entities::{EntityKind, EntityOp, EntityRecord};
+    use pith_core::records::ItemOp;
+
+    let (_dir, kb) = common::setup();
+    format_two(&kb);
+    let child = item_id("payment-retry");
+    let parent = item_id("voucher-feature");
+    let topup = EntityId::new("project/topup");
+    let gift = EntityId::new("project/gift");
+    let other = EntityId::new("project/other");
+    let at = common::t0();
+    let seed = new_batch_id();
+    let record = |op| EntityRecord { batch: seed.clone(), op, status: Status::Confirmed, at };
+    let note = common::add(&kb, "Payment retry and Voucher feature start in Topup", at);
+    let item_fact = |fid: &str, id: &EntityId, project: &EntityId, op: ItemOp, when: chrono::DateTime<chrono::FixedOffset>| {
+        let mut f = fact(&seed, &note);
+        f.id = pith_core::ids::FactId::new(fid);
+        f.at = when;
+        f.body = FactBody::Item {
+            op, item: id.clone(), to: None, to_status: None, due: None,
+            project: Some(project.clone()), text: None,
+        };
+        Record::Fact(f)
+    };
+    store::append_batch(&kb, &seed, &[
+        item_fact("f_create_child", &child, &topup, ItemOp::Create, at),
+        item_fact("f_create_parent", &parent, &other, ItemOp::Create, at),
+    ], &[
+        record(EntityOp::Create { id: topup.clone(), kind: EntityKind::Project, name: "Topup".into() }),
+        record(EntityOp::Create { id: gift.clone(), kind: EntityKind::Project, name: "Gift".into() }),
+        record(EntityOp::Create { id: other.clone(), kind: EntityKind::Project, name: "Other".into() }),
+        record(EntityOp::Create { id: child.clone(), kind: EntityKind::Item, name: "Payment retry".into() }),
+        record(EntityOp::Alias { id: child.clone(), alias: "Ranker".into() }),
+        record(EntityOp::Create { id: parent.clone(), kind: EntityKind::Item, name: "Voucher feature".into() }),
+    ], &[filing(&seed, &note, Outcome::Filed)], at).unwrap();
+
+    let mut inferred = owner_relationship(&kb, AssertionBody::RelatedTo { from: child.clone(), to: parent.clone() });
+    inferred.project = None;
+    store_claim(&kb, &inferred).unwrap();
+    let before = memory::Memory::load(&kb).unwrap();
+    let ranker_before = before.memory_entries(&feedback::MemoryFilter::default())
+        .into_iter().find(|e| e.key.starts_with("registry-alias:") && e.belief.contains("Ranker"))
+        .expect("item-owned alias");
+    let inferred_before = before.memory_entries(&feedback::MemoryFilter::default())
+        .into_iter().find(|e| e.assertion.as_ref() == Some(&inferred.id))
+        .expect("unscoped relationship");
+    assert_eq!(ranker_before.project.as_ref(), Some(&topup));
+    assert!(inferred_before.project.is_none(),
+        "endpoints already sit in different projects, so displayed scope stays empty");
+    assert_eq!(before.st.items.get(&parent).and_then(|item| item.project.as_ref()), Some(&other));
+
+    let gift_at = at + common::secs(1);
+    let gift_batch = new_batch_id();
+    let gift_note = common::add(&kb, "Payment retry moves to Gift", gift_at);
+    let mut link_gift = fact(&gift_batch, &gift_note);
+    link_gift.at = gift_at;
+    link_gift.body = FactBody::Item {
+        op: ItemOp::LinkProject, item: child.clone(), to: None, to_status: None, due: None,
+        project: Some(gift.clone()), text: None,
+    };
+    store::append_batch(&kb, &gift_batch, &[Record::Fact(link_gift)], &[],
+        &[filing(&gift_batch, &gift_note, Outcome::Filed)], gift_at).unwrap();
+    let after_gift = memory::Memory::load(&kb).unwrap();
+    let ranker_gift = after_gift.memory_entries(&feedback::MemoryFilter::default())
+        .into_iter().find(|e| e.key.starts_with("registry-alias:") && e.belief.contains("Ranker"))
+        .expect("alias after first move");
+    assert_eq!(ranker_gift.project.as_ref(), Some(&gift));
+    assert_eq!(ranker_gift.at, gift_at);
+    let inferred_gift = after_gift.memory_entries(&feedback::MemoryFilter::default())
+        .into_iter().find(|e| e.assertion.as_ref() == Some(&inferred.id))
+        .expect("relationship after first move");
+    assert!(inferred_gift.project.is_none());
+    assert_eq!(inferred_gift.at, inferred_before.at,
+        "do not stamp a relationship whose displayed scope stayed empty");
+
+    let other_at = at + common::secs(2);
+    let other_batch = new_batch_id();
+    let other_note = common::add(&kb, "Payment retry moves to Other", other_at);
+    let mut link_other = fact(&other_batch, &other_note);
+    link_other.at = other_at;
+    link_other.body = FactBody::Item {
+        op: ItemOp::LinkProject, item: child.clone(), to: None, to_status: None, due: None,
+        project: Some(other.clone()), text: None,
+    };
+    store::append_batch(&kb, &other_batch, &[Record::Fact(link_other)], &[],
+        &[filing(&other_batch, &other_note, Outcome::Filed)], other_at).unwrap();
+    let after_other = memory::Memory::load(&kb).unwrap();
+    let ranker_other = after_other.memory_entries(&feedback::MemoryFilter::default())
+        .into_iter().find(|e| e.key.starts_with("registry-alias:") && e.belief.contains("Ranker"))
+        .expect("alias after second move");
+    assert_eq!(ranker_other.project.as_ref(), Some(&other));
+    assert_eq!(ranker_other.at, other_at,
+        "last change follows the latest displayed-scope change");
+    let inferred_other = after_other.memory_entries(&feedback::MemoryFilter::default())
+        .into_iter().find(|e| e.assertion.as_ref() == Some(&inferred.id))
+        .expect("relationship after second move");
+    assert_eq!(inferred_other.project.as_ref(), Some(&other));
+    assert_eq!(inferred_other.at, other_at,
+        "last change follows the latest displayed-scope change");
+
+    let (_dir2, kb2) = common::setup();
+    format_two(&kb2);
+    let capture_topup = at;
+    let capture_gift = at + common::secs(10);
+    let topup_note = common::add(&kb2, "Payment retry status in Topup", capture_topup);
+    let gift_note = common::add(&kb2, "Payment retry status in Gift", capture_gift);
+    let create_batch = new_batch_id();
+    let mut create_child = fact(&create_batch, &topup_note);
+    create_child.id = pith_core::ids::FactId::new("f_create_capture_child");
+    create_child.body = FactBody::Item {
+        op: ItemOp::Create, item: child.clone(), to: None, to_status: None, due: None,
+        project: None, text: None,
+    };
+    store::append_batch(&kb2, &create_batch, &[Record::Fact(create_child)], &[
+        EntityRecord { batch: create_batch.clone(), at, status: Status::Confirmed,
+            op: EntityOp::Create { id: topup.clone(), kind: EntityKind::Project, name: "Topup".into() } },
+        EntityRecord { batch: create_batch.clone(), at, status: Status::Confirmed,
+            op: EntityOp::Create { id: gift.clone(), kind: EntityKind::Project, name: "Gift".into() } },
+        EntityRecord { batch: create_batch.clone(), at, status: Status::Confirmed,
+            op: EntityOp::Create { id: other.clone(), kind: EntityKind::Project, name: "Other".into() } },
+        EntityRecord { batch: create_batch.clone(), at, status: Status::Confirmed,
+            op: EntityOp::Create { id: child.clone(), kind: EntityKind::Item, name: "Payment retry".into() } },
+        EntityRecord { batch: create_batch.clone(), at, status: Status::Confirmed,
+            op: EntityOp::Alias { id: child.clone(), alias: "Ranker".into() } },
+    ], &[filing(&create_batch, &topup_note, Outcome::Filed)], at).unwrap();
+
+    let gift_status_batch = new_batch_id();
+    let mut gift_status = fact(&gift_status_batch, &gift_note);
+    gift_status.id = pith_core::ids::FactId::new("f_status_gift_first");
+    gift_status.at = at + common::secs(1);
+    gift_status.when = None;
+    gift_status.body = FactBody::Item {
+        op: ItemOp::Status, item: child.clone(), to: None,
+        to_status: Some(pith_core::records::ItemStatus::Open), due: None,
+        project: Some(gift.clone()), text: None,
+    };
+    store::append_batch(&kb2, &gift_status_batch, &[Record::Fact(gift_status)], &[],
+        &[filing(&gift_status_batch, &gift_note, Outcome::Filed)], at + common::secs(1)).unwrap();
+    let topup_status_batch = new_batch_id();
+    let mut topup_status = fact(&topup_status_batch, &topup_note);
+    topup_status.id = pith_core::ids::FactId::new("f_status_topup_later_file");
+    topup_status.at = at + common::secs(2);
+    topup_status.when = None;
+    topup_status.body = FactBody::Item {
+        op: ItemOp::Status, item: child.clone(), to: None,
+        to_status: Some(pith_core::records::ItemStatus::Open), due: None,
+        project: Some(topup.clone()), text: None,
+    };
+    store::append_batch(&kb2, &topup_status_batch, &[Record::Fact(topup_status)], &[],
+        &[filing(&topup_status_batch, &topup_note, Outcome::Filed)], at + common::secs(2)).unwrap();
+
+    let live = memory::Memory::load(&kb2).unwrap();
+    let ranker_live = live.memory_entries(&feedback::MemoryFilter::default())
+        .into_iter().find(|e| e.key.starts_with("registry-alias:") && e.belief.contains("Ranker"))
+        .expect("capture-ordered alias");
+    assert_eq!(ranker_live.project.as_ref(), Some(&gift),
+        "undated status facts follow capture order, so Gift is the displayed project");
+
+    let gift_preview = live.identity_impact(&gift, &other).unwrap();
+    feedback::apply_identity_merge(&kb2, &gift, &other, &gift_preview.revision, at + common::secs(3)).unwrap();
+    let after_gift_merge = memory::Memory::load(&kb2).unwrap();
+    let ranker_gift_merge = after_gift_merge.memory_entries(&feedback::MemoryFilter::default())
+        .into_iter().find(|e| e.key.starts_with("registry-alias:") && e.belief.contains("Ranker"))
+        .expect("alias after Gift merge");
+    assert_eq!(ranker_gift_merge.project.as_ref(), Some(&other));
+    assert_eq!(ranker_gift_merge.at, at + common::secs(3),
+        "merging the capture-ordered displayed project updates last change");
+
+    questions_undo_last_merge(&kb2, at + common::secs(4));
+    let restored = memory::Memory::load(&kb2).unwrap();
+    let ranker_restored = restored.memory_entries(&feedback::MemoryFilter::default())
+        .into_iter().find(|e| e.key.starts_with("registry-alias:") && e.belief.contains("Ranker"))
+        .expect("alias after undo");
+    assert_eq!(ranker_restored.project.as_ref(), Some(&gift));
+    assert_eq!(ranker_restored.at, at + common::secs(4),
+        "undoing the displayed-project merge updates last change");
+    let topup_preview = restored.identity_impact(&topup, &other).unwrap();
+    feedback::apply_identity_merge(&kb2, &topup, &other, &topup_preview.revision, at + common::secs(5)).unwrap();
+    let after_topup_merge = memory::Memory::load(&kb2).unwrap();
+    let ranker_topup_merge = after_topup_merge.memory_entries(&feedback::MemoryFilter::default())
+        .into_iter().find(|e| e.key.starts_with("registry-alias:") && e.belief.contains("Ranker"))
+        .expect("alias after Topup merge");
+    assert_eq!(ranker_topup_merge.project.as_ref(), Some(&gift),
+        "Topup merge must not change the capture-ordered Gift display");
+    assert_eq!(ranker_topup_merge.at, ranker_restored.at,
+        "merging a non-displayed project must not stamp last change");
+}
+
+fn questions_undo_last_merge(kb: &Kb, at: chrono::DateTime<chrono::FixedOffset>) {
+    let loaded = memory::Memory::load(kb).unwrap();
+    let batch = loaded.k.records.iter().rev().find_map(|r| match r {
+        Record::Correction(c) if matches!(c.op, pith_core::records::CorrectionOp::MergeEntity { .. }) => Some(c.batch.clone()),
+        _ => None,
+    }).expect("merge batch");
+    pith_core::questions::undo_batch(kb, &batch, at).unwrap();
+}
+
+#[test]
+fn identity_merge_preview_reports_only_actual_scoped_alias_losses() {
+    use pith_core::entities::{EntityKind, EntityOp, EntityRecord};
+
+    let (_dir, kb) = common::setup();
+    format_two(&kb);
+    let from = EntityId::new("person/lan-tran");
+    let into = EntityId::new("person/lan-nguyen");
+    let topup = EntityId::new("project/topup");
+    let gift = EntityId::new("project/gift");
+    let other = EntityId::new("project/other");
+    let at = common::t0();
+    let seed = new_batch_id();
+    store::append_batch(&kb, &seed, &[], &[
+        EntityRecord { batch: seed.clone(), at, status: Status::Confirmed,
+            op: EntityOp::Create { id: topup.clone(), kind: EntityKind::Project, name: "Topup".into() } },
+        EntityRecord { batch: seed.clone(), at, status: Status::Confirmed,
+            op: EntityOp::Create { id: gift.clone(), kind: EntityKind::Project, name: "Gift".into() } },
+        EntityRecord { batch: seed.clone(), at, status: Status::Confirmed,
+            op: EntityOp::Create { id: other.clone(), kind: EntityKind::Project, name: "Other".into() } },
+        EntityRecord { batch: seed.clone(), at, status: Status::Confirmed,
+            op: EntityOp::Create { id: from.clone(), kind: EntityKind::Person, name: "Lan Tran".into() } },
+        EntityRecord { batch: seed.clone(), at, status: Status::Confirmed,
+            op: EntityOp::Create { id: into.clone(), kind: EntityKind::Person, name: "Lan Nguyen".into() } },
+    ], &[], at).unwrap();
+
+    let mut gift_alias = owner_relationship(&kb, AssertionBody::Alias {
+        subject: into.clone(), value: "Lan".into(),
+    });
+    gift_alias.project = Some(gift.clone());
+    feedback::save_assertion(&kb, &gift_alias).unwrap();
+    let mut topup_alias = owner_relationship(&kb, AssertionBody::Alias {
+        subject: into.clone(), value: "Lan".into(),
+    });
+    topup_alias.project = Some(topup.clone());
+    feedback::save_assertion(&kb, &topup_alias).unwrap();
+    let mut source_lan = owner_relationship(&kb, AssertionBody::Alias {
+        subject: from.clone(), value: "Lan".into(),
+    });
+    source_lan.project = Some(topup.clone());
+    feedback::save_assertion(&kb, &source_lan).unwrap();
+    let before_exclude = memory::Memory::load(&kb).unwrap();
+    feedback::decide(&kb, &DecisionRequest {
+        expected_revision: before_exclude.decision_revision(),
+        candidate_ids: vec![source_lan.id.clone()],
+        forget: vec![source_lan.id],
+        exclude: true,
+        ..Default::default()
+    }, at + common::secs(1)).unwrap();
+
+    let before = memory::Memory::load(&kb).unwrap();
+    assert!(before.reg.scoped_aliases(Some(&gift), &into).any(|a| a == "Lan"));
+    let impact = before.identity_impact(&from, &into).unwrap();
+    assert!(impact.aliases_removed.iter().any(|alias| alias == "Lan in Topup"),
+        "preview must disclose the Topup-scoped loss: {impact:?}");
+    assert!(!impact.aliases_removed.iter().any(|alias| alias == "Lan"),
+        "preview must not report a bare Lan removal while Gift still has Lan: {impact:?}");
+    assert!(!impact.aliases_removed.iter().any(|alias| alias == "Lan in Gift"),
+        "Gift did not lose Lan: {impact:?}");
+
+    let gift_preview = before.identity_impact(&gift, &other).unwrap();
+    assert!(!gift_preview.aliases_removed.iter().any(|alias| alias.contains("Lan")),
+        "a project merge that keeps Lan usable in the surviving scope is not a removal: {gift_preview:?}");
+}

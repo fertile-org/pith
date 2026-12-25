@@ -1,7 +1,7 @@
 //! Entity records, the registry built from them, and name resolution.
 
 use crate::ids::{BatchId, EntityId, NoteId};
-use crate::assertions::{AssertionBody, BeliefKey};
+use crate::assertions::{AssertionBody, BeliefKey, DecisionAction};
 use crate::records::{effective_corrections, Correction, CorrectionOp, Record, Status};
 use crate::relationships::{active_assertions_for_reg, decision_replay, projection_day, registry_alias_exclusions};
 use crate::state::ItemState;
@@ -161,8 +161,18 @@ impl Registry {
         for (id, value) in blocked {
             reg.entities.get_mut(&id).expect("registry alias subject").aliases.retain(|a| a != &value);
         }
+        let owner_confirmed: BTreeSet<_> = k.assertions.iter().filter_map(|decision| {
+            match &decision.body {
+                AssertionBody::Decision { action: DecisionAction::Confirm, targets, .. }
+                    if !replay.withdrawn.contains(&decision.id) && !replay.quarantined.contains(&decision.id) =>
+                {
+                    Some(targets.iter().cloned())
+                }
+                _ => None,
+            }
+        }).flatten().collect();
         for a in &k.assertions {
-            if a.status != crate::records::Status::Confirmed {
+            if a.status != crate::records::Status::Confirmed && !owner_confirmed.contains(&a.id) {
                 continue;
             }
             if let AssertionBody::Alias { subject, value } = &a.body {
@@ -375,6 +385,22 @@ impl Registry {
     pub fn historical_scoped_aliases(&self, project: Option<&EntityId>, id: &EntityId) -> impl Iterator<Item = &str> {
         let key = (project.map(|p| self.canon(p)), self.canon(id));
         self.historical_scoped_aliases.get(&key).into_iter().flatten().map(String::as_str)
+    }
+
+    /// Historic assertion aliases recorded for this entity in any project.
+    pub fn historical_scoped_alias_names(&self, id: &EntityId) -> impl Iterator<Item = &str> {
+        let id = self.canon(id);
+        self.historical_scoped_aliases.iter()
+            .filter(move |((_, subject), _)| *subject == id)
+            .flat_map(|(_, names)| names.iter().map(String::as_str))
+    }
+
+    /// Folded alias spellings held by a scoped exclusion for this entity.
+    pub fn excluded_alias_names(&self, id: &EntityId) -> impl Iterator<Item = &str> {
+        let id = self.canon(id);
+        self.scoped_alias_exclusions.iter()
+            .filter(move |((_, subject), _)| *subject == id)
+            .flat_map(|(_, names)| names.iter().map(String::as_str))
     }
 
     /// True when a scoped owner exclusion hides this registry alias in `project`.

@@ -275,9 +275,9 @@ fn run_memory(kb: &Kb, command: MemoryCommand, input: &mut dyn BufRead) -> Resul
             }
         }
         MemoryCommand::IdentityPreview { from, into } =>
-            show(json!(m.identity_impact(&EntityId::new(from), &EntityId::new(into))?))?,
+            show(json!(m.identity_impact_at(&EntityId::new(from), &EntityId::new(into), now())?))?,
         MemoryCommand::Merge { from, into, revision } => {
-            let impact = m.identity_impact(&EntityId::new(from), &EntityId::new(into))?;
+            let impact = m.identity_impact_at(&EntityId::new(from), &EntityId::new(into), now())?;
             if impact.revision != revision {
                 return Err(RefreshRequired("Preview the identity merge again.".into()).into());
             }
@@ -419,7 +419,7 @@ fn run_questions(kb: &Kb, input: &mut dyn BufRead) -> Result<()> {
             }
         } else if let Some(choice) = option {
             if let Some((from, into)) = questions::answer_identity_pair(&q, choice) {
-                let impact = m.identity_impact(from, into)?;
+                let impact = m.identity_impact_at(from, into, chrono::Local::now().fixed_offset())?;
                 show(json!(impact))?;
                 if impact.compatible && !impact.cycle_risk && reviewed(input)? {
                     questions::answer_identity(kb, &q.id, from, into, &impact.revision, chrono::Local::now().fixed_offset())?;
