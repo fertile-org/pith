@@ -108,6 +108,7 @@ pub(crate) fn edge_scope(
         AssertionBody::RelatedTo { from, to } => (EdgeKind::RelatedTo, from, to),
         AssertionBody::DependsOn { from, to } => (EdgeKind::DependsOn, from, to),
         AssertionBody::BlockedBy { from, to: Some(to), .. } => (EdgeKind::BlockedBy, from, to),
+        AssertionBody::BlockedBy { from, to: None, .. } => (EdgeKind::BlockedBy, from, from),
         _ => return None,
     };
     let mut from_c = reg.canon(from);
@@ -1708,12 +1709,13 @@ fn owner_corrections(k: &Knowledge) -> BTreeMap<&crate::ids::FactId, &Correction
 
 fn walk_owner_actions<'a>(
     by_id: &BTreeMap<&'a crate::ids::FactId, &'a Correction>,
-    mut visit: impl FnMut(DateTime<FixedOffset>, &Correction),
+    mut visit: impl FnMut(DateTime<FixedOffset>, &Correction, &Correction),
 ) {
     let mut actions: Vec<_> = by_id.values().map(|c| (c.at, &c.id)).collect();
     actions.sort_by_key(|(at, _)| *at);
     let mut visited = BTreeSet::new();
     for (at, id) in actions.into_iter().rev() {
+        let Some(trigger) = by_id.get(id).copied() else { continue };
         let mut next = id;
         while let Some(c) = by_id.get(next).filter(|_| visited.insert(next.clone())) {
             match &c.op {
@@ -1721,7 +1723,7 @@ fn walk_owner_actions<'a>(
                     next = fact;
                 }
                 _ => {
-                    visit(at, c);
+                    visit(at, trigger, c);
                     break;
                 }
             }
@@ -1819,7 +1821,7 @@ fn merge_assertion_changes(
 ) -> BTreeMap<AssertionId, DateTime<FixedOffset>> {
     let by_id = owner_corrections(k);
     let mut changed = BTreeMap::new();
-    walk_owner_actions(&by_id, |at, correction| {
+    walk_owner_actions(&by_id, |at, _trigger, correction| {
         if !matches!(correction.op, CorrectionOp::MergeEntity { .. }) {
             return;
         }
@@ -1867,7 +1869,7 @@ fn displayed_edge_scope(
 fn fact_scope_changes(
     k: &Knowledge,
     notes: &[Note],
-    st: &State,
+    _st: &State,
     reg: &Registry,
 ) -> (BTreeMap<AssertionId, DateTime<FixedOffset>>, BTreeMap<String, DateTime<FixedOffset>>) {
     let mut assertions = BTreeMap::new();
@@ -1877,95 +1879,73 @@ fn fact_scope_changes(
         AssertionBody::Event { fact, role: crate::assertions::EventRole::Planned, .. } => Some(fact.clone()),
         _ => None,
     }).collect();
-    let mut ordered: Vec<_> = st.facts.values().filter(|fact| {
-        matches!(fact.body, FactBody::Item { op, .. } if !matches!(op, crate::records::ItemOp::Plan))
-            && !planned.contains(&fact.id)
+    let originals: BTreeMap<_, _> = k.records.iter().filter_map(|record| match record {
+        Record::Fact(fact) => Some((fact.id.clone(), fact.clone())),
+        _ => None,
     }).collect();
-    ordered.sort_by(|a, b| {
-        let a_cap = captured.get(&a.note).copied().unwrap_or(a.at);
-        let b_cap = captured.get(&b.note).copied().unwrap_or(b.at);
-        let a_date = a.when.as_ref().map(crate::state::start_of).unwrap_or_else(|| a_cap.date_naive());
-        let b_date = b.when.as_ref().map(crate::state::start_of).unwrap_or_else(|| b_cap.date_naive());
-        (a_date, a_cap, &a.id).cmp(&(b_date, b_cap, &b.id))
-    });
-    let mut assigned: BTreeMap<EntityId, Option<EntityId>> = BTreeMap::new();
-    let mut latest: BTreeMap<EntityId, Option<EntityId>> = BTreeMap::new();
-    let mut previous_item: BTreeMap<EntityId, Option<EntityId>> = BTreeMap::new();
-    let mut previous_edge: BTreeMap<AssertionId, Option<EntityId>> = BTreeMap::new();
-    for fact in ordered {
-        let FactBody::Item { op, item, project, .. } = &fact.body else { continue };
-        let id = reg.canon(item);
-        if let Some(project) = project {
-            latest.insert(id.clone(), Some(reg.canon(project)));
-            let assignment = matches!(op, crate::records::ItemOp::Create | crate::records::ItemOp::Assign);
-            if assignment || matches!(op, crate::records::ItemOp::LinkProject) {
-                assigned.insert(id.clone(), Some(reg.canon(project)));
-            }
+    let corrections: Vec<_> = k.records.iter().filter_map(|record| match record {
+        Record::Correction(correction) if correction.source == crate::records::CorrectionSource::Owner => {
+            Some(correction.clone())
         }
-        let displayed = displayed_item_project(&assigned, &latest, &id);
-        if previous_item.get(&id).is_some_and(|before| before != &displayed) {
-            if let Some(entity) = reg.get(&id) {
-                for alias in &entity.aliases {
-                    aliases.entry(registry_alias_key(&id, alias))
-                        .and_modify(|at: &mut DateTime<FixedOffset>| *at = (*at).max(fact.at))
-                        .or_insert(fact.at);
-                }
-            }
-        }
-        previous_item.insert(id.clone(), displayed);
-        for assertion in &k.assertions {
-            if assertion.project.is_some() {
-                continue;
-            }
-            let ends = match &assertion.body {
-                AssertionBody::PartOf { from, to }
-                | AssertionBody::RelatedTo { from, to }
-                | AssertionBody::DependsOn { from, to } => vec![reg.canon(from), reg.canon(to)],
-                AssertionBody::BlockedBy { from, to, .. } => {
-                    let mut ids = vec![reg.canon(from)];
-                    if let Some(to) = to { ids.push(reg.canon(to)); }
-                    ids
-                }
-                _ => continue,
-            };
-            if !ends.iter().any(|end| end == &id) {
-                continue;
-            }
-            let scope = displayed_edge_scope(assertion, &assigned, &latest, reg);
-            if previous_edge.get(&assertion.id).is_some_and(|before| before != &scope) {
-                assertions.entry(assertion.id.clone())
-                    .and_modify(|at: &mut DateTime<FixedOffset>| *at = (*at).max(fact.at))
-                    .or_insert(fact.at);
-            }
-            previous_edge.insert(assertion.id.clone(), scope);
+        _ => None,
+    }).collect();
+    let replace_ids: BTreeSet<_> = corrections.iter().filter_map(|correction| {
+        matches!(correction.op, CorrectionOp::Replace { .. }).then_some(correction.id.clone())
+    }).collect();
+    enum ScopeEvent<'a> {
+        Fact(&'a Fact),
+        Replace(&'a Correction),
+        UndoReplace(FactId),
+    }
+    let mut events: Vec<(DateTime<FixedOffset>, String, ScopeEvent)> = Vec::new();
+    for fact in originals.values() {
+        if matches!(fact.body, FactBody::Item { op, .. } if !matches!(op, crate::records::ItemOp::Plan))
+            && !planned.contains(&fact.id)
+        {
+            events.push((fact.at, fact.id.as_str().to_string(), ScopeEvent::Fact(fact)));
         }
     }
-    let by_id = owner_corrections(k);
-    walk_owner_actions(&by_id, |at, correction| {
-        if !matches!(correction.op, CorrectionOp::Replace { .. }) {
-            return;
-        }
-        let prior = knowledge_before(k, correction);
-        let after = knowledge_after_merge(k, correction);
-        let (prior_reg, prior_st) = snapshot(&prior, notes);
-        let (after_reg, after_st) = snapshot(&after, notes);
-        let mut ids: BTreeSet<_> = prior_st.items.keys().cloned().collect();
-        ids.extend(after_st.items.keys().cloned());
-        for id in ids {
-            let before_project = item_project(&prior_st, &prior_reg.canon(&id), &prior_reg)
-                .or_else(|| item_project(&prior_st, &id, &prior_reg));
-            let after_project = item_project(&after_st, &after_reg.canon(&id), &after_reg)
-                .or_else(|| item_project(&after_st, &id, &after_reg));
-            if before_project == after_project {
-                continue;
+    for correction in &corrections {
+        match &correction.op {
+            CorrectionOp::Replace { .. } => {
+                events.push((correction.at, correction.id.as_str().to_string(), ScopeEvent::Replace(correction)));
             }
-            if let Some(entity) = after_reg.get(&after_reg.canon(&id)).or_else(|| prior_reg.get(&prior_reg.canon(&id))) {
-                for alias in &entity.aliases {
-                    aliases.entry(registry_alias_key(&entity.id, alias))
-                        .and_modify(|existing: &mut DateTime<FixedOffset>| *existing = (*existing).max(at))
-                        .or_insert(at);
+            CorrectionOp::Retract { fact } if replace_ids.contains(fact) => {
+                if let Some(replace) = corrections.iter().find(|candidate| candidate.id == *fact) {
+                    if let CorrectionOp::Replace { fact: target, .. } = &replace.op {
+                        events.push((correction.at, correction.id.as_str().to_string(),
+                            ScopeEvent::UndoReplace(target.clone())));
+                    }
                 }
             }
+            _ => {}
+        }
+    }
+    events.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    let mut live: BTreeMap<FactId, Fact> = BTreeMap::new();
+    let mut previous_item: BTreeMap<EntityId, Option<EntityId>> = BTreeMap::new();
+    let mut previous_edge: BTreeMap<AssertionId, Option<EntityId>> = BTreeMap::new();
+    let stamp = |at: DateTime<FixedOffset>,
+                     assigned: &BTreeMap<EntityId, Option<EntityId>>,
+                     latest: &BTreeMap<EntityId, Option<EntityId>>,
+                     previous_item: &mut BTreeMap<EntityId, Option<EntityId>>,
+                     previous_edge: &mut BTreeMap<AssertionId, Option<EntityId>>,
+                     aliases: &mut BTreeMap<String, DateTime<FixedOffset>>,
+                     assertions: &mut BTreeMap<AssertionId, DateTime<FixedOffset>>| {
+        let mut ids: BTreeSet<_> = assigned.keys().cloned().collect();
+        ids.extend(latest.keys().cloned());
+        for id in ids {
+            let displayed = displayed_item_project(assigned, latest, &id);
+            if previous_item.get(&id).is_some_and(|before| before != &displayed) {
+                if let Some(entity) = reg.get(&id) {
+                    for alias in &entity.aliases {
+                        aliases.entry(registry_alias_key(&id, alias))
+                            .and_modify(|existing: &mut DateTime<FixedOffset>| *existing = (*existing).max(at))
+                            .or_insert(at);
+                    }
+                }
+            }
+            previous_item.insert(id.clone(), displayed);
             for assertion in &k.assertions {
                 if assertion.project.is_some() {
                     continue;
@@ -1981,21 +1961,66 @@ fn fact_scope_changes(
                     }
                     _ => continue,
                 };
-                if !ends.iter().any(|end| end == &reg.canon(&id) || end == &id) {
+                if !ends.iter().any(|end| end == &id) {
                     continue;
                 }
-                let before_scope = edge_scope(assertion, &prior_reg, &prior_st).map(|scope| scope.0)
-                    .or_else(|| assertion.project.as_ref().map(|p| prior_reg.canon(p)));
-                let after_scope = edge_scope(assertion, &after_reg, &after_st).map(|scope| scope.0)
-                    .or_else(|| assertion.project.as_ref().map(|p| after_reg.canon(p)));
-                if before_scope != after_scope {
+                let scope = displayed_edge_scope(assertion, assigned, latest, reg);
+                if previous_edge.get(&assertion.id).is_some_and(|before| before != &scope) {
                     assertions.entry(assertion.id.clone())
                         .and_modify(|existing: &mut DateTime<FixedOffset>| *existing = (*existing).max(at))
                         .or_insert(at);
                 }
+                previous_edge.insert(assertion.id.clone(), scope);
             }
         }
-    });
+    };
+    for (at, _, event) in events {
+        match event {
+            ScopeEvent::Fact(fact) => {
+                live.insert(fact.id.clone(), fact.clone());
+            }
+            ScopeEvent::Replace(correction) => {
+                if let CorrectionOp::Replace { fact, with, when } = &correction.op {
+                    if let Some(current) = live.get_mut(fact) {
+                        current.body = with.clone();
+                        if when.is_some() {
+                            current.when = when.clone();
+                        }
+                    }
+                }
+            }
+            ScopeEvent::UndoReplace(target) => {
+                if let Some(original) = originals.get(&target) {
+                    live.insert(target, original.clone());
+                }
+            }
+        }
+        let mut ordered: Vec<_> = live.values().filter(|fact| {
+            matches!(fact.body, FactBody::Item { op, .. } if !matches!(op, crate::records::ItemOp::Plan))
+                && !planned.contains(&fact.id)
+        }).collect();
+        ordered.sort_by(|a, b| {
+            let a_cap = captured.get(&a.note).copied().unwrap_or(a.at);
+            let b_cap = captured.get(&b.note).copied().unwrap_or(b.at);
+            let a_date = a.when.as_ref().map(crate::state::start_of).unwrap_or_else(|| a_cap.date_naive());
+            let b_date = b.when.as_ref().map(crate::state::start_of).unwrap_or_else(|| b_cap.date_naive());
+            (a_date, a_cap, &a.id).cmp(&(b_date, b_cap, &b.id))
+        });
+        let mut assigned: BTreeMap<EntityId, Option<EntityId>> = BTreeMap::new();
+        let mut latest: BTreeMap<EntityId, Option<EntityId>> = BTreeMap::new();
+        for fact in ordered {
+            let FactBody::Item { op, item, project, .. } = &fact.body else { continue };
+            let id = reg.canon(item);
+            if let Some(project) = project {
+                latest.insert(id.clone(), Some(reg.canon(project)));
+                let assignment = matches!(op, crate::records::ItemOp::Create | crate::records::ItemOp::Assign);
+                if assignment || matches!(op, crate::records::ItemOp::LinkProject) {
+                    assigned.insert(id.clone(), Some(reg.canon(project)));
+                }
+            }
+        }
+        stamp(at, &assigned, &latest, &mut previous_item, &mut previous_edge, &mut aliases, &mut assertions);
+    }
     (assertions, aliases)
 }
 
@@ -2035,7 +2060,7 @@ fn last_changes<'a>(k: &'a Knowledge, replay: &relationships::DecisionReplay) ->
 fn registry_last_changes(k: &Knowledge, notes: &[Note], reg: &Registry, st: &State) -> BTreeMap<String, DateTime<FixedOffset>> {
     let by_id = owner_corrections(k);
     let mut changed = BTreeMap::new();
-    walk_owner_actions(&by_id, |at, correction| {
+    walk_owner_actions(&by_id, |at, _trigger, correction| {
         match &correction.op {
             CorrectionOp::ConfirmEntity { entity } | CorrectionOp::RetractEntity { entity } => {
                 changed.entry(format!("entity:{}", reg.canon(entity))).or_insert(at);
@@ -2498,15 +2523,30 @@ pub fn identity_impact_at(
             names.extend(reg.scoped_alias_names(id).map(str::to_owned));
             names
         };
+        let spelling_usable = |reg: &Registry, id: &EntityId, spelling: &str, scope: Option<&EntityId>| {
+            let q = fold(spelling);
+            reg.get(id).is_some_and(|entity| {
+                fold(&entity.name) == q
+                    || reg.aliases_in_scope(entity, scope).any(|alias| fold(alias) == q)
+                    || reg.scoped_aliases(scope, id).any(|alias| {
+                        fold(alias) == q && !reg.alias_excluded_in_scope(id, alias, scope)
+                    })
+                    || (scope.is_none() && reg.scoped_aliases(None, id).any(|alias| fold(alias) == q))
+            })
+        };
         let scoped_slots = |reg: &Registry, id: &EntityId| {
             let mut slots = BTreeSet::new();
             if let Some(entity) = reg.get(id) {
+                slots.insert((entity.name.clone(), None));
                 for alias in reg.aliases_in_scope(entity, None) {
                     slots.insert((alias.clone(), None));
                 }
             }
             for project in reg.all().filter(|e| e.kind == EntityKind::Project).map(|e| e.id.clone()) {
                 if let Some(entity) = reg.get(id) {
+                    if spelling_usable(reg, id, &entity.name, Some(&project)) {
+                        slots.insert((entity.name.clone(), Some(project.clone())));
+                    }
                     for alias in reg.aliases_in_scope(entity, Some(&project)) {
                         slots.insert((alias.clone(), Some(project.clone())));
                     }
@@ -2524,8 +2564,13 @@ pub fn identity_impact_at(
         };
         let before_aliases = visible(&m.reg, &into_canon);
         let after_aliases = visible(&next_reg, &into_canon);
-        aliases_added.extend(after_aliases.difference(&before_aliases).cloned());
-        aliases_removed.extend(before_aliases.difference(&after_aliases).cloned());
+        aliases_added.extend(after_aliases.iter().filter(|alias| {
+            !before_aliases.iter().any(|existing| fold(existing) == fold(alias))
+        }).cloned());
+        aliases_removed.extend(before_aliases.iter().filter(|alias| {
+            !after_aliases.iter().any(|existing| fold(existing) == fold(alias))
+                && !spelling_usable(&next_reg, &into_canon, alias, None)
+        }).cloned());
         let canon_slots = |reg: &Registry, id: &EntityId| {
             scoped_slots(reg, id).into_iter().map(|(alias, scope)| {
                 (alias, scope.map(|project| next_reg.canon(&project)))
@@ -2535,23 +2580,22 @@ pub fn identity_impact_at(
         for id in identities {
             let before_slots = canon_slots(&m.reg, &id);
             let after_id = next_reg.canon(&id);
-            let after_slots = canon_slots(&next_reg, &after_id);
-            let kept_aliases = visible(&next_reg, &after_id);
-            for (alias, scope) in before_slots.difference(&after_slots) {
-                let still_somewhere = after_slots.iter().any(|(name, _)| name == alias)
-                    || kept_aliases.iter().any(|name| name == alias);
+            for (alias, scope) in before_slots {
+                if spelling_usable(&next_reg, &after_id, &alias, scope.as_ref()) {
+                    continue;
+                }
+                let still_somewhere = spelling_usable(&next_reg, &after_id, &alias, None)
+                    || next_reg.all().filter(|e| e.kind == EntityKind::Project)
+                        .any(|project| spelling_usable(&next_reg, &after_id, &alias, Some(&project.id)));
                 if let Some(project) = scope {
-                    if after_slots.contains(&(alias.clone(), Some(project.clone()))) {
-                        continue;
-                    }
-                    let label = format!("{alias} in {}", entity_name(&next_reg, project));
+                    let label = format!("{alias} in {}", entity_name(&next_reg, &project));
                     if !aliases_removed.iter().any(|existing| existing == &label) {
                         aliases_removed.push(label);
                     }
-                } else if !still_somewhere && !aliases_removed.iter().any(|existing| existing == alias) {
+                } else if !still_somewhere && !aliases_removed.iter().any(|existing| fold(existing) == fold(&alias)) {
                     aliases_removed.push(alias.clone());
                 }
-                if !still_somewhere && !aliases_removed.iter().any(|existing| existing == alias) {
+                if !still_somewhere && !aliases_removed.iter().any(|existing| fold(existing) == fold(&alias)) {
                     aliases_removed.push(alias.clone());
                 }
             }

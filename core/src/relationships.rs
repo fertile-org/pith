@@ -703,6 +703,53 @@ fn claim_project(
     (scopes.len() == 1).then(|| scopes.into_iter().next().expect("one project"))
 }
 
+fn sources_support_claim(
+    a: &Assertion,
+    retracted_facts: &BTreeSet<FactId>,
+    reg: Option<&Registry>,
+    state: Option<&State>,
+    honor_exclusions: bool,
+) -> bool {
+    let quotes: Vec<&str> = a.sources.iter()
+        .filter(|s| s.fact.as_ref().is_none_or(|fact| !retracted_facts.contains(fact)))
+        .map(|s| s.quote.as_str())
+        .collect();
+    if quotes.is_empty() {
+        return false;
+    }
+    let named = |id: &EntityId| {
+        quotes.iter().any(|quote| {
+            quote_supports_endpoints(reg, state, a, id, None, quote, honor_exclusions)
+                || quote_names_entity_with_opt(reg, state, a, id, quote, honor_exclusions)
+        })
+    };
+    match &a.body {
+        AssertionBody::PartOf { from, to }
+        | AssertionBody::RelatedTo { from, to }
+        | AssertionBody::DependsOn { from, to } => named(from) && named(to),
+        AssertionBody::BlockedBy { from, to, .. } => named(from) && to.as_ref().is_none_or(named),
+        _ => quotes.iter().any(|quote| {
+            a.sources.iter().any(|s| s.quote == *quote && source_supports_claim_with(a, s, reg, state, honor_exclusions))
+        }),
+    }
+}
+
+fn quote_names_entity_with_opt(
+    reg: Option<&Registry>,
+    state: Option<&State>,
+    a: &Assertion,
+    entity: &EntityId,
+    quote: &str,
+    honor_exclusions: bool,
+) -> bool {
+    if let Some(reg) = reg.filter(|r| r.get(entity).is_some()) {
+        let project = claim_project(a, reg, state);
+        quote_names_entity_with(reg, project.as_ref(), entity, quote, honor_exclusions)
+    } else {
+        true
+    }
+}
+
 fn quote_supports_endpoints(
     reg: Option<&Registry>,
     state: Option<&State>,
@@ -770,18 +817,9 @@ fn exclusion_invalidates_quotes(
     {
         return false;
     }
-    let sources = a
-        .sources
-        .iter()
-        .filter(|s| s.fact.as_ref().is_none_or(|fact| !retracted_facts.contains(fact)));
-    let mut any = false;
-    let mut supported_now = false;
-    let mut supported_without_exclusions = false;
-    for source in sources {
-        any = true;
-        supported_now |= source_supports_claim_with(a, source, reg, state, true);
-        supported_without_exclusions |= source_supports_claim_with(a, source, reg, state, false);
-    }
+    let any = a.sources.iter().any(|s| s.fact.as_ref().is_none_or(|fact| !retracted_facts.contains(fact)));
+    let supported_now = sources_support_claim(a, retracted_facts, reg, state, true);
+    let supported_without_exclusions = sources_support_claim(a, retracted_facts, reg, state, false);
     any && !supported_now && supported_without_exclusions
 }
 

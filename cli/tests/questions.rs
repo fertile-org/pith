@@ -583,3 +583,70 @@ fn identity_preview_discloses_third_party_alias_loss() {
     assert!(removed.iter().any(|alias| alias.as_str().is_some_and(|value| value.contains("Lan"))),
         "CLI preview must disclose Lan lost from a third-party identity: {impact}");
 }
+
+#[test]
+fn identity_preview_keeps_folded_alias_spellings() {
+    let dir = tempfile::tempdir().unwrap();
+    let kb = Kb::init(&dir.path().join("kb"), "Minh", &[]).unwrap();
+    let at = DateTime::parse_from_rfc3339("2026-12-11T09:00:00+07:00").unwrap();
+    let from = EntityId::new("person/lan-tran");
+    let into = EntityId::new("person/lan-nguyen");
+    store::append_batch(&kb, &BatchId::new("b0"), &[], &[
+        EntityRecord { batch: BatchId::new("b0"), at, status: Status::Confirmed,
+            op: EntityOp::Create { id: from.clone(), kind: EntityKind::Person, name: "Lan Tran".into() } },
+        EntityRecord { batch: BatchId::new("b0"), at, status: Status::Confirmed,
+            op: EntityOp::Alias { id: from.clone(), alias: "LAN".into() } },
+        EntityRecord { batch: BatchId::new("b0"), at, status: Status::Confirmed,
+            op: EntityOp::Create { id: into.clone(), kind: EntityKind::Person, name: "Lan Nguyen".into() } },
+        EntityRecord { batch: BatchId::new("b0"), at, status: Status::Confirmed,
+            op: EntityOp::Alias { id: into.clone(), alias: "Lan".into() } },
+    ], &[], at).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_pith"))
+        .args(["--kb", kb.root.to_str().unwrap(), "memory", "identity-preview", from.as_str(), into.as_str()])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let impact: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let removed = impact["aliases_removed"].as_array().unwrap();
+    assert!(!removed.iter().any(|alias| alias.as_str() == Some("LAN") || alias.as_str() == Some("Lan")),
+        "CLI preview must not report a fold-equivalent spelling as lost: {impact}");
+}
+
+#[test]
+fn identity_preview_discloses_source_canonical_name_loss() {
+    use pith_core::feedback::{self, MemoryFilter};
+    use pith_core::memory::Memory;
+
+    let dir = tempfile::tempdir().unwrap();
+    let kb = Kb::init(&dir.path().join("kb"), "Minh", &[]).unwrap();
+    let at = DateTime::parse_from_rfc3339("2026-12-11T09:00:00+07:00").unwrap();
+    let from = EntityId::new("person/lan-tran");
+    let into = EntityId::new("person/lan-nguyen");
+    store::append_batch(&kb, &BatchId::new("b0"), &[], &[
+        EntityRecord { batch: BatchId::new("b0"), at, status: Status::Confirmed,
+            op: EntityOp::Create { id: from.clone(), kind: EntityKind::Person, name: "Lan Tran".into() } },
+        EntityRecord { batch: BatchId::new("b0"), at, status: Status::Confirmed,
+            op: EntityOp::Create { id: into.clone(), kind: EntityKind::Person, name: "Lan Nguyen".into() } },
+        EntityRecord { batch: BatchId::new("b0"), at, status: Status::Confirmed,
+            op: EntityOp::Alias { id: into.clone(), alias: "Lan Tran".into() } },
+    ], &[], at).unwrap();
+    let alias = Memory::load(&kb).unwrap().memory_entries(&MemoryFilter {
+        kind: Some("alias".into()), search: Some("Lan Tran".into()), ..Default::default()
+    }).into_iter().find(|e| e.key.starts_with("registry-alias:") && e.belief.contains("Lan Nguyen"))
+        .expect("kept identity alias");
+    let preview = feedback::registry_preview(&Memory::load(&kb).unwrap(), &alias.key).unwrap();
+    feedback::decide_registry(
+        &kb, &preview.entry.key, &preview.revision, feedback::RegistryAction::Exclude, at,
+    ).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_pith"))
+        .args(["--kb", kb.root.to_str().unwrap(), "memory", "identity-preview", from.as_str(), into.as_str()])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let impact: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let removed = impact["aliases_removed"].as_array().unwrap();
+    assert!(removed.iter().any(|alias| alias.as_str() == Some("Lan Tran")),
+        "CLI preview must disclose the source canonical name the merge makes unusable: {impact}");
+}

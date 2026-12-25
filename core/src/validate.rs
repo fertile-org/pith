@@ -82,13 +82,56 @@ pub fn supported(
             fold(&e.name) != fold(written) && reg.alias_excluded_in_scope(resolved, written, project)
         });
         if !blocked {
-            return true;
+            let scoped_elsewhere = project.is_some_and(|scope| {
+                reg.scoped_alias_names(resolved).any(|alias| fold(alias) == fold(written))
+                    && !reg.scoped_aliases(Some(scope), resolved).any(|alias| fold(alias) == fold(written))
+                    && !reg.scoped_aliases(None, resolved).any(|alias| fold(alias) == fold(written))
+                    && reg.get(resolved).is_some_and(|e| fold(&e.name) != fold(written)
+                        && !reg.aliases_in_scope(e, project).any(|alias| fold(alias) == fold(written)))
+            });
+            if !scoped_elsewhere {
+                return true;
+            }
         }
     }
     reg.get(resolved).is_some_and(|e| {
         appears(note_text, &fold(&e.name))
             || reg.aliases_in_scope(e, project).any(|n| appears(note_text, &fold(n)))
             || reg.scoped_aliases(project, resolved).any(|n| appears(note_text, &fold(n)))
+    })
+}
+
+fn excluded_fallback_id(
+    reg: &Registry,
+    kind: EntityKind,
+    name: &str,
+    known: &EntityId,
+    note: &crate::ids::NoteId,
+    project: Option<&EntityId>,
+) -> EntityId {
+    if reg.uses_scoped_identity() {
+        return Registry::captured_entity_id(kind, name, note, project);
+    }
+    let fallback = entity_id(kind, name);
+    if fallback == *known || reg.canon(&fallback) == reg.canon(known) {
+        Registry::captured_entity_id(kind, name, note, project)
+    } else {
+        fallback
+    }
+}
+
+fn scoped_item_alias_matches(reg: &Registry, id: &EntityId, name: &str, project: Option<&EntityId>, state: &State) -> bool {
+    let q = fold(name);
+    if let Some(scope) = project {
+        return reg.scoped_aliases(Some(scope), id).any(|alias| fold(alias) == q)
+            || reg.scoped_aliases(None, id).any(|alias| fold(alias) == q);
+    }
+    if reg.scoped_aliases(None, id).any(|alias| fold(alias) == q) {
+        return true;
+    }
+    let inferred = crate::state::item_project(state, id, reg);
+    inferred.as_ref().is_some_and(|scope| {
+        reg.scoped_aliases(Some(scope), id).any(|alias| fold(alias) == q)
     })
 }
 
@@ -191,7 +234,7 @@ fn known_item_in_inferred_scope(
     let matches: Vec<_> = reg.all()
         .filter(|e| e.kind == EntityKind::Item)
         .filter(|e| fold(&e.name) == q || e.aliases.iter().any(|alias| fold(alias) == q)
-            || reg.scoped_alias_names(&e.id).any(|alias| fold(alias) == q))
+            || scoped_item_alias_matches(reg, &e.id, name, project, ck.state))
         .map(|e| e.id.clone())
         .filter(|id| {
             project.is_none_or(|scope| crate::state::item_project(ck.state, id, reg).as_ref() == Some(scope))
@@ -201,13 +244,25 @@ fn known_item_in_inferred_scope(
 }
 
 fn existing_item_project(reg: &Registry, name: &str, ck: &Checks) -> Option<EntityId> {
+    existing_item_in_scope(reg, name, None, ck)
+        .and_then(|id| crate::state::item_project(ck.state, &id, reg))
+}
+
+fn existing_item_in_scope(
+    reg: &Registry,
+    name: &str,
+    project: Option<&EntityId>,
+    ck: &Checks,
+) -> Option<EntityId> {
     let id = if let Some(&key) = ticket_keys(name).first() {
         entity_id(EntityKind::Item, key)
     } else if reg.get(&EntityId::new(name)).is_some() {
         EntityId::new(name)
+    } else if let Some(id) = known_item_in_inferred_scope(reg, name, project, ck) {
+        id
     } else {
         match if reg.uses_scoped_identity() {
-            reg.resolve_scoped(EntityKind::Item, name, None, &ck.state.items)
+            reg.resolve_scoped(EntityKind::Item, name, project, &ck.state.items)
         } else {
             reg.resolve(EntityKind::Item, name)
         } {
@@ -216,8 +271,12 @@ fn existing_item_project(reg: &Registry, name: &str, ck: &Checks) -> Option<Enti
                 let q = fold(name);
                 let matches: Vec<_> = reg.all()
                     .filter(|e| e.kind == EntityKind::Item)
-                    .filter(|e| fold(&e.name) == q || e.aliases.iter().any(|alias| fold(alias) == q))
+                    .filter(|e| fold(&e.name) == q || e.aliases.iter().any(|alias| fold(alias) == q)
+                        || scoped_item_alias_matches(reg, &e.id, name, project, ck.state))
                     .map(|e| e.id.clone())
+                    .filter(|id| {
+                        project.is_none_or(|scope| crate::state::item_project(ck.state, id, reg).as_ref() == Some(scope))
+                    })
                     .collect();
                 if matches.len() != 1 {
                     return None;
@@ -226,8 +285,7 @@ fn existing_item_project(reg: &Registry, name: &str, ck: &Checks) -> Option<Enti
             }
         }
     };
-    let id = reg.canon(&id);
-    crate::state::item_project(ck.state, &id, reg)
+    Some(reg.canon(&id))
 }
 
 fn fact_project(reg: &Registry, body: &FactBody, state: &State) -> Option<EntityId> {
@@ -254,6 +312,22 @@ fn same_note_item_project(reg: &Registry, raw: &RawFact, ck: &Checks, p: &mut Pe
     })
 }
 
+fn clause_projects(reg: &Registry, ck: &Checks) -> Vec<EntityId> {
+    let from_quote = crate::extract::named_projects(reg, ck.quote);
+    if !from_quote.is_empty() {
+        return from_quote;
+    }
+    let line = locate(ck.prepared, ck.quote)
+        .map(|i| fold(&ck.prepared.lines[i].text))
+        .unwrap_or_else(|| ck.note.to_string());
+    let from_line = crate::extract::named_projects(reg, &line);
+    if from_line.len() == 1 {
+        from_line
+    } else {
+        from_quote
+    }
+}
+
 fn speaker_scopes(
     reg: &Registry,
     body: &FactBody,
@@ -263,30 +337,33 @@ fn speaker_scopes(
     evidence: &str,
 ) -> Vec<EntityId> {
     let mut scopes = Vec::new();
-    let mut push = |project: EntityId| {
-        let project = reg.canon(&project);
-        if !scopes.contains(&project) {
-            scopes.push(project);
-        }
-    };
     if let Some(project) = fact_project(reg, body, state) {
-        push(project);
+        push_scope(reg, &mut scopes, project);
     }
     if let FactBody::Item { item, .. } = body {
         if let Some(project) = crate::state::item_project(state, &reg.canon(item), reg) {
-            push(project);
+            push_scope(reg, &mut scopes, project);
         }
     }
     if let RawBody::Item { item, .. } = &raw.body {
         if let Some(project) = existing_item_project(reg, item, ck) {
-            push(project);
+            push_scope(reg, &mut scopes, project);
         }
     }
     if let Some(project) = same_note_item_project(reg, raw, ck, &mut Pending::default()) {
-        push(project);
+        push_scope(reg, &mut scopes, project);
     }
     for project in crate::extract::named_projects(reg, evidence) {
-        push(project);
+        push_scope(reg, &mut scopes, project);
+    }
+    if scopes.is_empty() {
+        let line = locate(ck.prepared, ck.quote)
+            .map(|i| fold(&ck.prepared.lines[i].text))
+            .unwrap_or_else(|| ck.note.to_string());
+        let named = crate::extract::named_projects(reg, &line);
+        if named.len() == 1 {
+            push_scope(reg, &mut scopes, named[0].clone());
+        }
     }
     scopes
 }
@@ -309,13 +386,16 @@ fn item_person_scopes(
     if let Some(project) = stored_project {
         push_scope(reg, &mut scopes, project.clone());
     }
-    if let Some(project) = existing_item_project(reg, item, ck) {
+    if let Some(project) = existing_item_in_scope(reg, item, stored_project, ck)
+        .and_then(|id| crate::state::item_project(ck.state, &id, reg))
+        .or_else(|| existing_item_project(reg, item, ck))
+    {
         push_scope(reg, &mut scopes, project);
     }
     if let Some(project) = same_note_item_project(reg, raw, ck, &mut Pending::default()) {
         push_scope(reg, &mut scopes, project);
     }
-    for project in crate::extract::named_projects(reg, ck.quote) {
+    for project in clause_projects(reg, ck) {
         push_scope(reg, &mut scopes, project);
     }
     scopes
@@ -332,11 +412,9 @@ fn resolve_person(
     let resolved = resolve(reg, EntityKind::Person, name, project, ck, p);
     if evidence_excluded_in_scopes(reg, ck.quote, name, &resolved, scopes) {
         p.doubt(Doubt::AmbiguousEntity);
-        let id = if reg.uses_scoped_identity() {
-            Registry::captured_entity_id(EntityKind::Person, name, &ck.prepared.note.id, project)
-        } else {
-            entity_id(EntityKind::Person, name)
-        };
+        let id = excluded_fallback_id(
+            reg, EntityKind::Person, name, &resolved, &ck.prepared.note.id, project,
+        );
         if reg.get(&id).is_none() {
             p.creates.push((id.clone(), EntityKind::Person, name.trim().to_string(), Status::Unconfirmed));
         }
@@ -393,7 +471,7 @@ fn resolve(
         Resolution::Known(id) if excluded_alias_match(reg, &id, name, project)
             || (kind == EntityKind::Project && !project_supported_by_allowed_evidence(reg, ck.note, name, &id)) =>
         {
-            let id = if scoped { local_id() } else { entity_id(kind, name) };
+            let id = excluded_fallback_id(reg, kind, name, &id, &ck.prepared.note.id, project);
             p.doubt(Doubt::AmbiguousEntity);
             if reg.get(&id).is_none() {
                 p.creates.push((id.clone(), kind, name.trim().to_string(), Status::Unconfirmed));
@@ -489,12 +567,15 @@ fn convert(reg: &Registry, raw: &RawFact, ck: &Checks, p: &mut Pending) -> FactB
     match &raw.body {
         RawBody::Item { op, item, to, to_status, due, project, text } => {
             let stored_project = project.as_ref().map(|n| resolve(reg, EntityKind::Project, n, None, ck, p));
-            let scopes = item_person_scopes(reg, raw, item, stored_project.as_ref(), ck);
+            let mut scopes = item_person_scopes(reg, raw, item, stored_project.as_ref(), ck);
             let scope = scopes.first().cloned()
                 .or_else(|| stored_project.clone())
                 .or_else(|| existing_item_project(reg, item, ck));
-            let to = to.as_ref().map(|n| resolve_person(reg, n, &scopes, ck, p));
             let item = resolve_item(reg, *op, item, scope.as_ref(), ck, p);
+            if let Some(project) = crate::state::item_project(ck.state, &reg.canon(&item), reg) {
+                push_scope(reg, &mut scopes, project);
+            }
+            let to = to.as_ref().map(|n| resolve_person(reg, n, &scopes, ck, p));
             FactBody::Item { op: *op, item, to, to_status: *to_status, due: due.clone(), project: stored_project, text: text.clone() }
         }
         RawBody::Decision { op, project, text, target } => {
@@ -519,7 +600,7 @@ fn convert(reg: &Registry, raw: &RawFact, ck: &Checks, p: &mut Pending) -> FactB
             FactBody::Metric { name: name.clone(), value: *value, unit: unit.clone() }
         }
         RawBody::Meeting { meeting_kind, attendees } => {
-            let scopes = crate::extract::named_projects(reg, ck.quote);
+            let scopes = clause_projects(reg, ck);
             FactBody::Meeting {
                 meeting_kind: meeting_kind.clone(),
                 attendees: attendees.iter().map(|n| resolve_person(reg, n, &scopes, ck, p)).collect(),
@@ -666,8 +747,7 @@ fn build_fact(
     }
     let speaker_name = chat_speaker.clone().or_else(|| raw.speaker.clone());
     let chat_evidence = chat_speaker.as_ref().zip(line).map(|(who, line)| fold(&format!("{who}: {}", line.text)));
-    let speaker_evidence = chat_evidence.as_deref().unwrap_or(ck.quote);
-    let speaker_scopes = speaker_scopes(&run.reg, &body, raw, state, &ck, speaker_evidence);
+    let speaker_scopes = speaker_scopes(&run.reg, &body, raw, state, &ck, ck.quote);
     let speaker_project = speaker_scopes.first().cloned();
     let speaker_ck = Checks {
         prepared: ck.prepared,
@@ -682,11 +762,9 @@ fn build_fact(
         let resolved = resolve(&run.reg, EntityKind::Person, n, speaker_project.as_ref(), &speaker_ck, p);
         if evidence_excluded_in_scopes(&run.reg, speaker_ck.quote, n, &resolved, &speaker_scopes) {
             p.doubt(Doubt::AmbiguousEntity);
-            let id = if run.reg.uses_scoped_identity() {
-                Registry::captured_entity_id(EntityKind::Person, n, &ck.prepared.note.id, speaker_project.as_ref())
-            } else {
-                entity_id(EntityKind::Person, n)
-            };
+            let id = excluded_fallback_id(
+                &run.reg, EntityKind::Person, n, &resolved, &ck.prepared.note.id, speaker_project.as_ref(),
+            );
             if run.reg.get(&id).is_none() {
                 p.creates.push((id.clone(), EntityKind::Person, n.trim().to_string(), Status::Unconfirmed));
             }
