@@ -1888,46 +1888,22 @@ fn fact_scope_changes(
         _ => None,
     }).collect();
     let corrections: Vec<_> = k.records.iter().filter_map(|record| match record {
-        Record::Correction(correction) if correction.source == crate::records::CorrectionSource::Owner => {
-            Some(correction.clone())
-        }
+        Record::Correction(correction) => Some(correction.clone()),
         _ => None,
     }).collect();
-    let replace_ids: BTreeSet<_> = corrections.iter().filter_map(|correction| {
-        matches!(correction.op, CorrectionOp::Replace { .. }).then_some(correction.id.clone())
-    }).collect();
-    enum ScopeEvent<'a> {
-        Fact(&'a Fact),
-        Replace(&'a Correction),
-        UndoReplace { fact: FactId, replace: FactId },
-    }
-    let mut events: Vec<(DateTime<FixedOffset>, String, ScopeEvent)> = Vec::new();
+    let mut events: Vec<(DateTime<FixedOffset>, String)> = Vec::new();
     for fact in originals.values() {
         if matches!(fact.body, FactBody::Item { op, .. } if !matches!(op, crate::records::ItemOp::Plan))
             && !planned.contains(&fact.id)
         {
-            events.push((fact.at, fact.id.as_str().to_string(), ScopeEvent::Fact(fact)));
+            events.push((fact.at, fact.id.as_str().to_string()));
         }
     }
     for correction in &corrections {
-        match &correction.op {
-            CorrectionOp::Replace { .. } => {
-                events.push((correction.at, correction.id.as_str().to_string(), ScopeEvent::Replace(correction)));
-            }
-            CorrectionOp::Retract { fact } if replace_ids.contains(fact) => {
-                if let Some(replace) = corrections.iter().find(|candidate| candidate.id == *fact) {
-                    if let CorrectionOp::Replace { fact: target, .. } = &replace.op {
-                        events.push((correction.at, correction.id.as_str().to_string(),
-                            ScopeEvent::UndoReplace { fact: target.clone(), replace: replace.id.clone() }));
-                    }
-                }
-            }
-            _ => {}
-        }
+        events.push((correction.at, correction.id.as_str().to_string()));
     }
     events.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-    let mut live: BTreeMap<FactId, Fact> = BTreeMap::new();
-    let mut live_replaces: BTreeMap<FactId, Vec<FactId>> = BTreeMap::new();
+    events.dedup();
     let mut previous_item: BTreeMap<EntityId, Option<EntityId>> = BTreeMap::new();
     let mut previous_edge: BTreeMap<AssertionId, Option<EntityId>> = BTreeMap::new();
     let stamp = |at: DateTime<FixedOffset>,
@@ -1939,6 +1915,7 @@ fn fact_scope_changes(
                      assertions: &mut BTreeMap<AssertionId, DateTime<FixedOffset>>| {
         let mut ids: BTreeSet<_> = assigned.keys().cloned().collect();
         ids.extend(latest.keys().cloned());
+        ids.extend(previous_item.keys().cloned());
         for id in ids {
             let displayed = displayed_item_project(assigned, latest, &id);
             if previous_item.get(&id).is_some_and(|before| before != &displayed) {
@@ -1979,45 +1956,29 @@ fn fact_scope_changes(
             }
         }
     };
-    for (at, _, event) in events {
-        match event {
-            ScopeEvent::Fact(fact) => {
-                live.insert(fact.id.clone(), fact.clone());
-            }
-            ScopeEvent::Replace(correction) => {
-                if let CorrectionOp::Replace { fact, with, when } = &correction.op {
-                    if let Some(current) = live.get_mut(fact) {
-                        current.body = with.clone();
+    for (at, id) in events {
+        let prefix: Vec<_> = corrections.iter()
+            .filter(|correction| (correction.at, correction.id.as_str()) <= (at, id.as_str()))
+            .cloned()
+            .collect();
+        let mut live = originals.clone();
+        for correction in crate::records::effective_corrections(&prefix) {
+            match correction.op {
+                CorrectionOp::Retract { fact } => {
+                    live.remove(&fact);
+                }
+                CorrectionOp::Replace { fact, with, when } => {
+                    if let Some(current) = live.get_mut(&fact) {
+                        current.body = with;
                         if when.is_some() {
-                            current.when = when.clone();
-                        }
-                        live_replaces.entry(fact.clone()).or_default().push(correction.id.clone());
-                    }
-                }
-            }
-            ScopeEvent::UndoReplace { fact, replace } => {
-                if let Some(ids) = live_replaces.get_mut(&fact) {
-                    ids.retain(|id| id != &replace);
-                }
-                if let Some(original) = originals.get(&fact) {
-                    live.insert(fact.clone(), original.clone());
-                    if let Some(ids) = live_replaces.get(&fact) {
-                        for replace_id in ids {
-                            if let Some(correction) = corrections.iter().find(|candidate| candidate.id == *replace_id) {
-                                if let CorrectionOp::Replace { with, when, .. } = &correction.op {
-                                    if let Some(current) = live.get_mut(&fact) {
-                                        current.body = with.clone();
-                                        if when.is_some() {
-                                            current.when = when.clone();
-                                        }
-                                    }
-                                }
-                            }
+                            current.when = when;
                         }
                     }
                 }
+                _ => {}
             }
         }
+        live.retain(|_, fact| fact.at <= at);
         let mut ordered: Vec<_> = live.values().filter(|fact| {
             matches!(fact.body, FactBody::Item { op, .. } if !matches!(op, crate::records::ItemOp::Plan))
                 && !planned.contains(&fact.id)
@@ -2558,9 +2519,10 @@ pub fn identity_impact_at(
                     || reg.scoped_aliases(scope, id).any(|alias| {
                         fold(alias) == q && !reg.alias_excluded_in_scope(id, alias, scope)
                     })
-                    || reg.scoped_aliases(None, id).any(|alias| {
-                        fold(alias) == q && !reg.alias_excluded_in_scope(id, alias, scope)
-                    })
+                    || ((entity.kind != EntityKind::Person || scope.is_none())
+                        && reg.scoped_aliases(None, id).any(|alias| {
+                            fold(alias) == q && !reg.alias_excluded_in_scope(id, alias, scope)
+                        }))
             })
         };
         let scoped_slots = |reg: &Registry, id: &EntityId| {

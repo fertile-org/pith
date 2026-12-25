@@ -834,6 +834,39 @@ fn exclusion_invalidates_quotes(
     any && !supported_now && supported_without_exclusions
 }
 
+fn relationship_excluded_from_graph(
+    a: &Assertion,
+    replay: &DecisionReplay,
+    reg: Option<&Registry>,
+    state: Option<&State>,
+) -> bool {
+    let Some(reg) = reg else { return false };
+    let (kind, from, to) = match &a.body {
+        AssertionBody::PartOf { from, to } => (EdgeKind::PartOf, from, Some(to)),
+        AssertionBody::RelatedTo { from, to } => (EdgeKind::RelatedTo, from, Some(to)),
+        AssertionBody::DependsOn { from, to } => (EdgeKind::DependsOn, from, Some(to)),
+        AssertionBody::BlockedBy { from, to, .. } => (EdgeKind::BlockedBy, from, to.as_ref()),
+        _ => return false,
+    };
+    let from = reg.canon(from);
+    let to = to.map(|id| reg.canon(id));
+    let mut project = a.project.as_ref().map(|id| reg.canon(id));
+    if project.is_none() {
+        if let Some(state) = state {
+            let scopes: BTreeSet<_> = std::iter::once(&from)
+                .chain(to.as_ref())
+                .filter_map(|id| item_project(state, id, reg))
+                .collect();
+            if scopes.len() == 1 {
+                project = Some(scopes.into_iter().next().expect("one project"));
+            }
+        }
+    }
+    project.as_ref().is_some_and(|id| reg.is_retracted(id))
+        || is_excluded(&replay.exclusions, reg, project.as_ref(), kind, &from, to.as_ref())
+        || replay.belief_exclusions.iter().any(|scope| scope.matches(&a.body, project.as_ref(), Some(reg)))
+}
+
 fn active_assertions_inner<'a>(
     assertions: &'a [Assertion],
     day: NaiveDate,
@@ -964,7 +997,8 @@ fn active_assertions_inner<'a>(
                 continue;
             }
             let is_active = |d: &AssertionId| {
-                supported.contains(d) || replay.applied.contains(d)
+                (supported.contains(d) || replay.applied.contains(d))
+                    && by_id.get(d).is_none_or(|dep| !relationship_excluded_from_graph(dep, &replay, reg, state))
             };
             let add = if exclusion_invalidates_quotes(a, retracted_facts, reg, state) {
                 false

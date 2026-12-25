@@ -312,23 +312,36 @@ fn same_note_item_project(reg: &Registry, raw: &RawFact, ck: &Checks, p: &mut Pe
     })
 }
 
+fn clause_quote_matches(part: &str, quote: &str) -> bool {
+    if quote_in(part, quote) {
+        return true;
+    }
+    let stripped = fold(quote);
+    let stripped = stripped.trim_end_matches(|c: char| matches!(c, '.' | ';' | '!' | '?' | ','));
+    !stripped.is_empty() && fold(part).contains(stripped)
+}
+
 fn clause_text_for_quote(line: &str, quote: &str) -> String {
-    line.split('.')
+    line.split(|c| c == '.' || c == ';')
         .map(str::trim)
-        .find(|part| !part.is_empty() && quote_in(part, quote))
+        .find(|part| !part.is_empty() && clause_quote_matches(part, quote))
         .unwrap_or(line)
         .to_string()
 }
 
-fn clause_projects(reg: &Registry, ck: &Checks) -> Vec<EntityId> {
-    let from_quote = crate::extract::named_projects(reg, ck.quote);
+fn located_line(ck: &Checks, quote: &str) -> String {
+    locate(ck.prepared, quote)
+        .map(|i| fold(&ck.prepared.lines[i].text))
+        .unwrap_or_else(|| ck.note.to_string())
+}
+
+fn clause_projects_for(reg: &Registry, ck: &Checks, quote: &str) -> Vec<EntityId> {
+    let from_quote = crate::extract::named_projects(reg, quote);
     if !from_quote.is_empty() {
         return from_quote;
     }
-    let line = locate(ck.prepared, ck.quote)
-        .map(|i| fold(&ck.prepared.lines[i].text))
-        .unwrap_or_else(|| ck.note.to_string());
-    let clause = clause_text_for_quote(&line, ck.quote);
+    let line = located_line(ck, quote);
+    let clause = clause_text_for_quote(&line, quote);
     let from_clause = crate::extract::named_projects(reg, &clause);
     if !from_clause.is_empty() {
         return from_clause;
@@ -341,6 +354,16 @@ fn clause_projects(reg: &Registry, ck: &Checks) -> Vec<EntityId> {
     }
 }
 
+fn clause_projects(reg: &Registry, ck: &Checks) -> Vec<EntityId> {
+    clause_projects_for(reg, ck, ck.quote)
+}
+
+fn local_project_evidence(ck: &Checks) -> String {
+    let line = located_line(ck, ck.quote);
+    let clause = clause_text_for_quote(&line, ck.quote);
+    format!("{} {}", ck.quote, clause)
+}
+
 fn speaker_scopes(
     reg: &Registry,
     body: &FactBody,
@@ -349,6 +372,15 @@ fn speaker_scopes(
     ck: &Checks,
     evidence: &str,
 ) -> Vec<EntityId> {
+    let clause = clause_projects_for(reg, ck, ck.quote);
+    let clause = if clause.is_empty() {
+        clause_projects_for(reg, ck, evidence)
+    } else {
+        clause
+    };
+    if !clause.is_empty() {
+        return clause;
+    }
     let mut scopes = Vec::new();
     if let Some(project) = fact_project(reg, body, state) {
         push_scope(reg, &mut scopes, project);
@@ -359,7 +391,11 @@ fn speaker_scopes(
         }
     }
     if let RawBody::Item { item, .. } = &raw.body {
-        if let Some(project) = existing_item_project(reg, item, ck) {
+        let lookup = clause_projects(reg, ck);
+        if let Some(project) = existing_item_in_scope(reg, item, lookup.first(), ck)
+            .and_then(|id| crate::state::item_project(ck.state, &id, reg))
+            .or_else(|| lookup.is_empty().then(|| existing_item_project(reg, item, ck)).flatten())
+        {
             push_scope(reg, &mut scopes, project);
         }
     }
@@ -368,22 +404,6 @@ fn speaker_scopes(
     }
     for project in crate::extract::named_projects(reg, evidence) {
         push_scope(reg, &mut scopes, project);
-    }
-    if scopes.is_empty() {
-        let line = locate(ck.prepared, ck.quote)
-            .map(|i| fold(&ck.prepared.lines[i].text))
-            .unwrap_or_else(|| ck.note.to_string());
-        let clause = clause_text_for_quote(&line, evidence);
-        let mut named = crate::extract::named_projects(reg, &clause);
-        if named.is_empty() {
-            named = crate::extract::named_projects(reg, &line);
-            if named.len() != 1 {
-                named.clear();
-            }
-        }
-        for project in named {
-            push_scope(reg, &mut scopes, project);
-        }
     }
     scopes
 }
@@ -404,15 +424,17 @@ fn item_person_scopes(
 ) -> Vec<EntityId> {
     let mut scopes = Vec::new();
     let clause = clause_projects(reg, ck);
-    if let Some(project) = stored_project {
-        push_scope(reg, &mut scopes, project.clone());
-    }
     for project in &clause {
         push_scope(reg, &mut scopes, project.clone());
     }
-    if let Some(project) = existing_item_in_scope(reg, item, stored_project.or(clause.first()), ck)
+    if clause.is_empty() {
+        if let Some(project) = stored_project {
+            push_scope(reg, &mut scopes, project.clone());
+        }
+    }
+    if let Some(project) = existing_item_in_scope(reg, item, clause.first().or(stored_project), ck)
         .and_then(|id| crate::state::item_project(ck.state, &id, reg))
-        .or_else(|| existing_item_project(reg, item, ck))
+        .or_else(|| clause.is_empty().then(|| existing_item_project(reg, item, ck)).flatten())
     {
         if clause.is_empty() || clause.iter().any(|scope| scope == &project) {
             push_scope(reg, &mut scopes, project);
@@ -494,7 +516,7 @@ fn resolve(
     let local_id = || Registry::captured_entity_id(kind, name, &ck.prepared.note.id, project);
     match resolution {
         Resolution::Known(id) if excluded_alias_match(reg, &id, name, project)
-            || (kind == EntityKind::Project && !project_supported_by_allowed_evidence(reg, ck.note, name, &id)) =>
+            || (kind == EntityKind::Project && !project_supported_by_allowed_evidence(reg, &local_project_evidence(ck), name, &id)) =>
         {
             let id = excluded_fallback_id(reg, kind, name, &id, &ck.prepared.note.id, project);
             p.doubt(Doubt::AmbiguousEntity);
@@ -600,13 +622,16 @@ fn convert(reg: &Registry, raw: &RawFact, ck: &Checks, p: &mut Pending) -> FactB
     match &raw.body {
         RawBody::Item { op, item, to, to_status, due, project, text } => {
             let stored_project = project.as_ref().map(|n| resolve(reg, EntityKind::Project, n, None, ck, p));
+            let clause = clause_projects(reg, ck);
             let mut scopes = item_person_scopes(reg, raw, item, stored_project.as_ref(), ck);
             let scope = scopes.first().cloned()
-                .or_else(|| stored_project.clone())
-                .or_else(|| existing_item_project(reg, item, ck));
+                .or_else(|| stored_project.clone().filter(|_| clause.is_empty()))
+                .or_else(|| clause.is_empty().then(|| existing_item_project(reg, item, ck)).flatten());
             let item = resolve_item(reg, *op, item, scope.as_ref(), ck, p);
             if let Some(project) = crate::state::item_project(ck.state, &reg.canon(&item), reg) {
-                push_scope(reg, &mut scopes, project);
+                if clause.is_empty() || clause.iter().any(|scope| scope == &project) {
+                    push_scope(reg, &mut scopes, project);
+                }
             }
             let to = to.as_ref().map(|n| resolve_person(reg, n, &scopes, ck, p));
             FactBody::Item { op: *op, item, to, to_status: *to_status, due: due.clone(), project: stored_project, text: text.clone() }
