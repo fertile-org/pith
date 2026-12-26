@@ -7,7 +7,7 @@ use crate::assertions::{
 use crate::conflicts::contradictory_actions;
 use crate::entities::Registry;
 use crate::ids::{AssertionId, EntityId, FactId, NoteId};
-use crate::records::{effective_corrections, Correction, CorrectionOp, FactBody, ItemOp, Record, Status};
+use crate::records::{effective_corrections, Correction, CorrectionOp, Record, Status};
 use crate::state::{item_project, State};
 use crate::store::Knowledge;
 use chrono::NaiveDate;
@@ -47,6 +47,12 @@ pub struct Graph {
     pub edges: BTreeMap<AssertionId, Relationship>,
     pub supersessions: BTreeMap<AssertionId, Supersession>,
     pub conflicts: Vec<ParentCycle>,
+    /// In-use assertion IDs and confirmation after the shared resolver.
+    pub(crate) live: BTreeMap<AssertionId, bool>,
+    /// Supported assertions, including suppressed relationships that stay confirmed.
+    pub(crate) supported: BTreeMap<AssertionId, bool>,
+    /// Relationship edges suppressed from the graph, with the reason.
+    pub(crate) suppressed: BTreeMap<AssertionId, String>,
 }
 
 impl Graph {
@@ -58,86 +64,7 @@ impl Graph {
         state: &State,
         day: NaiveDate,
     ) -> Self {
-        let mut graph = Self::default();
-        let assertions: BTreeSet<_> = k.assertions.iter().map(|a| &a.id).collect();
-        let replay = decision_replay(&k.assertions, day);
-        for (a, confirmed) in active_assertions_for_reg_in(k, reg, day, Some(state)) {
-            use AssertionBody::*;
-            let project = a.project.as_ref().map(|id| reg.canon(id));
-            if project.as_ref().is_some_and(|id| reg.is_retracted(id)) {
-                continue;
-            }
-            let (kind, from, to, reason) = match &a.body {
-                PartOf { from, to } => (EdgeKind::PartOf, from, Some(to), None),
-                RelatedTo { from, to } => (EdgeKind::RelatedTo, from, Some(to), None),
-                DependsOn { from, to } => (EdgeKind::DependsOn, from, Some(to), None),
-                BlockedBy { from, to, reason } => {
-                    (EdgeKind::BlockedBy, from, to.as_ref(), reason.clone())
-                }
-                Supersedes { from, to }
-                    if from != to && assertions.contains(from) && assertions.contains(to) =>
-                {
-                    graph.supersessions.insert(
-                        a.id.clone(),
-                        Supersession {
-                            assertion_id: a.id.clone(),
-                            from: from.clone(),
-                            to: to.clone(),
-                            project,
-                            confirmed,
-                        },
-                    );
-                    continue;
-                }
-                _ => continue,
-            };
-            let (mut from, mut to) = (reg.canon(from), to.map(|id| reg.canon(id)));
-            if reg.is_retracted(&from) || to.as_ref().is_some_and(|id| reg.is_retracted(id)) {
-                continue;
-            }
-            if kind == EdgeKind::RelatedTo {
-                if let Some(to) = to.as_mut().filter(|to| **to < from) {
-                    std::mem::swap(&mut from, to);
-                }
-            }
-            let scopes: BTreeSet<_> = std::iter::once(&from)
-                .chain(to.as_ref())
-                .filter_map(|id| item_project(state, id, reg))
-                .collect();
-            if kind == EdgeKind::PartOf
-                && (scopes.len() > 1
-                    || project
-                        .as_ref()
-                        .is_some_and(|p| scopes.iter().any(|s| s != p)))
-            {
-                continue;
-            }
-            let project = project.or_else(|| {
-                (scopes.len() == 1).then(|| scopes.first().expect("one project").clone())
-            });
-            if project.as_ref().is_some_and(|id| reg.is_retracted(id))
-                || is_excluded(&replay.exclusions, reg, project.as_ref(), kind, &from, to.as_ref())
-                || replay.belief_exclusions.iter().any(|scope| scope.matches(&a.body, project.as_ref(), Some(reg)))
-            {
-                continue;
-            }
-            graph.edges.insert(
-                a.id.clone(),
-                Relationship {
-                    assertion_id: a.id.clone(),
-                    from,
-                    to,
-                    kind,
-                    reason,
-                    project,
-                    confirmed,
-                    valid_from: a.valid_from,
-                    valid_until: a.valid_until,
-                },
-            );
-        }
-        graph.quarantine_cycles();
-        graph
+        resolve(k, reg, Some(state), day).1
     }
 
     /// Immediate confirmed parents in the given project scope.
@@ -896,69 +823,6 @@ fn fact_speakers(k: &Knowledge) -> BTreeMap<FactId, EntityId> {
     facts.into_iter().filter_map(|(id, fact)| fact.speaker.map(|speaker| (id, speaker))).collect()
 }
 
-fn inferred_item_projects(k: &Knowledge, reg: &Registry) -> BTreeMap<EntityId, EntityId> {
-    let mut facts: BTreeMap<FactId, crate::records::Fact> = BTreeMap::new();
-    let mut corrections = Vec::new();
-    for record in &k.records {
-        match record {
-            Record::Fact(fact) => {
-                facts.insert(fact.id.clone(), fact.clone());
-            }
-            Record::Correction(correction) => corrections.push(correction.clone()),
-        }
-    }
-    let originals = facts.clone();
-    for correction in effective_corrections(&corrections) {
-        match correction.op {
-            CorrectionOp::Retract { fact } => {
-                facts.remove(&fact);
-            }
-            CorrectionOp::Replace { fact, with, when } => {
-                if let Some(current) = facts.get_mut(&fact) {
-                    current.body = with;
-                    if when.is_some() {
-                        current.when = when;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    let planned: BTreeSet<_> = k.assertions.iter().filter_map(|assertion| match &assertion.body {
-        crate::assertions::AssertionBody::Event { fact, role: crate::assertions::EventRole::Planned, .. } => Some(fact.clone()),
-        _ => None,
-    }).collect();
-    let mut ordered: Vec<_> = facts.values().filter(|fact| {
-        matches!(fact.body, FactBody::Item { op, .. } if !matches!(op, ItemOp::Plan))
-            && !planned.contains(&fact.id)
-    }).collect();
-    ordered.sort_by(|a, b| {
-        let a_cap = k.captured.get(&a.note).copied().unwrap_or(a.at);
-        let b_cap = k.captured.get(&b.note).copied().unwrap_or(b.at);
-        let a_date = a.when.as_ref().map(crate::state::start_of).unwrap_or_else(|| a_cap.date_naive());
-        let b_date = b.when.as_ref().map(crate::state::start_of).unwrap_or_else(|| b_cap.date_naive());
-        (a_date, a_cap, &a.id).cmp(&(b_date, b_cap, &b.id))
-    });
-    let mut assigned: BTreeMap<EntityId, EntityId> = BTreeMap::new();
-    let mut latest: BTreeMap<EntityId, EntityId> = BTreeMap::new();
-    for fact in ordered {
-        let FactBody::Item { op, item, project, .. } = &fact.body else { continue };
-        let Some(project) = project else { continue };
-        let id = reg.canon(item);
-        latest.insert(id.clone(), reg.canon(project));
-        let assignment = matches!(op, ItemOp::Create | ItemOp::Assign);
-        let original_project = originals.get(&fact.id).and_then(|original| match &original.body {
-            FactBody::Item { project, .. } => project.as_ref(),
-            _ => None,
-        });
-        if assignment || matches!(op, ItemOp::LinkProject) || original_project != Some(project) {
-            assigned.insert(id, reg.canon(project));
-        }
-    }
-    let mut projects = latest;
-    projects.extend(assigned);
-    projects
-}
 
 fn relationship_excluded_from_graph(
     a: &Assertion,
@@ -1012,6 +876,7 @@ fn active_assertions_inner<'a>(
     state: Option<&State>,
     inferred: Option<&BTreeMap<EntityId, EntityId>>,
     speakers: &BTreeMap<FactId, EntityId>,
+    suppressed: &BTreeSet<AssertionId>,
 ) -> (Vec<(&'a Assertion, bool)>, DecisionReplay) {
     let mut replay = decision_replay(assertions, day);
     let by_id: BTreeMap<&AssertionId, &Assertion> =
@@ -1137,6 +1002,7 @@ fn active_assertions_inner<'a>(
                 }
                 let is_active = |d: &AssertionId| {
                     !replaced_now.contains(d)
+                        && !suppressed.contains(d)
                         && (supported.contains(d) || replay.applied.contains(d))
                         && by_id.get(d).is_none_or(|dep| !relationship_excluded_from_graph(dep, &replay, reg, state, inferred))
                 };
@@ -1170,27 +1036,52 @@ fn active_assertions_inner<'a>(
         }
         supported
     };
-    let unconstrained = support_with(&BTreeSet::new());
-    let replaced_now: BTreeSet<AssertionId> = cands
-        .iter()
-        .filter(|(id, (_, confirmed))| *confirmed && unconstrained.contains(*id))
-        .flat_map(|(_, (a, _))| a.replaces.iter().cloned())
-        .collect();
-    let supported = support_with(&replaced_now);
-
-    let eligible: Vec<(&Assertion, bool)> = cands
+    let replacement_chain = |live: &BTreeSet<AssertionId>| {
+        let mut replaced = BTreeSet::new();
+        let mut stack: Vec<AssertionId> = cands
+            .iter()
+            .filter(|(id, (_, confirmed))| *confirmed && live.contains(*id))
+            .flat_map(|(_, (a, _))| a.replaces.iter().cloned())
+            .collect();
+        while let Some(id) = stack.pop() {
+            if replaced.insert(id.clone()) {
+                if let Some(pred) = by_id.get(&id) {
+                    stack.extend(pred.replaces.iter().cloned());
+                }
+            }
+        }
+        replaced
+    };
+    let live_from = |supported: BTreeSet<AssertionId>, replaced: &BTreeSet<AssertionId>| {
+        supported
+            .into_iter()
+            .filter(|id| !replaced.contains(id))
+            .collect::<BTreeSet<_>>()
+    };
+    // Support and replacement depend on each other. lower is live, upper is
+    // the replacement view; undecided loops never enter lower.
+    let mut lower = BTreeSet::new();
+    let mut upper;
+    let mut steps = 0;
+    loop {
+        upper = live_from(support_with(&replacement_chain(&lower)), &replacement_chain(&lower));
+        let next = live_from(support_with(&replacement_chain(&upper)), &replacement_chain(&upper));
+        if next == lower {
+            break;
+        }
+        steps += 1;
+        if steps > cands.len() + 2 {
+            lower = lower.intersection(&next).cloned().collect();
+            upper = live_from(support_with(&replacement_chain(&lower)), &replacement_chain(&lower));
+            break;
+        }
+        lower = next;
+    }
+    let replaced = replacement_chain(&upper);
+    let mut active: Vec<_> = cands
         .into_iter()
-        .filter(|(id, _)| supported.contains(*id))
+        .filter(|(id, _)| lower.contains(*id) && !replaced.contains(*id))
         .map(|(_, pair)| pair)
-        .collect();
-    let replaced: BTreeSet<_> = eligible
-        .iter()
-        .filter(|(_, confirmed)| *confirmed)
-        .flat_map(|(a, _)| a.replaces.iter())
-        .collect();
-    let mut active: Vec<_> = eligible
-        .into_iter()
-        .filter(|(a, _)| !replaced.contains(&a.id))
         .collect();
     active.sort_by_key(|(a, _)| &a.id);
     (active, replay)
@@ -1217,13 +1108,164 @@ pub(crate) fn active_assertions_for_reg_in<'a>(
     day: NaiveDate,
     state: Option<&State>,
 ) -> Vec<(&'a Assertion, bool)> {
-    let inferred = inferred_item_projects(k, reg);
+    resolve(k, reg, state, day).0
+}
+
+/// One liveness result: live assertions, confirmation, suppressed edges, conflicts, replay.
+pub(crate) fn resolve<'a>(
+    k: &'a Knowledge,
+    reg: &Registry,
+    state: Option<&State>,
+    day: NaiveDate,
+) -> (Vec<(&'a Assertion, bool)>, Graph, DecisionReplay) {
+    let inferred = crate::state::item_projects(k, reg);
     let speakers = fact_speakers(k);
-    active_assertions_inner(
-        &k.assertions, day, &retracted_fact_ids(&k.records), Some(reg), &registry_alias_exclusions(&k.records), state,
-        Some(&inferred),
-        &speakers,
-    ).0
+    let retracted = retracted_fact_ids(&k.records);
+    let exclusions = registry_alias_exclusions(&k.records);
+    let mut suppressed = BTreeSet::new();
+    loop {
+        let (live, replay) = active_assertions_inner(
+            &k.assertions, day, &retracted, Some(reg), &exclusions, state,
+            Some(&inferred), &speakers, &suppressed,
+        );
+        let mut graph = project_graph(k, reg, state, &live, &replay, Some(&inferred));
+        let projected: BTreeSet<_> = graph.edges.keys().cloned().collect();
+        graph.quarantine_cycles();
+        let mut grew = false;
+        for (a, _) in &live {
+            if !is_relationship(a) || graph.supersessions.contains_key(&a.id) {
+                continue;
+            }
+            if graph.edges.contains_key(&a.id) {
+                continue;
+            }
+            let reason = if projected.contains(&a.id) { "cycle" } else { "scope" };
+            graph.suppressed.insert(a.id.clone(), reason.into());
+            if suppressed.insert(a.id.clone()) {
+                grew = true;
+            }
+        }
+        if !grew {
+            // Confirmation stays on suppressed relationships; Graph is the live projection.
+            graph.supported = live
+                .iter()
+                .map(|(a, confirmed)| (a.id.clone(), *confirmed))
+                .collect();
+            graph.live = live
+                .iter()
+                .filter(|(a, _)| {
+                    !is_relationship(a)
+                        || graph.edges.contains_key(&a.id)
+                        || graph.supersessions.contains_key(&a.id)
+                })
+                .map(|(a, confirmed)| (a.id.clone(), *confirmed))
+                .collect();
+            return (live, graph, replay);
+        }
+    }
+}
+
+fn is_relationship(a: &Assertion) -> bool {
+    matches!(
+        a.body,
+        AssertionBody::PartOf { .. }
+            | AssertionBody::RelatedTo { .. }
+            | AssertionBody::DependsOn { .. }
+            | AssertionBody::BlockedBy { .. }
+            | AssertionBody::Supersedes { .. }
+    )
+}
+
+fn project_graph(
+    k: &Knowledge,
+    reg: &Registry,
+    state: Option<&State>,
+    live: &[(&Assertion, bool)],
+    replay: &DecisionReplay,
+    inferred: Option<&BTreeMap<EntityId, EntityId>>,
+) -> Graph {
+    let mut graph = Graph::default();
+    let assertions: BTreeSet<_> = k.assertions.iter().map(|a| &a.id).collect();
+    for (a, confirmed) in live {
+        use AssertionBody::*;
+        let project = a.project.as_ref().map(|id| reg.canon(id));
+        if project.as_ref().is_some_and(|id| reg.is_retracted(id)) {
+            continue;
+        }
+        let (kind, from, to, reason) = match &a.body {
+            PartOf { from, to } => (EdgeKind::PartOf, from, Some(to), None),
+            RelatedTo { from, to } => (EdgeKind::RelatedTo, from, Some(to), None),
+            DependsOn { from, to } => (EdgeKind::DependsOn, from, Some(to), None),
+            BlockedBy { from, to, reason } => {
+                (EdgeKind::BlockedBy, from, to.as_ref(), reason.clone())
+            }
+            Supersedes { from, to }
+                if from != to && assertions.contains(from) && assertions.contains(to) =>
+            {
+                graph.supersessions.insert(
+                    a.id.clone(),
+                    Supersession {
+                        assertion_id: a.id.clone(),
+                        from: from.clone(),
+                        to: to.clone(),
+                        project,
+                        confirmed: *confirmed,
+                    },
+                );
+                continue;
+            }
+            _ => continue,
+        };
+        let (mut from, mut to) = (reg.canon(from), to.map(|id| reg.canon(id)));
+        if reg.is_retracted(&from) || to.as_ref().is_some_and(|id| reg.is_retracted(id)) {
+            continue;
+        }
+        if kind == EdgeKind::RelatedTo {
+            if let Some(to) = to.as_mut().filter(|to| **to < from) {
+                std::mem::swap(&mut from, to);
+            }
+        }
+        let lookup = |id: &EntityId| {
+            state.and_then(|state| item_project(state, id, reg))
+                .or_else(|| inferred.and_then(|projects| projects.get(id).cloned()))
+        };
+        let scopes: BTreeSet<_> = std::iter::once(&from)
+            .chain(to.as_ref())
+            .filter_map(lookup)
+            .collect();
+        if kind == EdgeKind::PartOf
+            && (scopes.len() > 1
+                || project
+                    .as_ref()
+                    .is_some_and(|p| scopes.iter().any(|s| s != p)))
+        {
+            continue;
+        }
+        let project = project.or_else(|| {
+            (scopes.len() == 1).then(|| scopes.first().expect("one project").clone())
+        });
+        if project.as_ref().is_some_and(|id| reg.is_retracted(id))
+            || is_excluded(&replay.exclusions, reg, project.as_ref(), kind, &from, to.as_ref())
+            || replay.belief_exclusions.iter().any(|scope| scope.matches(&a.body, project.as_ref(), Some(reg)))
+        {
+            continue;
+        }
+        graph.edges.insert(
+            a.id.clone(),
+            Relationship {
+                assertion_id: a.id.clone(),
+                from,
+                to,
+                kind,
+                reason,
+                project,
+                confirmed: *confirmed,
+                valid_from: a.valid_from,
+                valid_until: a.valid_until,
+            },
+        );
+    }
+    graph
 }
 
 /// Select claims after applying active owner decisions in causal order.
@@ -1231,7 +1273,7 @@ pub fn active_assertions(
     assertions: &[Assertion],
     day: NaiveDate,
 ) -> Vec<(&Assertion, bool)> {
-    active_assertions_inner(assertions, day, &BTreeSet::new(), None, &[], None, None, &BTreeMap::new()).0
+    active_assertions_inner(assertions, day, &BTreeSet::new(), None, &[], None, None, &BTreeMap::new(), &BTreeSet::new()).0
 }
 
 /// Exclusions from decisions still active on `day`. Withdrawn exclusions drop out.
@@ -1244,7 +1286,7 @@ pub fn unresolved_successors(
     assertions: &[Assertion],
     day: NaiveDate,
 ) -> Vec<BTreeSet<AssertionId>> {
-    active_assertions_inner(assertions, day, &BTreeSet::new(), None, &[], None, None, &BTreeMap::new()).1.unresolved
+    active_assertions_inner(assertions, day, &BTreeSet::new(), None, &[], None, None, &BTreeMap::new(), &BTreeSet::new()).1.unresolved
 }
 
 /// Synced decisions quarantined because of dependency cycles (and their dependents).

@@ -490,19 +490,17 @@ struct Events<'a> {
 }
 
 impl<'a> Events<'a> {
-    fn new(k: &'a Knowledge, plan: &QueryPlan) -> Self {
-        let day = plan.effective_on.unwrap_or_else(|| {
-            crate::relationships::projection_day(k)
-        });
+    fn new(k: &'a Knowledge, state: &State, _plan: &QueryPlan) -> Self {
         let known = k.assertions.iter().filter_map(|assertion| match &assertion.body {
             AssertionBody::Event { fact, .. } => Some(fact),
             _ => None,
         }).collect();
         let mut active = BTreeMap::new();
-        let mut assertions = crate::relationships::active_assertions(&k.assertions, day);
-        assertions.sort_by_key(|(a, _)| (a.at, &a.id));
-        for (assertion, confirmed) in assertions {
+        let mut assertions: Vec<_> = k.assertions.iter().filter(|a| state.graph.live.contains_key(&a.id)).collect();
+        assertions.sort_by_key(|a| (a.at, &a.id));
+        for assertion in assertions {
             if let AssertionBody::Event { fact, .. } = &assertion.body {
+                let confirmed = state.graph.live.get(&assertion.id).copied().unwrap_or(false);
                 active.insert(fact, (assertion, confirmed));
             }
         }
@@ -603,7 +601,7 @@ pub(crate) fn try_retrieve_temporal(
     idx: &Index, state: &State, reg: &Registry, plan: &QueryPlan, unfiled: &[Note], budget: usize,
     knowledge: &Knowledge,
 ) -> Result<Bundle> {
-    try_retrieve_inner(idx, state, reg, plan, unfiled, budget, Some(Events::new(knowledge, plan)))
+    try_retrieve_inner(idx, state, reg, plan, unfiled, budget, Some(Events::new(knowledge, state, plan)))
 }
 
 fn try_retrieve_inner(

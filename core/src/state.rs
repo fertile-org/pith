@@ -26,6 +26,49 @@ pub(crate) fn item_project(st: &State, id: &EntityId, reg: &Registry) -> Option<
     }).map(|p| reg.canon(p))
 }
 
+/// Item projects derived from effective facts, used before State exists.
+pub(crate) fn item_projects(k: &Knowledge, reg: &Registry) -> BTreeMap<EntityId, EntityId> {
+    let (facts, _, _) = effective_facts(k);
+    let originals: HashMap<_, _> = k.records.iter().filter_map(|record| match record {
+        Record::Fact(f) => Some((&f.id, &f.body)),
+        _ => None,
+    }).collect();
+    let planned: HashSet<_> = k.assertions.iter().filter_map(|assertion| match &assertion.body {
+        AssertionBody::Event { fact, role: EventRole::Planned, .. } => Some(fact),
+        _ => None,
+    }).collect();
+    let mut ordered: Vec<_> = facts.values().filter(|fact| {
+        !planned.contains(&fact.id) && !matches!(fact.body, FactBody::Item { op: ItemOp::Plan, .. })
+    }).collect();
+    ordered.sort_by(|a, b| {
+        let a_cap = k.captured.get(&a.note).copied().unwrap_or(a.at);
+        let b_cap = k.captured.get(&b.note).copied().unwrap_or(b.at);
+        let a_date = a.when.as_ref().map(start_of).unwrap_or_else(|| a_cap.date_naive());
+        let b_date = b.when.as_ref().map(start_of).unwrap_or_else(|| b_cap.date_naive());
+        (a_date, a_cap, &a.id).cmp(&(b_date, b_cap, &b.id))
+    });
+    let mut assigned: BTreeMap<EntityId, EntityId> = BTreeMap::new();
+    let mut latest: BTreeMap<EntityId, EntityId> = BTreeMap::new();
+    for fact in ordered {
+        let FactBody::Item { op, item, project, .. } = &fact.body else { continue };
+        let Some(project) = project else { continue };
+        let id = reg.canon(item);
+        latest.insert(id.clone(), reg.canon(project));
+        let original_project = originals.get(&fact.id).and_then(|original| match original {
+            FactBody::Item { project, .. } => project.as_ref(),
+            _ => None,
+        });
+        let assignment = matches!(op, ItemOp::Create | ItemOp::Assign);
+        if assignment || matches!(op, ItemOp::LinkProject) || original_project != Some(project) {
+            assigned.insert(id, reg.canon(project));
+        }
+    }
+    for (id, project) in latest {
+        assigned.entry(id).or_insert(project);
+    }
+    assigned
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ItemState {
     pub owner: Option<EntityId>,

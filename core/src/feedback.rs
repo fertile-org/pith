@@ -2227,10 +2227,7 @@ fn registry_alias_key(id: &EntityId, value: &str) -> String {
 
 fn build_entries(k: &Knowledge, notes: &[Note], reg: &Registry, st: &State) -> Vec<MemoryEntry> {
     let day = projection_day(k);
-    let active: BTreeMap<AssertionId, bool> = crate::relationships::active_assertions_for_reg_in(k, reg, day, Some(st))
-        .into_iter()
-        .map(|(a, c)| (a.id.clone(), c))
-        .collect();
+    let active = st.graph.supported.clone();
     let replay = decision_replay(&k.assertions, day);
     let changed = last_changes(k, &replay);
     let merged = merge_assertion_changes(k, notes, st, reg);

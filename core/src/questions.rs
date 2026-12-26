@@ -1269,10 +1269,9 @@ struct UndoContext {
 }
 
 impl UndoContext {
-    fn new(k: &Knowledge, reg: &Registry, state: &State) -> Self {
+    fn new(k: &Knowledge, _reg: &Registry, state: &State) -> Self {
         let day = relationships::projection_day(k);
-        let active_ids = relationships::active_assertions_for_reg_in(k, reg, day, Some(state))
-            .into_iter().map(|(a, _)| a.id.clone()).collect();
+        let active_ids = state.graph.supported.keys().cloned().collect();
         let live_relationships = state.graph.edges.keys().cloned()
             .chain(state.graph.supersessions.keys().cloned())
             .collect();
