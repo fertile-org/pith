@@ -6,14 +6,19 @@ use pith_core::{
     ask::{self, Mode, QueryPlan},
     config::Config,
     feedback::{self, DecisionRequest},
+    entities::{entity_id, EntityKind, EntityOp, EntityRecord},
     filer,
     ids::{EntityId, FactId},
     inbox::Note,
     memory::{self, Memory},
     questions::{self, AnswerOption},
-    records::{FactBody, ItemOp, ItemStatus},
+    records::{
+        Fact, FactBody, FiledLine, ItemOp, ItemStatus, Outcome, Record, Status, When,
+    },
+    store,
     views,
 };
+use pith_core::ids::{new_batch_id, new_fact_id, BatchId};
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -164,57 +169,256 @@ fn seed_blocked_with_plan() -> (tempfile::TempDir, pith_core::kb::Kb, EntityId, 
 }
 
 fn plan_visible(bundle: &ask::Bundle, quote: &str) -> bool {
+    plan_visible_on(bundle, quote, "2027-01-01")
+}
+
+fn plan_visible_on(bundle: &ask::Bundle, quote: &str, date: &str) -> bool {
     bundle.items.iter().any(|item| {
         item.quote.as_deref() == Some(quote)
             && item.text.contains("planned")
-            && item.text.contains("2027-01-01")
+            && item.text.contains(date)
             && item.text.contains("after approval")
     })
+}
+
+fn ask_plan(kb: &pith_core::kb::Kb, quote: &str) -> bool {
+    plan_visible(&retrieve(kb, &current_plan("Payment retry")), quote)
+}
+
+fn status_fact(memory: &Memory, item: &EntityId, status: ItemStatus) -> FactId {
+    memory
+        .st
+        .facts
+        .values()
+        .find(|fact| {
+            matches!(
+                &fact.body,
+                FactBody::Item {
+                    item: id,
+                    to_status: Some(found),
+                    op: ItemOp::Status,
+                    ..
+                } if id == item && *found == status
+            )
+        })
+        .map(|fact| fact.id.clone())
+        .expect("status fact")
+}
+
+fn retract_fact(
+    kb: &pith_core::kb::Kb,
+    rec: &Path,
+    fact: &FactId,
+    text: &str,
+    when: DateTime<FixedOffset>,
+) {
+    let note = add(kb, text, when);
+    let reply = json!({"notes":[{
+        "note": note.id, "no_facts": false, "facts": [],
+        "corrections": [{ "op": "retract", "fact": fact, "quote": text }]
+    }]});
+    file(kb, rec, &[note], reply, when);
+}
+
+fn file_observed_status(
+    kb: &pith_core::kb::Kb,
+    rec: &Path,
+    text: &str,
+    when: DateTime<FixedOffset>,
+    status: &str,
+    event_when: Option<&str>,
+) -> Note {
+    let mut fact = json!({
+        "type": "item", "op": "status", "item": "Payment retry", "project": "Alpha",
+        "to_status": status, "quote": text
+    });
+    if let Some(day) = event_when {
+        fact["event"] = json!({
+            "role": "observed", "basis": "explicit", "when": day, "date_text": day
+        });
+    }
+    file_item(kb, rec, text, when, fact)
+}
+
+fn seed_plan_without_target() -> (tempfile::TempDir, pith_core::kb::Kb, EntityId, Note) {
+    let (dir, kb) = setup();
+    format_two(&kb);
+    let created = file_item(
+        &kb,
+        &dir.path().join("create"),
+        "Alpha: Payment retry is open.",
+        at("2026-12-20T10:00:00+07:00"),
+        json!({
+            "type": "item", "op": "create", "item": "Payment retry", "project": "Alpha",
+            "to_status": "open", "quote": "Payment retry is open."
+        }),
+    );
+    file_item(
+        &kb,
+        &dir.path().join("block"),
+        "Alpha: Payment retry is stopped by review.",
+        at("2026-12-22T10:00:00+07:00"),
+        json!({
+            "type": "item", "op": "status", "item": "Payment retry", "project": "Alpha",
+            "to_status": "blocked", "quote": "Payment retry is stopped by review.",
+            "event": { "role": "observed", "basis": "explicit", "when": "2026-12-22",
+                "date_text": "2026-12-22", "reason": "stopped by review" }
+        }),
+    );
+    let planned = file_item(
+        &kb,
+        &dir.path().join("plan"),
+        "Payment retry is planned for a check-in on 2027-01-01 after approval.",
+        at("2026-12-22T11:00:00+07:00"),
+        json!({
+            "type": "item", "op": "plan", "item": "Payment retry", "project": "Alpha",
+            "quote": "Payment retry is planned for a check-in on 2027-01-01 after approval.",
+            "event": {
+                "role": "planned", "basis": "explicit", "when": "2027-01-01",
+                "date_text": "2027-01-01", "condition": "after approval"
+            }
+        }),
+    );
+    let memory = Memory::load(&kb).unwrap();
+    let item = item_of(&memory, &created);
+    (dir, kb, item, planned)
+}
+
+fn seed_blocked_with_plan_shuffled() -> (tempfile::TempDir, pith_core::kb::Kb, EntityId, Note, Note) {
+    let (dir, kb) = setup();
+    format_two(&kb);
+    let created_note = add(
+        &kb,
+        "Alpha: Payment retry is open.",
+        at("2026-12-20T10:00:00+07:00"),
+    );
+    let blocked_note = add(
+        &kb,
+        "Alpha: Payment retry is stopped by review.",
+        at("2026-12-22T10:00:00+07:00"),
+    );
+    let planned_note = add(
+        &kb,
+        "Alpha: Payment retry will restart on 2027-01-01 after approval.",
+        at("2026-12-22T11:00:00+07:00"),
+    );
+    personal_file(
+        &kb,
+        &dir.path().join("create"),
+        &created_note,
+        vec![json!({
+            "type": "item", "op": "create", "item": "Payment retry", "project": "Alpha",
+            "to_status": "open", "quote": "Payment retry is open."
+        })],
+    );
+    personal_file(
+        &kb,
+        &dir.path().join("plan"),
+        &planned_note,
+        vec![json!({
+            "type": "item", "op": "status", "item": "Payment retry", "project": "Alpha",
+            "to_status": "in_progress",
+            "quote": "Payment retry will restart on 2027-01-01 after approval.",
+            "event": {
+                "role": "planned", "basis": "explicit", "when": "2027-01-01",
+                "date_text": "2027-01-01", "condition": "after approval"
+            }
+        })],
+    );
+    personal_file(
+        &kb,
+        &dir.path().join("block"),
+        &blocked_note,
+        vec![json!({
+            "type": "item", "op": "status", "item": "Payment retry", "project": "Alpha",
+            "to_status": "blocked", "quote": "Payment retry is stopped by review.",
+            "event": { "role": "observed", "basis": "explicit", "when": "2026-12-22",
+                "date_text": "2026-12-22", "reason": "stopped by review" }
+        })],
+    );
+    let memory = Memory::load(&kb).unwrap();
+    let item = item_of(&memory, &created_note);
+    (dir, kb, item, blocked_note, planned_note)
+}
+
+fn append_status_without_event(
+    kb: &pith_core::kb::Kb,
+    item: &EntityId,
+    text: &str,
+    when: DateTime<FixedOffset>,
+    status: ItemStatus,
+    effective: NaiveDate,
+) {
+    let note = add(kb, text, when);
+    let batch = new_batch_id();
+    let fact = Fact {
+        id: new_fact_id(),
+        note: note.id.clone(),
+        batch: batch.clone(),
+        body: FactBody::Item {
+            op: ItemOp::Status,
+            item: item.clone(),
+            to: None,
+            to_status: Some(status),
+            due: None,
+            project: None,
+            text: None,
+        },
+        when: Some(When::Day(effective)),
+        when_text: None,
+        quote: text.into(),
+        speaker: None,
+        status: Status::Confirmed,
+        doubts: vec![],
+        by: "review fixture".into(),
+        at: when,
+    };
+    let filed = FiledLine {
+        note: note.id.clone(),
+        batch: batch.clone(),
+        outcome: Outcome::Filed,
+        at: when,
+    };
+    store::append_batch(kb, &batch, &[Record::Fact(fact)], &[], &[filed], when).unwrap();
+    filer::rebuild(kb).unwrap();
 }
 
 #[test]
 fn current_ask_includes_live_pending_plan_without_changing_blocked_row() {
     let (_dir, kb, item, _blocked, planned) = seed_blocked_with_plan();
     let quote = "Payment retry will restart on 2027-01-01 after approval.";
-    for date in [
-        "2026-12-23T10:00:00+07:00",
-        "2027-01-01T10:00:00+07:00",
-        "2027-01-02T10:00:00+07:00",
-    ] {
-        let bundle = retrieve(&kb, &current_plan("Payment retry"));
-        let row = bundle
-            .items
-            .iter()
-            .find(|row| row.id == format!("row:{item}"))
-            .unwrap_or_else(|| panic!("{date}: {bundle:?}"));
-        assert_eq!(
-            row.fields.as_ref().unwrap()["status"],
-            json!(ItemStatus::Blocked),
-            "{date}"
-        );
-        assert!(
-            !row.facts.iter().any(|id| {
-                Memory::load(&kb)
-                    .unwrap()
-                    .st
-                    .facts
-                    .get(id)
-                    .is_some_and(|fact| {
-                        matches!(
-                            &fact.body,
-                            FactBody::Item {
-                                op: ItemOp::Status,
-                                to_status: Some(ItemStatus::InProgress),
-                                ..
-                            }
-                        )
-                    })
-            }),
-            "{date}: plan must not support the status row"
-        );
-        assert!(plan_visible(&bundle, quote), "{date}: {bundle:?}");
-        let _ = planned;
-    }
+    let bundle = retrieve(&kb, &current_plan("Payment retry"));
+    let row = bundle
+        .items
+        .iter()
+        .find(|row| row.id == format!("row:{item}"))
+        .unwrap_or_else(|| panic!("{bundle:?}"));
+    assert_eq!(
+        row.fields.as_ref().unwrap()["status"],
+        json!(ItemStatus::Blocked)
+    );
+    assert!(
+        !row.facts.iter().any(|id| {
+            Memory::load(&kb)
+                .unwrap()
+                .st
+                .facts
+                .get(id)
+                .is_some_and(|fact| {
+                    matches!(
+                        &fact.body,
+                        FactBody::Item {
+                            op: ItemOp::Status,
+                            to_status: Some(ItemStatus::InProgress),
+                            ..
+                        }
+                    )
+                })
+        }),
+        "plan must not support the status row"
+    );
+    assert!(plan_visible(&bundle, quote), "{bundle:?}");
+    let _ = planned;
 
     let mut decisions = current_plan("Payment retry");
     decisions.types = vec!["decision".into()];
@@ -683,4 +887,493 @@ fn format_one_current_ask_and_item_page_stay_unchanged() {
     assert_eq!(bundle.items[0].id, format!("row:{item}"));
     let rendered = page(&kb, &item);
     assert!(!rendered.contains("## Plans"), "{rendered}");
+}
+
+const PLAN_QUOTE: &str = "Payment retry will restart on 2027-01-01 after approval.";
+const TARGETLESS_QUOTE: &str =
+    "Payment retry is planned for a check-in on 2027-01-01 after approval.";
+
+fn assert_plan(kb: &pith_core::kb::Kb, quote: &str, pending: bool, case: &str) {
+    let visible = ask_plan(kb, quote);
+    assert_eq!(visible, pending, "{case}: pending={pending} visible={visible}");
+}
+
+#[test]
+fn pending_plan_overtaken_rule_covers_status_target_and_recording() {
+    // Early restart before the plan date still reaches the target status.
+    let (dir, kb, _item, _blocked, _planned) = seed_blocked_with_plan();
+    file_observed_status(
+        &kb,
+        &dir.path().join("early"),
+        "Payment retry resumed on 2026-12-28.",
+        at("2026-12-28T10:00:00+07:00"),
+        "in_progress",
+        Some("2026-12-28"),
+    );
+    assert_plan(&kb, PLAN_QUOTE, false, "early restart");
+
+    // A later blocked status does not restart the work.
+    let (dir, kb, _item, _blocked, _planned) = seed_blocked_with_plan();
+    file_observed_status(
+        &kb,
+        &dir.path().join("still-blocked"),
+        "Payment retry is still blocked on 2027-01-02.",
+        at("2027-01-02T10:00:00+07:00"),
+        "blocked",
+        Some("2027-01-02"),
+    );
+    assert_plan(&kb, PLAN_QUOTE, true, "still blocked");
+
+    let (dir, kb, _item, _blocked, _planned) = seed_blocked_with_plan();
+    file_observed_status(
+        &kb,
+        &dir.path().join("done"),
+        "Payment retry is done on 2026-12-28.",
+        at("2026-12-28T10:00:00+07:00"),
+        "done",
+        Some("2026-12-28"),
+    );
+    assert_plan(&kb, PLAN_QUOTE, false, "done before plan date");
+
+    let (dir, kb, _item, _blocked, _planned) = seed_blocked_with_plan();
+    file_observed_status(
+        &kb,
+        &dir.path().join("dropped"),
+        "Payment retry is dropped on 2026-12-28.",
+        at("2026-12-28T10:00:00+07:00"),
+        "dropped",
+        Some("2026-12-28"),
+    );
+    assert_plan(&kb, PLAN_QUOTE, false, "dropped before plan date");
+
+    let (dir, kb, _item, _planned) = seed_plan_without_target();
+    file_observed_status(
+        &kb,
+        &dir.path().join("restart"),
+        "Payment retry resumed on 2027-01-03.",
+        at("2027-01-03T10:00:00+07:00"),
+        "in_progress",
+        Some("2027-01-03"),
+    );
+    assert!(
+        plan_visible_on(
+            &retrieve(&kb, &current_plan("Payment retry")),
+            TARGETLESS_QUOTE,
+            "2027-01-01"
+        ),
+        "plan without a target stays pending after in_progress"
+    );
+
+    let (dir, kb, _item, _planned) = seed_plan_without_target();
+    file_observed_status(
+        &kb,
+        &dir.path().join("done"),
+        "Payment retry is done on 2027-01-03.",
+        at("2027-01-03T10:00:00+07:00"),
+        "done",
+        Some("2027-01-03"),
+    );
+    assert!(
+        !plan_visible_on(
+            &retrieve(&kb, &current_plan("Payment retry")),
+            TARGETLESS_QUOTE,
+            "2027-01-01"
+        ),
+        "plan without a target is overtaken by done"
+    );
+
+    let (dir, kb, _item, _blocked, _planned) = seed_blocked_with_plan();
+    file_observed_status(
+        &kb,
+        &dir.path().join("backdated"),
+        "Payment retry had resumed on 2026-12-21.",
+        at("2026-12-23T10:00:00+07:00"),
+        "in_progress",
+        Some("2026-12-21"),
+    );
+    assert_plan(&kb, PLAN_QUOTE, true, "backdated before plan recorded");
+
+    let (_dir, kb, _item, _blocked, _planned) = seed_blocked_with_plan();
+    assert_plan(&kb, PLAN_QUOTE, true, "passed date with no restart");
+
+    let (dir, kb, _item, _blocked, _planned) = seed_blocked_with_plan();
+    file_observed_status(
+        &kb,
+        &dir.path().join("no-event"),
+        "Payment retry resumed on 2026-12-28.",
+        at("2026-12-28T10:00:00+07:00"),
+        "in_progress",
+        None,
+    );
+    assert_plan(&kb, PLAN_QUOTE, false, "status without event field");
+
+    let (dir, kb, item, blocked, _planned) = seed_blocked_with_plan();
+    let blocked_id = status_fact(&Memory::load(&kb).unwrap(), &item, ItemStatus::Blocked);
+    questions::replace_field(
+        &kb,
+        &blocked_id,
+        "status",
+        "in_progress",
+        at("2026-12-28T10:00:00+07:00"),
+    )
+    .unwrap();
+    assert_plan(&kb, PLAN_QUOTE, false, "owner correction to target");
+    let _ = (dir, blocked);
+
+    let (_dir, kb, item, _blocked, _planned) = seed_blocked_with_plan();
+    append_status_without_event(
+        &kb,
+        &item,
+        "Payment retry resumed on 2026-12-28.",
+        at("2026-12-28T10:00:00+07:00"),
+        ItemStatus::InProgress,
+        day("2026-12-28"),
+    );
+    assert_plan(&kb, PLAN_QUOTE, false, "status fact without Event assertion");
+
+    let (dir, kb, _item, _blocked, planned) = seed_blocked_with_plan();
+    let resume = file_observed_status(
+        &kb,
+        &dir.path().join("resume"),
+        "Payment retry resumed on 2026-12-28.",
+        at("2026-12-28T10:00:00+07:00"),
+        "in_progress",
+        Some("2026-12-28"),
+    );
+    assert_plan(&kb, PLAN_QUOTE, false, "overtaken before retract");
+    let resume_id = Memory::load(&kb)
+        .unwrap()
+        .st
+        .facts
+        .values()
+        .find(|fact| fact.note == resume.id)
+        .unwrap()
+        .id
+        .clone();
+    retract_fact(
+        &kb,
+        &dir.path().join("retract-resume"),
+        &resume_id,
+        "Retract the resume for Payment retry.",
+        at("2026-12-29T10:00:00+07:00"),
+    );
+    assert_plan(&kb, PLAN_QUOTE, true, "retracted overtaking fact");
+    let _ = planned;
+
+    let (dir, kb, _item, _blocked, _planned) = seed_blocked_with_plan();
+    let resume = file_observed_status(
+        &kb,
+        &dir.path().join("resume"),
+        "Payment retry resumed on 2026-12-28.",
+        at("2026-12-28T10:00:00+07:00"),
+        "in_progress",
+        Some("2026-12-28"),
+    );
+    let batch = Memory::load(&kb)
+        .unwrap()
+        .st
+        .facts
+        .values()
+        .find(|fact| fact.note == resume.id)
+        .unwrap()
+        .batch
+        .clone();
+    questions::undo_batch(&kb, &batch, at("2026-12-29T10:00:00+07:00")).unwrap();
+    assert_plan(&kb, PLAN_QUOTE, true, "undone overtaking fact");
+}
+
+#[test]
+fn pending_plan_overtaken_rule_ignores_shuffled_log_order() {
+    let (dir, kb, _item, _blocked, _planned) = seed_blocked_with_plan_shuffled();
+    assert_plan(&kb, PLAN_QUOTE, true, "shuffled seed still pending");
+    file_observed_status(
+        &kb,
+        &dir.path().join("early"),
+        "Payment retry resumed on 2026-12-28.",
+        at("2026-12-28T10:00:00+07:00"),
+        "in_progress",
+        Some("2026-12-28"),
+    );
+    assert_plan(&kb, PLAN_QUOTE, false, "shuffled early restart");
+
+    let (dir, kb, _item, _blocked, _planned) = seed_blocked_with_plan_shuffled();
+    file_observed_status(
+        &kb,
+        &dir.path().join("still-blocked"),
+        "Payment retry is still blocked on 2027-01-02.",
+        at("2027-01-02T10:00:00+07:00"),
+        "blocked",
+        Some("2027-01-02"),
+    );
+    assert_plan(&kb, PLAN_QUOTE, true, "shuffled still blocked");
+
+    let (dir, kb, _item, _blocked, _planned) = seed_blocked_with_plan_shuffled();
+    file_observed_status(
+        &kb,
+        &dir.path().join("done"),
+        "Payment retry is done on 2026-12-28.",
+        at("2026-12-28T10:00:00+07:00"),
+        "done",
+        Some("2026-12-28"),
+    );
+    assert_plan(&kb, PLAN_QUOTE, false, "shuffled done");
+
+    let (dir, kb, _item, _blocked, _planned) = seed_blocked_with_plan_shuffled();
+    file_observed_status(
+        &kb,
+        &dir.path().join("dropped"),
+        "Payment retry is dropped on 2026-12-28.",
+        at("2026-12-28T10:00:00+07:00"),
+        "dropped",
+        Some("2026-12-28"),
+    );
+    assert_plan(&kb, PLAN_QUOTE, false, "shuffled dropped");
+
+    let (dir, kb, _item, _blocked, _planned) = seed_blocked_with_plan_shuffled();
+    file_observed_status(
+        &kb,
+        &dir.path().join("backdated"),
+        "Payment retry had resumed on 2026-12-21.",
+        at("2026-12-23T10:00:00+07:00"),
+        "in_progress",
+        Some("2026-12-21"),
+    );
+    assert_plan(&kb, PLAN_QUOTE, true, "shuffled backdated");
+}
+
+#[test]
+fn second_plan_with_later_date_is_observed_without_changing_the_rule() {
+    let (dir, kb, item, _blocked, _planned) = seed_blocked_with_plan();
+    file_item(
+        &kb,
+        &dir.path().join("moved"),
+        "Alpha: Payment retry will restart on 2027-02-01 after approval.",
+        at("2026-12-24T10:00:00+07:00"),
+        json!({
+            "type": "item", "op": "status", "item": "Payment retry", "project": "Alpha",
+            "to_status": "in_progress",
+            "quote": "Payment retry will restart on 2027-02-01 after approval.",
+            "event": {
+                "role": "planned", "basis": "explicit", "when": "2027-02-01",
+                "date_text": "2027-02-01", "condition": "after approval"
+            }
+        }),
+    );
+    let bundle = retrieve(&kb, &current_plan("Payment retry"));
+    assert!(
+        plan_visible(&bundle, PLAN_QUOTE),
+        "later plan with the same target must not hide the original date: {bundle:?}"
+    );
+    assert!(
+        plan_visible_on(
+            &bundle,
+            "Payment retry will restart on 2027-02-01 after approval.",
+            "2027-02-01"
+        ),
+        "later plan with the same target stays pending too: {bundle:?}"
+    );
+    let rendered = page(&kb, &item);
+    assert!(rendered.contains("2027-01-01"), "{rendered}");
+    assert!(rendered.contains("2027-02-01"), "{rendered}");
+}
+
+fn seed_history_item(
+    kb: &pith_core::kb::Kb,
+    batch_name: &str,
+    title: &str,
+    project: Option<&EntityId>,
+    status: ItemStatus,
+    when: DateTime<FixedOffset>,
+    entities: Vec<EntityRecord>,
+) -> EntityId {
+    let note = add(kb, &format!("{title} ({status:?})"), when);
+    let batch = BatchId::new(batch_name);
+    let item = entity_id(EntityKind::Item, title);
+    let fact = Fact {
+        id: FactId::new(format!("f_{batch_name}")),
+        note: note.id.clone(),
+        batch: batch.clone(),
+        body: FactBody::Item {
+            op: ItemOp::Create,
+            item: item.clone(),
+            to: None,
+            to_status: Some(status),
+            due: None,
+            project: project.cloned(),
+            text: None,
+        },
+        when: Some(When::Day(when.date_naive())),
+        when_text: None,
+        quote: note.text.clone(),
+        speaker: None,
+        status: Status::Confirmed,
+        doubts: vec![],
+        by: "review fixture".into(),
+        at: when,
+    };
+    let filed = FiledLine {
+        note: note.id,
+        batch: batch.clone(),
+        outcome: Outcome::Filed,
+        at: when,
+    };
+    store::append_batch(kb, &batch, &[Record::Fact(fact)], &entities, &[filed], when).unwrap();
+    item
+}
+
+fn seed_named_children() -> (tempfile::TempDir, pith_core::kb::Kb, EntityId, EntityId, EntityId) {
+    let (dir, kb) = setup();
+    format_two(&kb);
+    let project = entity_id(EntityKind::Project, "Alpha");
+    let parent = entity_id(EntityKind::Item, "Checkout pipeline");
+    let card = entity_id(EntityKind::Item, "Card form");
+    let receipt = entity_id(EntityKind::Item, "Receipt page");
+    let create = |batch: &str, id: EntityId, kind, name: &str, when| EntityRecord {
+        batch: BatchId::new(batch),
+        op: EntityOp::Create {
+            id,
+            kind,
+            name: name.into(),
+        },
+        status: Status::Confirmed,
+        at: when,
+    };
+    let t_parent = at("2026-12-12T10:00:00+07:00");
+    seed_history_item(
+        &kb,
+        "b_parent",
+        "Checkout pipeline",
+        Some(&project),
+        ItemStatus::Open,
+        t_parent,
+        vec![
+            create("b_parent", project.clone(), EntityKind::Project, "Alpha", t_parent),
+            create(
+                "b_parent",
+                parent.clone(),
+                EntityKind::Item,
+                "Checkout pipeline",
+                t_parent,
+            ),
+        ],
+    );
+    let t_card = at("2026-12-12T10:01:00+07:00");
+    seed_history_item(
+        &kb,
+        "b_card",
+        "Card form",
+        Some(&project),
+        ItemStatus::Open,
+        t_card,
+        vec![create("b_card", card.clone(), EntityKind::Item, "Card form", t_card)],
+    );
+    let t_receipt = at("2026-12-12T10:02:00+07:00");
+    seed_history_item(
+        &kb,
+        "b_receipt",
+        "Receipt page",
+        Some(&project),
+        ItemStatus::Open,
+        t_receipt,
+        vec![create(
+            "b_receipt",
+            receipt.clone(),
+            EntityKind::Item,
+            "Receipt page",
+            t_receipt,
+        )],
+    );
+    for i in 0..21 {
+        let when = at("2026-12-13T10:00:00+07:00") + common::secs(60 * i);
+        let title = format!("Inventory audit {i:02}");
+        let batch = format!("b_gap_{i:02}");
+        let item = entity_id(EntityKind::Item, &title);
+        seed_history_item(
+            &kb,
+            &batch,
+            &title,
+            None,
+            ItemStatus::Done,
+            when,
+            vec![create(&batch, item, EntityKind::Item, &title, when)],
+        );
+    }
+    filer::rebuild(&kb).unwrap();
+    let update = add(
+        &kb,
+        "Alpha: Checkout pipeline is blocked. Card form is part of Checkout pipeline. Receipt page is part of Checkout pipeline.",
+        at("2026-12-22T10:00:00+07:00"),
+    );
+    personal_file(
+        &kb,
+        &dir.path().join("link"),
+        &update,
+        vec![json!({
+            "type": "item", "op": "status", "item": "Checkout pipeline", "project": "Alpha",
+            "to_status": "blocked",
+            "quote": "Checkout pipeline is blocked.",
+            "event": { "role": "observed", "basis": "explicit", "when": "2026-12-22",
+                "date_text": "2026-12-22" }
+        })],
+    );
+    let memory = Memory::load(&kb).unwrap();
+    let questions: Vec<_> = questions::derive(&memory.k, &memory.reg, &memory.st)
+        .into_iter()
+        .filter(|question| question.link.is_some())
+        .collect();
+    if questions.is_empty() {
+        panic!(
+            "named-child fixture must propose parent links: {:?}",
+            memory
+                .k
+                .assertions
+                .iter()
+                .filter(|assertion| matches!(
+                    assertion.body,
+                    pith_core::assertions::AssertionBody::PartOf { .. }
+                ))
+                .collect::<Vec<_>>()
+        );
+    }
+    for question in &questions {
+        questions::answer(
+            &kb,
+            question,
+            &AnswerOption::LinkBoth,
+            at("2026-12-22T10:00:01+07:00"),
+        )
+        .unwrap();
+    }
+    (dir, kb, parent, card, receipt)
+}
+
+#[test]
+fn named_child_plus_topic_expansion_does_not_pull_siblings_through_parent() {
+    let (_dir, kb, parent, card, receipt) = seed_named_children();
+    let visible = follow_up_ids(
+        &kb,
+        "Card form is still waiting.",
+        at("2026-12-23T10:00:00+07:00"),
+    );
+    assert!(visible.contains(&card), "named child must match: {visible:?}");
+    assert!(
+        visible.contains(&parent),
+        "one hop from the named child must still pull the parent: {visible:?}"
+    );
+    assert!(
+        !visible.contains(&receipt),
+        "name match plus topic expansion must not pull siblings through the parent: {visible:?}"
+    );
+}
+
+#[test]
+fn write_all_keeps_future_format_refusal_and_rebuild_writes_plans() {
+    let (_dir, kb, item, _blocked, _planned) = seed_blocked_with_plan();
+    let before = page(&kb, &item);
+    assert!(before.contains("## Plans"), "{before}");
+    filer::rebuild(&kb).unwrap();
+    assert_eq!(page(&kb, &item), before);
+    let memory = Memory::load(&kb).unwrap();
+    views::write_all(&kb, &memory.st, &memory.reg, &memory.notes).unwrap();
+    assert_eq!(page(&kb, &item), before);
 }

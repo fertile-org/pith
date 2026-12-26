@@ -5,11 +5,12 @@ use crate::dates::{ambiguous_numeric_date, dated_spans, explicit_dates, resolve_
 use crate::entities::Registry;
 use crate::extract::RawFact;
 use crate::ids::{new_assertion_id, EntityId};
-use crate::records::{Fact, FactBody, ItemOp, ItemStatus, When};
+use crate::records::{CorrectionOp, Fact, FactBody, ItemOp, ItemStatus, Record, When};
 use crate::state::State;
 use crate::store::Knowledge;
-use chrono::{Datelike, NaiveDate, NaiveDateTime};
+use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime};
 use regex::Regex;
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 fn observed(scheduled: bool, conditional: bool) -> bool {
@@ -285,32 +286,82 @@ fn explicit_when(text: &str, captured: NaiveDate, role: EventRole) -> (Option<Wh
     }
 }
 
-fn item_op(fact: &Fact) -> Option<(EntityId, ItemOp)> {
-    match &fact.body {
-        FactBody::Item { item, op, .. } => Some((item.clone(), *op)),
-        _ => None,
-    }
-}
-
 fn event_start(when: Option<&When>, fact: &Fact) -> Option<NaiveDate> {
     when.or(fact.when.as_ref()).map(crate::state::start_of)
 }
 
-fn fulfills(plan: ItemOp, observed: ItemOp) -> bool {
-    plan == observed || (plan == ItemOp::Plan && observed == ItemOp::Status)
+fn item_status(fact: &Fact) -> Option<(EntityId, ItemOp, Option<ItemStatus>)> {
+    match &fact.body {
+        FactBody::Item { item, op, to_status, .. } => Some((item.clone(), *op, *to_status)),
+        _ => None,
+    }
+}
+
+fn original_status(k: &Knowledge, id: &crate::ids::FactId) -> Option<ItemStatus> {
+    k.records.iter().find_map(|record| match record {
+        Record::Fact(fact) if &fact.id == id => item_status(fact).and_then(|(_, _, status)| status),
+        _ => None,
+    })
+}
+
+/// Recording time of an effective status: the fact time, or a later Replace
+/// that produced the current `to_status`. The fact id is the stable tie-break.
+fn status_recorded(k: &Knowledge, fact: &Fact, status: ItemStatus) -> (DateTime<FixedOffset>, crate::ids::FactId) {
+    let mut at = fact.at;
+    let mut tie = fact.id.clone();
+    if original_status(k, &fact.id) != Some(status) {
+        for record in &k.records {
+            let Record::Correction(correction) = record else { continue };
+            let CorrectionOp::Replace { fact: target, with, .. } = &correction.op else { continue };
+            if target != &fact.id {
+                continue;
+            }
+            let FactBody::Item { to_status: Some(replaced), .. } = with else { continue };
+            if *replaced == status && (correction.at, &correction.id) > (at, &tie) {
+                at = correction.at;
+                tie = correction.id.clone();
+            }
+        }
+    }
+    (at, tie)
+}
+
+fn recorded_after(
+    status_at: DateTime<FixedOffset>,
+    status_id: &crate::ids::FactId,
+    plan_at: DateTime<FixedOffset>,
+    plan_id: &crate::ids::FactId,
+) -> bool {
+    (status_at, status_id) > (plan_at, plan_id)
+}
+
+fn overtakes(plan_target: Option<ItemStatus>, status: ItemStatus) -> bool {
+    matches!(status, ItemStatus::Done | ItemStatus::Dropped) || plan_target == Some(status)
+}
+
+struct StatusFact {
+    recorded_at: DateTime<FixedOffset>,
+    recorded_id: crate::ids::FactId,
+    start: NaiveDate,
+    status: ItemStatus,
 }
 
 /// Live planned events that are still pending for current Ask and the item page.
 ///
-/// A plan is pending only while its assertion is live in `state.graph.live` and
-/// no later live Observed event on the same item has overtaken it. Planned item
-/// facts are stored as `ItemOp::Plan`; an observed `Status` on that item
-/// fulfills them, and any other plan is fulfilled by the same operation. The
-/// plan is overtaken when that observed event's effective start is on or after
-/// the plan's effective start, or, if the plan has no effective time, when the
-/// observed start is after the plan fact's recorded day. Retracted, replaced,
-/// excluded or undone plans are not live and never appear. An overtaken plan is
-/// omitted rather than shown as still pending.
+/// A plan stays pending while its assertion is live in `state.graph.live` and no
+/// effective status fact on the same canonical item has overtaken it. Status
+/// facts are the live item facts that carry `to_status` from create, status or
+/// done, including owner corrections and facts with no Event assertion. Planned
+/// facts keep `to_status` after `Event::apply_to`, but they are not status
+/// facts. A plan with target status T is overtaken by a status fact
+/// recorded after the plan (`at`, then fact id), whose effective start is not
+/// before the day the plan was recorded, and whose status is T, done or
+/// dropped. Any other status leaves the plan pending. A plan without a target
+/// status is overtaken only by done or dropped. A backdated status whose
+/// effective start is before the plan's recorded day does not count. If the
+/// overtaking fact is later retracted or undone, the plan is pending again. A
+/// plan whose date has passed with no restart stays visible. Retracted,
+/// replaced, excluded or undone plans are not live and never appear.
 pub(crate) struct PendingPlan<'a> {
     pub assertion: &'a Assertion,
     pub fact: &'a Fact,
@@ -323,38 +374,36 @@ pub(crate) fn pending_plans<'a>(
     state: &'a State,
     reg: &Registry,
 ) -> Vec<PendingPlan<'a>> {
-    let mut observed = Vec::new();
-    for assertion in &k.assertions {
-        if !state.graph.live.contains_key(&assertion.id) {
+    let mut status_by_item: BTreeMap<EntityId, Vec<StatusFact>> = BTreeMap::new();
+    for fact in state.facts.values() {
+        let Some((item, op, Some(status))) = item_status(fact) else { continue };
+        if op == ItemOp::Plan {
             continue;
         }
-        let AssertionBody::Event { fact, role: EventRole::Observed, when, .. } = &assertion.body else {
-            continue;
-        };
-        let Some(stored) = state.facts.get(fact) else { continue };
-        let Some((item, op)) = item_op(stored) else { continue };
-        let start = event_start(when.as_ref(), stored).unwrap_or_else(|| stored.at.date_naive());
-        observed.push((reg.canon(&item), op, start));
+        let (recorded_at, recorded_id) = status_recorded(k, fact, status);
+        let start = fact.when.as_ref().map(crate::state::start_of).unwrap_or_else(|| recorded_at.date_naive());
+        status_by_item.entry(reg.canon(&item)).or_default().push(StatusFact {
+            recorded_at,
+            recorded_id,
+            start,
+            status,
+        });
     }
 
     let mut plans = Vec::new();
     for assertion in &k.assertions {
         let Some(&confirmed) = state.graph.live.get(&assertion.id) else { continue };
-        let AssertionBody::Event { fact, role: EventRole::Planned, when, .. } = &assertion.body else {
+        let AssertionBody::Event { fact, role: EventRole::Planned, .. } = &assertion.body else {
             continue;
         };
         let Some(stored) = state.facts.get(fact) else { continue };
-        let Some((item, op)) = item_op(stored) else { continue };
+        let Some((item, _, target)) = item_status(stored) else { continue };
         let item = reg.canon(&item);
-        let plan_start = event_start(when.as_ref(), stored);
-        let recorded = stored.at.date_naive();
-        let overtaken = observed.iter().any(|(observed_item, observed_op, observed_start)| {
-            observed_item == &item
-                && fulfills(op, *observed_op)
-                && match plan_start {
-                    Some(start) => *observed_start >= start,
-                    None => *observed_start > recorded,
-                }
+        let recorded_day = stored.at.date_naive();
+        let overtaken = status_by_item.get(&item).into_iter().flatten().any(|status| {
+            recorded_after(status.recorded_at, &status.recorded_id, stored.at, &stored.id)
+                && status.start >= recorded_day
+                && overtakes(target, status.status)
         });
         if overtaken {
             continue;
