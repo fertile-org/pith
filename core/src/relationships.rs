@@ -965,6 +965,40 @@ fn relationship_excluded_from_graph(
         .is_some_and(|edge| edge.suppression.is_some())
 }
 
+/// Same belief-exclusion match applied when selecting liveness candidates.
+/// Relationship belief keys stay out of that candidate filter because graph
+/// projection applies them later with the inferred project.
+fn belief_excluded_as_candidate(
+    a: &Assertion,
+    replay: &DecisionReplay,
+    registry_exclusions: &[(Correction, BeliefExclusion)],
+    reg: Option<&Registry>,
+) -> bool {
+    replay
+        .belief_exclusions
+        .iter()
+        .filter(|scope| !matches!(scope.belief, BeliefKey::Relationship { .. }))
+        .any(|scope| scope.matches(&a.body, a.project.as_ref(), reg))
+        || registry_exclusions
+            .iter()
+            .any(|(_, scope)| scope.matches(&a.body, None, reg))
+}
+
+/// True when an active owner exclusion currently hides this assertion.
+/// Every belief type uses this one check so excluding a successor cannot
+/// revive its predecessor.
+fn excluded_by_active_owner_exclusion(
+    a: &Assertion,
+    replay: &DecisionReplay,
+    registry_exclusions: &[(Correction, BeliefExclusion)],
+    reg: Option<&Registry>,
+    state: Option<&State>,
+    inferred: Option<&BTreeMap<EntityId, EntityId>>,
+) -> bool {
+    belief_excluded_as_candidate(a, replay, registry_exclusions, reg)
+        || relationship_excluded_from_graph(a, replay, reg, state, inferred)
+}
+
 struct LivenessInput<'a> {
     retracted_facts: &'a BTreeSet<FactId>,
     reg: Option<&'a Registry>,
@@ -1007,12 +1041,9 @@ fn active_assertions_inner<'a, 'b>(
                 | AssertionBody::Preference { subject, .. } => reg.is_retracted(subject),
                 _ => false,
             })
-            || replay.belief_exclusions.iter()
-                .filter(|scope| !matches!(scope.belief, BeliefKey::Relationship { .. }))
-                .any(|scope| scope.matches(&a.body, a.project.as_ref(), reg))
             // Registry aliases have no project scope, so their exclusions
             // also cover scoped assertion aliases for the same identity.
-            || registry_exclusions.iter().any(|(_, scope)| scope.matches(&a.body, None, reg))
+            || belief_excluded_as_candidate(a, &replay, registry_exclusions, reg)
         {
             continue;
         }
@@ -1186,7 +1217,14 @@ fn active_assertions_inner<'a, 'b>(
                     replay.actions.get(&a.id),
                     Some(DecisionAction::Forget | DecisionAction::Reject)
                 )
-                && relationship_excluded_from_graph(a, &replay, reg, state, inferred)
+                && excluded_by_active_owner_exclusion(
+                    a,
+                    &replay,
+                    registry_exclusions,
+                    reg,
+                    state,
+                    inferred,
+                )
                 && source_ok(a)
         })
         .collect();

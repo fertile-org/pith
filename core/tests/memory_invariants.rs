@@ -18,8 +18,8 @@ use pith_core::kb::Kb;
 use pith_core::memory;
 use pith_core::questions;
 use pith_core::records::{
-    Correction, CorrectionOp, CorrectionSource, Fact, FactBody, FiledLine, ItemOp, Outcome, Record,
-    Status, When,
+    Correction, CorrectionOp, CorrectionSource, Fact, FactBody, FiledLine, ItemOp, ItemStatus,
+    Outcome, Record, Status, When,
 };
 use pith_core::relationships;
 use pith_core::store;
@@ -2200,11 +2200,316 @@ fn unrelated_replace_does_not_source_alias() {
     );
 }
 
+#[derive(Clone, Copy)]
+enum ReplacedKind {
+    Link,
+    Alias,
+    Subtype,
+    Preference,
+}
+
+struct ReplacedBelief {
+    _dir: tempfile::TempDir,
+    kb: Kb,
+    topup: EntityId,
+    subject: EntityId,
+    predecessor: AssertionId,
+    successor: AssertionId,
+    successor_batch: BatchId,
+    predecessor_value: &'static str,
+    successor_value: &'static str,
+    kind: ReplacedKind,
+}
+
+fn seed_replaced_belief(kind: ReplacedKind) -> ReplacedBelief {
+    let at = common::t0();
+    match kind {
+        ReplacedKind::Link => {
+            let (dir, kb, topup, child, _parent, _fact, link) = seed_supported_link();
+            let board = item_id("board");
+            let create = new_batch_id();
+            store::append_batch(
+                &kb,
+                &create,
+                &[],
+                &[EntityRecord {
+                    batch: create.clone(),
+                    op: EntityOp::Create {
+                        id: board.clone(),
+                        kind: EntityKind::Item,
+                        name: "Board".into(),
+                    },
+                    status: Status::Confirmed,
+                    at: at + common::secs(4),
+                }],
+                &[],
+                at + common::secs(4),
+            )
+            .unwrap();
+            let mut successor = owner(
+                &kb,
+                AssertionBody::PartOf {
+                    from: child.clone(),
+                    to: board,
+                },
+                Some(topup.clone()),
+            );
+            successor.replaces = vec![link.id.clone()];
+            let successor_batch = successor.batch.clone();
+            feedback::save_assertion(&kb, &successor).unwrap();
+            ReplacedBelief {
+                _dir: dir,
+                kb,
+                topup,
+                subject: child,
+                predecessor: link.id,
+                successor: successor.id,
+                successor_batch,
+                predecessor_value: "voucher",
+                successor_value: "board",
+                kind,
+            }
+        }
+        ReplacedKind::Alias | ReplacedKind::Subtype | ReplacedKind::Preference => {
+            let (dir, kb, topup, child, _parent) = seed_graph_kb();
+            let (predecessor_body, successor_body, predecessor_value, successor_value, subject) =
+                match kind {
+                    ReplacedKind::Alias => (
+                        AssertionBody::Alias {
+                            subject: child.clone(),
+                            value: "tile".into(),
+                        },
+                        AssertionBody::Alias {
+                            subject: child.clone(),
+                            value: "board".into(),
+                        },
+                        "tile",
+                        "board",
+                        child.clone(),
+                    ),
+                    ReplacedKind::Subtype => (
+                        AssertionBody::Subtype {
+                            subject: child.clone(),
+                            value: "frontend".into(),
+                        },
+                        AssertionBody::Subtype {
+                            subject: child.clone(),
+                            value: "widget".into(),
+                        },
+                        "frontend",
+                        "widget",
+                        child.clone(),
+                    ),
+                    ReplacedKind::Preference => (
+                        AssertionBody::Preference {
+                            subject: EntityId::new("person/me"),
+                            value: "compact lists".into(),
+                        },
+                        AssertionBody::Preference {
+                            subject: EntityId::new("person/me"),
+                            value: "dense lists".into(),
+                        },
+                        "compact lists",
+                        "dense lists",
+                        EntityId::new("person/me"),
+                    ),
+                    ReplacedKind::Link => unreachable!(),
+                };
+            let predecessor = owner(&kb, predecessor_body, Some(topup.clone()));
+            feedback::save_assertion(&kb, &predecessor).unwrap();
+            let mut successor = owner(&kb, successor_body, Some(topup.clone()));
+            successor.replaces = vec![predecessor.id.clone()];
+            let successor_batch = successor.batch.clone();
+            feedback::save_assertion(&kb, &successor).unwrap();
+            ReplacedBelief {
+                _dir: dir,
+                kb,
+                topup,
+                subject,
+                predecessor: predecessor.id,
+                successor: successor.id,
+                successor_batch,
+                predecessor_value,
+                successor_value,
+                kind,
+            }
+        }
+    }
+}
+
+fn belief_is_live(m: &memory::Memory, seed: &ReplacedBelief, id: &AssertionId) -> bool {
+    match seed.kind {
+        ReplacedKind::Link => m.st.graph.edges.contains_key(id),
+        _ => m
+            .memory_entries(&MemoryFilter::default())
+            .into_iter()
+            .find(|e| e.assertion.as_ref() == Some(id))
+            .is_some_and(|e| e.active),
+    }
+}
+
+fn alias_in_registry(m: &memory::Memory, seed: &ReplacedBelief, value: &str) -> bool {
+    m.reg
+        .scoped_aliases(Some(&seed.topup), &seed.subject)
+        .any(|alias| alias == value)
+}
+
+fn assert_replacement_liveness(
+    seed: &ReplacedBelief,
+    predecessor_live: bool,
+    successor_live: bool,
+    label: &str,
+) {
+    let m = memory::Memory::load(&seed.kb).unwrap();
+    assert_eq!(
+        belief_is_live(&m, seed, &seed.predecessor),
+        predecessor_live,
+        "{label}: predecessor liveness"
+    );
+    assert_eq!(
+        belief_is_live(&m, seed, &seed.successor),
+        successor_live,
+        "{label}: successor liveness"
+    );
+    if matches!(seed.kind, ReplacedKind::Alias) {
+        assert_eq!(
+            alias_in_registry(&m, seed, seed.predecessor_value),
+            predecessor_live,
+            "{label}: Registry predecessor alias"
+        );
+        assert_eq!(
+            alias_in_registry(&m, seed, seed.successor_value),
+            successor_live,
+            "{label}: Registry successor alias"
+        );
+    }
+}
+
 #[test]
 fn exclusion_does_not_revive_predecessor() {
-    let (_dir, kb, topup, child, _parent, _fact, link) = seed_supported_link();
     let at = common::t0();
-    let board = item_id("board");
+    for kind in [
+        ReplacedKind::Link,
+        ReplacedKind::Alias,
+        ReplacedKind::Subtype,
+        ReplacedKind::Preference,
+    ] {
+        for action in [
+            "exclude",
+            "forget",
+            "reject",
+            "undo_exclusion",
+            "undo_replacement",
+        ] {
+            let seed = seed_replaced_belief(kind);
+            assert_replacement_liveness(&seed, false, true, &format!("{action}: after replacement"));
+            match action {
+                "exclude" => {
+                    let m = memory::Memory::load(&seed.kb).unwrap();
+                    feedback::decide(
+                        &seed.kb,
+                        &DecisionRequest {
+                            expected_revision: m.decision_revision(),
+                            candidate_ids: vec![seed.successor.clone()],
+                            forget: vec![seed.successor.clone()],
+                            exclude: true,
+                            ..Default::default()
+                        },
+                        at + common::secs(5),
+                    )
+                    .unwrap();
+                    assert_replacement_liveness(
+                        &seed,
+                        false,
+                        false,
+                        "excluding the successor must not revive the predecessor",
+                    );
+                }
+                "forget" => {
+                    let m = memory::Memory::load(&seed.kb).unwrap();
+                    feedback::decide(
+                        &seed.kb,
+                        &DecisionRequest {
+                            expected_revision: m.decision_revision(),
+                            candidate_ids: vec![seed.successor.clone()],
+                            forget: vec![seed.successor.clone()],
+                            exclude: false,
+                            ..Default::default()
+                        },
+                        at + common::secs(5),
+                    )
+                    .unwrap();
+                    assert_replacement_liveness(
+                        &seed,
+                        true,
+                        false,
+                        "Forget without exclude restores the predecessor",
+                    );
+                }
+                "reject" => {
+                    let m = memory::Memory::load(&seed.kb).unwrap();
+                    feedback::decide(
+                        &seed.kb,
+                        &DecisionRequest {
+                            expected_revision: m.decision_revision(),
+                            candidate_ids: vec![seed.successor.clone()],
+                            reject: vec![seed.successor.clone()],
+                            ..Default::default()
+                        },
+                        at + common::secs(5),
+                    )
+                    .unwrap();
+                    assert_replacement_liveness(
+                        &seed,
+                        true,
+                        false,
+                        "reject restores the predecessor",
+                    );
+                }
+                "undo_exclusion" => {
+                    let m = memory::Memory::load(&seed.kb).unwrap();
+                    let forget = feedback::decide(
+                        &seed.kb,
+                        &DecisionRequest {
+                            expected_revision: m.decision_revision(),
+                            candidate_ids: vec![seed.successor.clone()],
+                            forget: vec![seed.successor.clone()],
+                            exclude: true,
+                            ..Default::default()
+                        },
+                        at + common::secs(5),
+                    )
+                    .unwrap();
+                    questions::undo_batch(&seed.kb, &forget, at + common::secs(6)).unwrap();
+                    assert_replacement_liveness(
+                        &seed,
+                        false,
+                        true,
+                        "undoing the exclusion restores the successor",
+                    );
+                }
+                "undo_replacement" => {
+                    questions::undo_batch(&seed.kb, &seed.successor_batch, at + common::secs(5))
+                        .unwrap();
+                    assert_replacement_liveness(
+                        &seed,
+                        true,
+                        false,
+                        "undo of the replacement restores the predecessor",
+                    );
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+}
+
+#[test]
+fn inferred_entity_last_change_ignores_later_unchanged_facts() {
+    let (_dir, kb) = common::setup();
+    format_two(&kb);
+    let at = common::t0();
+    let inferred = item_id("ranker");
     let create = new_batch_id();
     store::append_batch(
         &kb,
@@ -2213,167 +2518,81 @@ fn exclusion_does_not_revive_predecessor() {
         &[EntityRecord {
             batch: create.clone(),
             op: EntityOp::Create {
-                id: board.clone(),
+                id: inferred.clone(),
                 kind: EntityKind::Item,
-                name: "Board".into(),
+                name: "Ranker".into(),
             },
-            status: Status::Confirmed,
-            at: at + common::secs(4),
+            status: Status::Unconfirmed,
+            at,
         }],
         &[],
-        at + common::secs(4),
+        at,
     )
     .unwrap();
-    let mut successor = owner(
-        &kb,
-        AssertionBody::PartOf {
-            from: child.clone(),
-            to: board.clone(),
-        },
-        Some(topup.clone()),
-    );
-    successor.replaces = vec![link.id.clone()];
-    feedback::save_assertion(&kb, &successor).unwrap();
-    let m = memory::Memory::load(&kb).unwrap();
-    assert!(!m.st.graph.edges.contains_key(&link.id));
-    assert!(m.st.graph.edges.contains_key(&successor.id));
 
-    let forget = {
-        let m = memory::Memory::load(&kb).unwrap();
-        feedback::decide(
-            &kb,
-            &DecisionRequest {
-                expected_revision: m.decision_revision(),
-                candidate_ids: vec![successor.id.clone()],
-                forget: vec![successor.id.clone()],
-                exclude: true,
-                ..Default::default()
-            },
-            at + common::secs(5),
-        )
-        .unwrap()
+    let row = |kb: &Kb| {
+        memory::Memory::load(kb)
+            .unwrap()
+            .memory_entries(&MemoryFilter::default())
+            .into_iter()
+            .find(|e| e.key == format!("entity:{}", inferred.as_str()))
+            .expect("inferred Ranker")
     };
-    let m = memory::Memory::load(&kb).unwrap();
-    assert!(
-        !m.st.graph.edges.contains_key(&link.id),
-        "excluding the successor must not revive the predecessor"
-    );
-    assert!(!m.st.graph.edges.contains_key(&successor.id));
-    questions::undo_batch(&kb, &forget, at + common::secs(6)).unwrap();
-    let m = memory::Memory::load(&kb).unwrap();
-    assert!(
-        m.st.graph.edges.contains_key(&successor.id),
-        "undoing the exclusion restores the new link"
-    );
-    assert!(!m.st.graph.edges.contains_key(&link.id));
+    let view = |entry: &MemoryEntry| {
+        (
+            entry.belief.clone(),
+            entry.active,
+            entry.confirmed,
+            entry.project.clone(),
+            entry
+                .excerpts
+                .iter()
+                .map(|e| (e.quote.clone(), e.historical, e.fact.clone()))
+                .collect::<Vec<_>>(),
+        )
+    };
 
-    let m = memory::Memory::load(&kb).unwrap();
-    feedback::decide(
-        &kb,
-        &DecisionRequest {
-            expected_revision: m.decision_revision(),
-            candidate_ids: vec![successor.id.clone()],
-            forget: vec![successor.id.clone()],
-            exclude: false,
-            ..Default::default()
-        },
-        at + common::secs(7),
-    )
-    .unwrap();
-    let m = memory::Memory::load(&kb).unwrap();
-    assert!(
-        m.st.graph.edges.contains_key(&link.id),
-        "Forget without exclude restores the predecessor"
-    );
-
-    // Rebuild the replacement, then reject and undo the replacement itself.
-    let (_dir2, kb2, topup2, child2, _parent2, _fact2, link2) = seed_supported_link();
-    let board2 = item_id("board");
-    let create2 = new_batch_id();
-    store::append_batch(
-        &kb2,
-        &create2,
-        &[],
-        &[EntityRecord {
-            batch: create2.clone(),
-            op: EntityOp::Create {
-                id: board2.clone(),
-                kind: EntityKind::Item,
-                name: "Board".into(),
-            },
-            status: Status::Confirmed,
-            at: at + common::secs(4),
-        }],
-        &[],
-        at + common::secs(4),
-    )
-    .unwrap();
-    let mut successor2 = owner(
-        &kb2,
-        AssertionBody::PartOf {
-            from: child2.clone(),
-            to: board2,
-        },
-        Some(topup2.clone()),
-    );
-    successor2.replaces = vec![link2.id.clone()];
-    feedback::save_assertion(&kb2, &successor2).unwrap();
-    let m = memory::Memory::load(&kb2).unwrap();
-    feedback::decide(
-        &kb2,
-        &DecisionRequest {
-            expected_revision: m.decision_revision(),
-            candidate_ids: vec![successor2.id.clone()],
-            reject: vec![successor2.id.clone()],
-            ..Default::default()
-        },
-        at + common::secs(5),
-    )
-    .unwrap();
-    let m = memory::Memory::load(&kb2).unwrap();
-    assert!(
-        m.st.graph.edges.contains_key(&link2.id),
-        "reject restores the predecessor"
-    );
-
-    let (_dir3, kb3, topup3, child3, _parent3, _fact3, link3) = seed_supported_link();
-    let board3 = item_id("board");
-    let create3 = new_batch_id();
-    store::append_batch(
-        &kb3,
-        &create3,
-        &[],
-        &[EntityRecord {
-            batch: create3.clone(),
-            op: EntityOp::Create {
-                id: board3.clone(),
-                kind: EntityKind::Item,
-                name: "Board".into(),
-            },
-            status: Status::Confirmed,
-            at: at + common::secs(4),
-        }],
-        &[],
-        at + common::secs(4),
-    )
-    .unwrap();
-    let mut successor3 = owner(
-        &kb3,
-        AssertionBody::PartOf {
-            from: child3.clone(),
-            to: board3,
-        },
-        Some(topup3),
-    );
-    successor3.replaces = vec![link3.id.clone()];
-    let saved = successor3.batch.clone();
-    feedback::save_assertion(&kb3, &successor3).unwrap();
-    questions::undo_batch(&kb3, &saved, at + common::secs(5)).unwrap();
-    let m = memory::Memory::load(&kb3).unwrap();
-    assert!(
-        m.st.graph.edges.contains_key(&link3.id),
-        "undo of the replacement restores the predecessor"
-    );
+    let mut previous = None;
+    for i in 1..=6 {
+        let fact_at = at + common::secs(i);
+        let note = common::add(&kb, &format!("Ranker note {i}."), fact_at);
+        let batch = new_batch_id();
+        let mut item_fact = fact(&batch, &note);
+        item_fact.id = FactId::new(format!("f_ranker_{i}"));
+        item_fact.at = fact_at;
+        item_fact.body = FactBody::Item {
+            op: ItemOp::Status,
+            item: inferred.clone(),
+            to: None,
+            to_status: Some(ItemStatus::Blocked),
+            due: None,
+            project: None,
+            text: None,
+        };
+        store::append_batch(
+            &kb,
+            &batch,
+            &[Record::Fact(item_fact)],
+            &[],
+            &[filing(&batch, &note, Outcome::Filed)],
+            fact_at,
+        )
+        .unwrap();
+        let current = row(&kb);
+        if i >= 4 {
+            let (old_view, old_at) = previous.as_ref().expect("row after three facts");
+            assert_eq!(
+                &view(&current),
+                old_view,
+                "fact {i} must leave the inferred entity row unchanged"
+            );
+            assert_eq!(
+                current.at, *old_at,
+                "fact {i} left the inferred entity row identical and must not move last change"
+            );
+        }
+        previous = Some((view(&current), current.at));
+    }
 }
 
 fn thousand_batch_kb() -> (tempfile::TempDir, Kb) {

@@ -2171,8 +2171,11 @@ fn build_entries_with_changes(
             .any(|id| reg.canon(id) == e.id)).collect();
         let project = if e.kind == EntityKind::Project { Some(e.id.clone()) } else { item_project(st, &e.id, reg) };
         let key = format!("entity:{}", e.id.as_str());
-        let at = facts.iter().map(|f| f.at).chain(reg.created_at(&e.id))
-            .chain(registry_changed.get(&key).copied()).max();
+        let at = reg.created_at(&e.id)
+            .or_else(|| facts.iter().map(|f| f.at).min())
+            .into_iter()
+            .chain(registry_changed.get(&key).copied())
+            .max();
         let stamped = stamp(&key, at.unwrap_or_default());
         out.push(MemoryEntry {
             key,

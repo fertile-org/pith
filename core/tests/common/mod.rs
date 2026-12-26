@@ -16,6 +16,7 @@ use pith_core::llm::{JsonRequest, Model, ModelError};
 use pith_core::{state, store};
 use serde_json::Value;
 use std::path::Path;
+use std::process::Command;
 use tempfile::TempDir;
 
 pub fn t0() -> DateTime<FixedOffset> {
@@ -26,9 +27,21 @@ pub fn secs(s: i64) -> Duration {
     Duration::seconds(s)
 }
 
+fn disable_git_auto_maintenance(kb: &Kb) {
+    for (key, value) in [("gc.auto", "0"), ("maintenance.auto", "false")] {
+        let status = Command::new("git")
+            .args(["config", "--local", key, value])
+            .current_dir(&kb.root)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git config --local {key} {value} failed");
+    }
+}
+
 pub fn setup() -> (TempDir, Kb) {
     let dir = TempDir::new().unwrap();
     let kb = Kb::init(&dir.path().join("kb"), "Minh", &[]).unwrap();
+    disable_git_auto_maintenance(&kb);
     (dir, kb)
 }
 
