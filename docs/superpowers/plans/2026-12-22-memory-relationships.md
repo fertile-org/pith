@@ -256,26 +256,28 @@ Added 2026-12-26. Fourteen follow-up commits fixed reported quotes one at a time
 
 **Files** Create `core/src/evidence.rs` and `core/tests/memory_invariants.rs`. Modify `core/src/{lib,text,validate,extract,temporal,relationships,entities,state,feedback,questions,ask,memory}.rs`. Put new tests in the new file, not in `relationships.rs`.
 
-- [ ] **Matrix tests first.** Write table-driven tests for the five invariants and record which cells fail before changing production code.
+- [x] **Matrix tests first.** Write table-driven tests for the five invariants and record which cells fail before changing production code.
   - Clause and scope: separator (newline, `;`, `. `, `! `, `? `) × quote (clause only, full note) × fact type (item, decision, shipped, meeting, speaker) × format (1, 2) × clause order. Include abbreviations such as `Dr. Lan`. A format 2 event-gate rejection is a valid result only where the table says so.
   - Liveness: for each event sequence (retract source, replace source, exclude, reject, undo, undo of undo, merge, cross-project move, parent cycle, successor chain, unsupported successor), compare every consumer with the one liveness result. Shuffle the logs and require the same answer.
   - Excerpts and last change: after every batch in those sequences, compare each row with the row before it. Require `at` to move when the row changed and to stay when an unrelated batch was added.
-- [ ] **Clause and scope.** `evidence.rs` owns splitting text into clauses, the projects each clause names, finding the one clause for a quote (or reporting that it is ambiguous), and the clauses that name a person. Validation and filing both call it.
+- [x] **Clause and scope.** `evidence.rs` owns splitting text into clauses, the projects each clause names, finding the one clause for a quote (or reporting that it is ambiguous), and the clauses that name a person. Validation and filing both call it.
   - Remove `clause_text_for_quote`, `clause_projects_for`, `local_project_evidence` and the three repeated split blocks in `gather`.
   - Ticket keys and `@mentions` use the clause containing them. Topic expansion does too, so an alias is offered only under projects named in that clause.
   - `is_event_clause` uses the shared hard and sentence boundaries, with one abbreviation list. It keeps its separate-plan rule, which is about time and not scope.
   - Keep the existing rule that a multi-note request drops an alias excluded by any project in the batch. It limits what is sent to the model. Validation still decides.
-- [ ] **Liveness.** One resolver in `relationships.rs` returns live assertions, confirmation, suppressed edges with the reason, conflicts and the decision replay. `State` holds the result, and every consumer reads it.
+- [x] **Liveness.** One resolver in `relationships.rs` returns live assertions, confirmation, suppressed edges with the reason, conflicts and the decision replay. `State` holds the result, and every consumer reads it.
   - `Graph::at` becomes a projection of that result. Remove the second copy of its scope and exclusion checks.
   - One function derives item projects from effective facts. `State` and the Registry phase both use it, replacing `inferred_item_projects`. Registry is built before State, so it may call the resolver itself, but its answer must equal the final one.
   - Dependencies on an excluded, cross-project, retracted-endpoint or cycle-quarantined edge are inactive. Repeat cycle detection until no more edges are suppressed.
   - A supported confirmed successor replaces its predecessors through the whole `replaces` chain. Losing support restores the predecessor. Exclusion, scope or cycle suppression does not, so an owner exclusion never revives an older belief.
   - Support and replacement depend on each other. Let `support(live)` be the supported set when `live` decides what is replaced. Start with `lower = {}`, then repeat `upper = support(lower)` and `lower = support(upper)` until `lower` is stable. Use `lower` for what is live and `upper` for what is replaced. Undecided loops stay inactive, and input order cannot matter.
-- [ ] **Excerpts and last change.** One predicate decides whether a cited fact still supports a row. It is false when the fact is retracted, or when a Replace dropped an entity the row is about. Liveness, Memory and Questions all use it.
+- [x] **Excerpts and last change.** One predicate decides whether a cited fact still supports a row. It is false when the fact is retracted, or when a Replace dropped an entity the row is about. Liveness, Memory and Questions all use it.
   - One replay walks completed batches in order, builds the rows, and compares each with its previous version, ignoring `at`. Owner actions aimed at a row are the only other input.
   - Remove `merge_assertion_changes`, `fact_scope_changes`, `evidence_last_changes`, `displayed_item_project`, `displayed_edge_scope` and the replay half of `registry_last_changes`.
   - Cost: time `entries` on a synthetic KB with 1,000 batches before and after. If the new version takes more than twice as long, stop and report the numbers. Do not add a cache without a decision.
-- [ ] **Gates.** Run the full `pith-core` and `pith` tests, `npm --prefix app test`, `npm --prefix app run check` and `cargo check` for the Tauri crate. Existing expectations stay. If one contradicts an invariant, stop and report it instead of editing the test. Commit each step separately.
+- [x] **Gates.** Run the full `pith-core` and `pith` tests, `npm --prefix app test`, `npm --prefix app run check` and `cargo check` for the Tauri crate. Existing expectations stay. If one contradicts an invariant, stop and report it instead of editing the test. Commit each step separately.
+
+**Result, 2026-12-26** Implemented in `deae3fa` through `c6e4821`. Two review rounds found regressions, fixed in `88ebb25` and `c6e4821`. The final review found no remaining invariant violation. `pith-core` and `pith` tests passed three times in a row (464 passed, 6 ignored). The last-change replay stayed under the 2x limit on every synthetic shape timed: the worst was 168 ms against 105 ms, with 200 links and 40 replacements. The random replay check covers Graph, Memory and last change. Merges, Questions and Ask are covered by the matrix tests only.
 
 **Stop rule** A new finding blocks 2.6 only if it breaks one of the five invariants on a current client. Fix it in the shared code and add a table row, not a one-off test. Anything else goes to the backlog. The older-client guard, native Topup walkthrough and format 2 activation stay later gates.
 
