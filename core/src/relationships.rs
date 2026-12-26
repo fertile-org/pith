@@ -947,18 +947,32 @@ fn relationship_excluded_from_graph(
         || replay.belief_exclusions.iter().any(|scope| scope.matches(&a.body, project.as_ref(), Some(reg)))
 }
 
-fn active_assertions_inner<'a>(
+struct LivenessInput<'a> {
+    retracted_facts: &'a BTreeSet<FactId>,
+    reg: Option<&'a Registry>,
+    registry_exclusions: &'a [(Correction, BeliefExclusion)],
+    state: Option<&'a State>,
+    inferred: Option<&'a BTreeMap<EntityId, EntityId>>,
+    speakers: &'a BTreeMap<FactId, EntityId>,
+    suppressed: &'a BTreeSet<AssertionId>,
+    knowledge: Option<&'a Knowledge>,
+}
+
+fn active_assertions_inner<'a, 'b>(
     assertions: &'a [Assertion],
     day: NaiveDate,
-    retracted_facts: &BTreeSet<FactId>,
-    reg: Option<&Registry>,
-    registry_exclusions: &[(Correction, BeliefExclusion)],
-    state: Option<&State>,
-    inferred: Option<&BTreeMap<EntityId, EntityId>>,
-    speakers: &BTreeMap<FactId, EntityId>,
-    suppressed: &BTreeSet<AssertionId>,
-    knowledge: Option<&Knowledge>,
+    input: LivenessInput<'b>,
 ) -> (Vec<(&'a Assertion, bool)>, DecisionReplay) {
+    let LivenessInput {
+        retracted_facts,
+        reg,
+        registry_exclusions,
+        state,
+        inferred,
+        speakers,
+        suppressed,
+        knowledge,
+    } = input;
     let mut replay = decision_replay(assertions, day);
     let by_id: BTreeMap<&AssertionId, &Assertion> =
         assertions.iter().map(|a| (&a.id, a)).collect();
@@ -1212,8 +1226,18 @@ pub(crate) fn resolve<'a>(
     let mut suppressed = BTreeSet::new();
     loop {
         let (live, replay) = active_assertions_inner(
-            &k.assertions, day, &retracted, Some(reg), &exclusions, state,
-            Some(&inferred), &speakers, &suppressed, Some(k),
+            &k.assertions,
+            day,
+            LivenessInput {
+                retracted_facts: &retracted,
+                reg: Some(reg),
+                registry_exclusions: &exclusions,
+                state,
+                inferred: Some(&inferred),
+                speakers: &speakers,
+                suppressed: &suppressed,
+                knowledge: Some(k),
+            },
         );
         let mut graph = project_graph(k, reg, state, &live, &replay, Some(&inferred));
         let projected: BTreeSet<_> = graph.edges.keys().cloned().collect();
@@ -1360,7 +1384,19 @@ pub fn active_assertions(
     assertions: &[Assertion],
     day: NaiveDate,
 ) -> Vec<(&Assertion, bool)> {
-    active_assertions_inner(assertions, day, &BTreeSet::new(), None, &[], None, None, &BTreeMap::new(), &BTreeSet::new(), None).0
+    let retracted = BTreeSet::new();
+    let speakers = BTreeMap::new();
+    let suppressed = BTreeSet::new();
+    active_assertions_inner(assertions, day, LivenessInput {
+        retracted_facts: &retracted,
+        reg: None,
+        registry_exclusions: &[],
+        state: None,
+        inferred: None,
+        speakers: &speakers,
+        suppressed: &suppressed,
+        knowledge: None,
+    }).0
 }
 
 /// Exclusions from decisions still active on `day`. Withdrawn exclusions drop out.
@@ -1373,7 +1409,19 @@ pub fn unresolved_successors(
     assertions: &[Assertion],
     day: NaiveDate,
 ) -> Vec<BTreeSet<AssertionId>> {
-    active_assertions_inner(assertions, day, &BTreeSet::new(), None, &[], None, None, &BTreeMap::new(), &BTreeSet::new(), None).1.unresolved
+    let retracted = BTreeSet::new();
+    let speakers = BTreeMap::new();
+    let suppressed = BTreeSet::new();
+    active_assertions_inner(assertions, day, LivenessInput {
+        retracted_facts: &retracted,
+        reg: None,
+        registry_exclusions: &[],
+        state: None,
+        inferred: None,
+        speakers: &speakers,
+        suppressed: &suppressed,
+        knowledge: None,
+    }).1.unresolved
 }
 
 /// Synced decisions quarantined because of dependency cycles (and their dependents).

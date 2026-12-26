@@ -354,13 +354,11 @@ fn clause_and_scope_matrix() {
                                 other => failures
                                     .push(format!("{cell}: expected meeting, got {other:?}")),
                             },
-                            "speaker" => {
-                                if stored.speaker.as_ref() != Some(&person) {
-                                    failures.push(format!(
-                                        "{cell}: speaker Lan must resolve, got {:?}",
-                                        stored.speaker
-                                    ));
-                                }
+                            "speaker" if stored.speaker.as_ref() != Some(&person) => {
+                                failures.push(format!(
+                                    "{cell}: speaker Lan must resolve, got {:?}",
+                                    stored.speaker
+                                ));
                             }
                             _ => {}
                         }

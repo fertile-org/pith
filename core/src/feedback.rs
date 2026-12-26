@@ -1916,7 +1916,9 @@ fn knowledge_through(k: &Knowledge, completed: &BTreeSet<BatchId>) -> Knowledge 
     prefix
 }
 
-fn display_view(entry: &MemoryEntry) -> (String, String, bool, bool, Option<EntityId>, BTreeSet<(String, bool)>) {
+type DisplayView = (String, String, bool, bool, Option<EntityId>, BTreeSet<(String, bool)>);
+
+fn display_view(entry: &MemoryEntry) -> DisplayView {
     (
         entry.key.clone(),
         entry.belief.clone(),
@@ -1956,10 +1958,8 @@ fn replay_display_changes(k: &Knowledge, notes: &[Note]) -> BTreeMap<String, Dat
         let mut current = BTreeMap::new();
         for row in rows {
             let view = display_view(&row);
-            if previous.get(&row.key).is_some_and(|old| old != &view) || !previous.contains_key(&row.key) {
-                if previous.contains_key(&row.key) {
-                    changed.insert(row.key.clone(), at);
-                }
+            if previous.get(&row.key).is_some_and(|old| old != &view) {
+                changed.insert(row.key.clone(), at);
             }
             current.insert(row.key, view);
         }
