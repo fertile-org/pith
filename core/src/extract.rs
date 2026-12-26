@@ -272,6 +272,50 @@ fn remember(
         .or_insert(next);
 }
 
+/// One hop through confirmed, non-excluded links. Callers apply this before and
+/// after topic expansion so a child found only by topic still pulls its parent,
+/// without walking a second hop from that parent.
+fn expand_confirmed_neighbors(
+    k: &Knowledge,
+    reg: &Registry,
+    state: &State,
+    matched: &mut BTreeMap<EntityId, EntitySummary>,
+    batch_projects: &[EntityId],
+) {
+    let exclusions = crate::relationships::active_exclusions(
+        &k.assertions,
+        crate::relationships::projection_day(k),
+    );
+    let mut neighbors: Vec<EntityId> = Vec::new();
+    for edge in state.graph.edges.values().filter(|e| e.confirmed) {
+        if crate::relationships::is_excluded(
+            &exclusions, reg, edge.project.as_ref(), edge.kind, &edge.from, edge.to.as_ref(),
+        ) {
+            continue;
+        }
+        let from_hit = matched.contains_key(&edge.from);
+        let to_hit = edge.to.as_ref().is_some_and(|t| matched.contains_key(t));
+        if from_hit {
+            if let Some(to) = &edge.to {
+                neighbors.push(to.clone());
+            }
+        }
+        if to_hit {
+            neighbors.push(edge.from.clone());
+        }
+    }
+    neighbors.sort();
+    neighbors.dedup();
+    for id in neighbors.into_iter().take(EXTRA_ITEMS) {
+        if matched.contains_key(&id) {
+            continue;
+        }
+        if let Some(e) = reg.get(&id) {
+            remember(matched, e, reg, batch_projects);
+        }
+    }
+}
+
 /// Discovery only. Both the project and a separate topic must occur in one note.
 /// Endpoint exclusions scope relationships (`project, kind, from, to`) and are
 /// applied to relationship traversal, never to standalone entity retrieval.
@@ -410,41 +454,10 @@ pub fn gather(
     // before expanding through links; they never suppress unrelated retrieval of
     // an entity for which only one link to one parent was excluded.
     if k.scoped_identity {
-        let exclusions = crate::relationships::active_exclusions(
-            &k.assertions,
-            crate::relationships::projection_day(k),
-        );
-        let mut neighbors: Vec<EntityId> = Vec::new();
-        for edge in state.graph.edges.values().filter(|e| e.confirmed) {
-            if crate::relationships::is_excluded(
-                &exclusions, reg, edge.project.as_ref(), edge.kind, &edge.from, edge.to.as_ref(),
-            ) {
-                continue;
-            }
-            let from_hit = matched.contains_key(&edge.from);
-            let to_hit = edge.to.as_ref().is_some_and(|t| matched.contains_key(t));
-            if from_hit {
-                if let Some(to) = &edge.to {
-                    neighbors.push(to.clone());
-                }
-            }
-            if to_hit {
-                neighbors.push(edge.from.clone());
-            }
-        }
-        neighbors.sort();
-        neighbors.dedup();
-        for id in neighbors.into_iter().take(EXTRA_ITEMS) {
-            if matched.contains_key(&id) {
-                continue;
-            }
-            if let Some(e) = reg.get(&id) {
-                remember(&mut matched, e, reg, &batch_projects);
-            }
-        }
-
+        expand_confirmed_neighbors(k, reg, state, &mut matched, &batch_projects);
         if k.filed.len() > RECENT_NOTES {
             expand_topic_candidates(&notes, reg, state, &mut matched);
+            expand_confirmed_neighbors(k, reg, state, &mut matched, &batch_projects);
         }
     } else if k.filed.len() > RECENT_NOTES {
         expand_topic_candidates(&notes, reg, state, &mut matched);
