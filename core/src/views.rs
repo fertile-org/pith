@@ -209,7 +209,7 @@ fn render(state: &State, reg: &Registry, notes: &[Note], knowledge: &Knowledge) 
         plans_by_item.entry(plan.item.clone()).or_default().push(plan);
     }
     for plan in moved {
-        moved_by_item.entry(plan.item.clone()).or_default().push(plan);
+        moved_by_item.entry(plan.plan.item.clone()).or_default().push(plan);
     }
     for (id, s) in &items {
         let st = &state.items[id];
@@ -245,8 +245,9 @@ fn render(state: &State, reg: &Registry, notes: &[Note], knowledge: &Knowledge) 
         while fact_i < facts.len() || moved_i < moved.len() {
             let take_moved = match (facts.get(fact_i), moved.get(moved_i)) {
                 (Some(fact), Some(plan)) => {
-                    let plan_date = moved_plan_date(plan);
-                    (plan_date, plan.assertion.id.as_str()) < (cx.fact_date(fact), fact.id.as_str())
+                    let plan_date = crate::temporal::plan_date(&plan.plan)
+                        .unwrap_or_else(|| plan.plan.fact.at.date_naive());
+                    (plan_date, plan.plan.assertion.id.as_str()) < (cx.fact_date(fact), fact.id.as_str())
                 }
                 (None, Some(_)) => true,
                 _ => false,
@@ -366,18 +367,12 @@ fn render(state: &State, reg: &Registry, notes: &[Note], knowledge: &Knowledge) 
     files
 }
 
-fn moved_plan_date(plan: &crate::temporal::MovedPlan<'_>) -> NaiveDate {
-    match &plan.assertion.body {
-        AssertionBody::Event { when, .. } => when
-            .as_ref()
-            .or(plan.fact.when.as_ref())
-            .map(crate::state::start_of)
-            .unwrap_or_else(|| plan.fact.at.date_naive()),
-        _ => plan.fact.when.as_ref().map(crate::state::start_of).unwrap_or_else(|| plan.fact.at.date_naive()),
-    }
-}
-
-fn moved_history_line(cx: &Ctx<'_>, plan: &crate::temporal::MovedPlan<'_>, up: &str) -> String {
+fn plan_line(
+    cx: &Ctx<'_>,
+    plan: &crate::temporal::PendingPlan<'_>,
+    up: &str,
+    moved_to: Option<NaiveDate>,
+) -> String {
     let AssertionBody::Event { when, condition, .. } = &plan.assertion.body else {
         return String::new();
     };
@@ -397,8 +392,14 @@ fn moved_history_line(cx: &Ctx<'_>, plan: &crate::temporal::MovedPlan<'_>, up: &
     if !links.is_empty() {
         let _ = write!(line, " · {links}");
     }
-    let _ = write!(line, " · moved to {}", plan.moved_to);
+    if let Some(moved_to) = moved_to {
+        let _ = write!(line, " · moved to {moved_to}");
+    }
     line
+}
+
+fn moved_history_line(cx: &Ctx<'_>, plan: &crate::temporal::MovedPlan<'_>, up: &str) -> String {
+    plan_line(cx, &plan.plan, up, Some(plan.moved_to))
 }
 
 fn item_plans(out: &mut String, cx: &Ctx<'_>, plans: &[crate::temporal::PendingPlan<'_>]) {
@@ -407,26 +408,11 @@ fn item_plans(out: &mut String, cx: &Ctx<'_>, plans: &[crate::temporal::PendingP
     }
     let _ = write!(out, "\n## Plans\n\n");
     for plan in plans {
-        let AssertionBody::Event { when, condition, .. } = &plan.assertion.body else {
+        let line = plan_line(cx, plan, "../../", None);
+        if line.is_empty() {
             continue;
-        };
-        let date = when.as_ref().or(plan.fact.when.as_ref()).map(when_str)
-            .unwrap_or_else(|| "unknown effective time".into());
-        let quote = plan.assertion.sources.iter()
-            .find(|source| source.fact.as_ref() == Some(&plan.fact.id))
-            .map(|source| source.quote.as_str())
-            .unwrap_or(plan.fact.quote.as_str())
-            .replace('\n', " ");
-        let _ = write!(out, "- {date} · planned — \"{quote}\"");
-        if let Some(condition) = condition {
-            let _ = write!(out, " · condition: {condition}");
         }
-        out.push_str(mark(plan.confirmed));
-        let links = cx.links(std::slice::from_ref(&plan.fact.id), "../../");
-        if !links.is_empty() {
-            let _ = write!(out, " · {links}");
-        }
-        out.push('\n');
+        let _ = writeln!(out, "{line}");
     }
 }
 

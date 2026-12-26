@@ -400,10 +400,7 @@ pub(crate) struct PendingPlan<'a> {
 }
 
 pub(crate) struct MovedPlan<'a> {
-    pub assertion: &'a Assertion,
-    pub fact: &'a Fact,
-    pub item: EntityId,
-    pub confirmed: bool,
+    pub plan: PendingPlan<'a>,
     pub moved_to: NaiveDate,
 }
 
@@ -470,17 +467,7 @@ pub(crate) fn pending_plans<'a>(
     }
     let (plans, moved) = split_moved_plans(plans, state, reg, notes);
     let mut plans = plans;
-    plans.sort_by(|a, b| {
-        let a_start = match &a.assertion.body {
-            AssertionBody::Event { when, .. } => event_start(when.as_ref(), a.fact),
-            _ => None,
-        };
-        let b_start = match &b.assertion.body {
-            AssertionBody::Event { when, .. } => event_start(when.as_ref(), b.fact),
-            _ => None,
-        };
-        (a_start, &a.assertion.id).cmp(&(b_start, &b.assertion.id))
-    });
+    plans.sort_by(|a, b| (plan_date(a), &a.assertion.id).cmp(&(plan_date(b), &b.assertion.id)));
     (plans, moved)
 }
 
@@ -488,17 +475,7 @@ fn plan_target(plan: &PendingPlan<'_>) -> Option<ItemStatus> {
     item_status(plan.fact).and_then(|(_, _, status)| status)
 }
 
-fn status_key(status: ItemStatus) -> u8 {
-    match status {
-        ItemStatus::Open => 0,
-        ItemStatus::InProgress => 1,
-        ItemStatus::Blocked => 2,
-        ItemStatus::Done => 3,
-        ItemStatus::Dropped => 4,
-    }
-}
-
-fn plan_date(plan: &PendingPlan<'_>) -> Option<NaiveDate> {
+pub(crate) fn plan_date(plan: &PendingPlan<'_>) -> Option<NaiveDate> {
     match &plan.assertion.body {
         AssertionBody::Event { when, .. } => event_start(when.as_ref(), plan.fact),
         _ => plan.fact.when.as_ref().map(crate::state::start_of),
@@ -520,101 +497,55 @@ fn plan_project(
     project.map(|project| reg.canon(project))
 }
 
-struct PlanMove {
-    index: usize,
+struct PlanMove<'a> {
     at: DateTime<FixedOffset>,
-    note: NoteId,
+    note: &'a NoteId,
     date: Option<NaiveDate>,
-    device: Option<String>,
+    device: Option<&'a str>,
     confirmed: bool,
 }
 
-#[derive(Default)]
-struct MovePool {
-    newest: Option<usize>,
-    newest_diff_date: Option<usize>,
-    newest_diff_note: Option<usize>,
-    newest_diff_both: Option<usize>,
-    newest_diff_date_other_note: Option<usize>,
-    newest_diff_note_other_date: Option<usize>,
+/// A newer plan moves an older plan in the same group when every condition
+/// holds: it was recorded later, from a different note, both have dates and
+/// the dates differ, they share a known capture device or were recorded at
+/// least [`MOVED_PLAN_DEVICE_GAP`] apart, and a newer unconfirmed plan does
+/// not move an older confirmed one. An unknown device counts as a different
+/// device.
+fn moves(newer: &PlanMove<'_>, older: &PlanMove<'_>) -> bool {
+    if newer.at <= older.at {
+        return false;
+    }
+    if newer.note == older.note {
+        return false;
+    }
+    match (newer.date, older.date) {
+        (Some(newer_date), Some(older_date)) if newer_date != older_date => {}
+        _ => return false,
+    }
+    let same_device = match (&newer.device, &older.device) {
+        (Some(newer_device), Some(older_device)) => newer_device == older_device,
+        _ => false,
+    };
+    if !same_device && newer.at < older.at + MOVED_PLAN_DEVICE_GAP {
+        return false;
+    }
+    if older.confirmed && !newer.confirmed {
+        return false;
+    }
+    true
 }
 
-impl MovePool {
-    fn add_older(&mut self, group: &[PlanMove], index: usize) {
-        let plan = &group[index];
-        if plan.date.is_none() {
-            return;
-        }
-        let Some(newest) = self.newest else {
-            self.newest = Some(index);
-            return;
-        };
-        let head = &group[newest];
-        if self.newest_diff_date.is_none() && plan.date != head.date {
-            self.newest_diff_date = Some(index);
-        }
-        if self.newest_diff_note.is_none() && plan.note != head.note {
-            self.newest_diff_note = Some(index);
-        }
-        if self.newest_diff_both.is_none() && plan.date != head.date && plan.note != head.note {
-            self.newest_diff_both = Some(index);
-        }
-        if let Some(diff) = self.newest_diff_date {
-            if self.newest_diff_date_other_note.is_none()
-                && plan.date != head.date
-                && plan.note != group[diff].note
-            {
-                self.newest_diff_date_other_note = Some(index);
-            }
-        }
-        if let Some(diff) = self.newest_diff_note {
-            if self.newest_diff_note_other_date.is_none()
-                && plan.note != head.note
-                && plan.date != group[diff].date
-            {
-                self.newest_diff_note_other_date = Some(index);
+fn moved_by_scan(group: &[PlanMove<'_>]) -> Vec<Option<NaiveDate>> {
+    let mut moved = vec![None; group.len()];
+    for i in 0..group.len() {
+        for newer in group[i + 1..].iter().rev() {
+            if moves(newer, &group[i]) {
+                moved[i] = newer.date;
+                break;
             }
         }
     }
-
-    fn newest_mover(&self, group: &[PlanMove], older: &PlanMove) -> Option<usize> {
-        let newest = self.newest?;
-        let head = &group[newest];
-        let date = older.date?;
-        if head.date != Some(date) && head.note != older.note {
-            return Some(newest);
-        }
-        if head.date == Some(date) && head.note == older.note {
-            return self.newest_diff_both;
-        }
-        if head.date == Some(date) {
-            let diff = self.newest_diff_date?;
-            if group[diff].note != older.note {
-                return Some(diff);
-            }
-            return self.newest_diff_date_other_note;
-        }
-        let diff = self.newest_diff_note?;
-        if group[diff].date != Some(date) {
-            return Some(diff);
-        }
-        self.newest_diff_note_other_date
-    }
-}
-
-fn later_plan<'a>(group: &'a [PlanMove], left: Option<usize>, right: Option<usize>) -> Option<&'a PlanMove> {
-    match (left, right) {
-        (Some(left), Some(right)) => {
-            if (group[left].at, left) >= (group[right].at, right) {
-                Some(&group[left])
-            } else {
-                Some(&group[right])
-            }
-        }
-        (Some(left), None) => Some(&group[left]),
-        (None, Some(right)) => Some(&group[right]),
-        (None, None) => None,
-    }
+    moved
 }
 
 fn split_moved_plans<'a>(
@@ -624,80 +555,40 @@ fn split_moved_plans<'a>(
     notes: &[Note],
 ) -> (Vec<PendingPlan<'a>>, Vec<MovedPlan<'a>>) {
     let devices: HashMap<_, _> = notes.iter().map(|note| (&note.id, note.device.as_str())).collect();
-    let mut groups: BTreeMap<(EntityId, Option<EntityId>, u8), Vec<usize>> = BTreeMap::new();
+    let mut groups: Vec<(EntityId, Option<EntityId>, ItemStatus, Vec<usize>)> = Vec::new();
     for (index, plan) in plans.iter().enumerate() {
         let Some(target) = plan_target(plan) else { continue };
-        groups
-            .entry((plan.item.clone(), plan_project(plan, state, reg), status_key(target)))
-            .or_default()
-            .push(index);
+        let project = plan_project(plan, state, reg);
+        if let Some((_, _, _, indexes)) = groups.iter_mut().find(|(item, group_project, status, _)| {
+            item == &plan.item && group_project == &project && *status == target
+        }) {
+            indexes.push(index);
+        } else {
+            groups.push((plan.item.clone(), project, target, vec![index]));
+        }
     }
 
     let mut moved_to: Vec<Option<NaiveDate>> = vec![None; plans.len()];
-    for indexes in groups.values_mut() {
+    for (_, _, _, indexes) in &mut groups {
         indexes.sort_by(|left, right| {
             (plans[*left].fact.at, &plans[*left].fact.id)
                 .cmp(&(plans[*right].fact.at, &plans[*right].fact.id))
         });
-        let group: Vec<PlanMove> = indexes
+        let group: Vec<PlanMove<'_>> = indexes
             .iter()
             .map(|&index| {
                 let plan = &plans[index];
                 PlanMove {
-                    index,
                     at: plan.fact.at,
-                    note: plan.fact.note.clone(),
+                    note: &plan.fact.note,
                     date: plan_date(plan),
-                    device: devices.get(&plan.fact.note).map(|device| (*device).to_string()),
+                    device: devices.get(&plan.fact.note).copied(),
                     confirmed: plan.confirmed,
                 }
             })
             .collect();
-        let mut by_device: HashMap<String, (MovePool, MovePool)> = HashMap::new();
-        let mut old_all = MovePool::default();
-        let mut old_confirmed = MovePool::default();
-        let mut later = group.len();
-        let mut far = group.len();
-        for i in (0..group.len()).rev() {
-            let older = &group[i];
-            while later > i + 1 && group[later - 1].at > older.at {
-                later -= 1;
-                if let Some(device) = &group[later].device {
-                    let (all, confirmed) = by_device.entry(device.clone()).or_default();
-                    all.add_older(&group, later);
-                    if group[later].confirmed {
-                        confirmed.add_older(&group, later);
-                    }
-                }
-            }
-            let threshold = older.at + MOVED_PLAN_DEVICE_GAP;
-            while far > i + 1 && group[far - 1].at >= threshold {
-                far -= 1;
-                old_all.add_older(&group, far);
-                if group[far].confirmed {
-                    old_confirmed.add_older(&group, far);
-                }
-            }
-            if older.date.is_some() {
-                let same_device = older.device.as_ref().and_then(|device| by_device.get(device));
-                let device_mover = same_device.and_then(|(all, confirmed)| {
-                    if older.confirmed {
-                        confirmed.newest_mover(&group, older)
-                    } else {
-                        all.newest_mover(&group, older)
-                    }
-                });
-                let distant_mover = if older.confirmed {
-                    old_confirmed.newest_mover(&group, older)
-                } else {
-                    old_all.newest_mover(&group, older)
-                };
-                if let Some(mover) = later_plan(&group, device_mover, distant_mover) {
-                    if let Some(date) = mover.date {
-                        moved_to[older.index] = Some(date);
-                    }
-                }
-            }
+        for (index, date) in indexes.iter().zip(moved_by_scan(&group)) {
+            moved_to[*index] = date;
         }
     }
 
@@ -705,28 +596,15 @@ fn split_moved_plans<'a>(
     let mut moved = Vec::new();
     for (index, plan) in plans.into_iter().enumerate() {
         if let Some(date) = moved_to[index] {
-            moved.push(MovedPlan {
-                assertion: plan.assertion,
-                fact: plan.fact,
-                item: plan.item,
-                confirmed: plan.confirmed,
-                moved_to: date,
-            });
+            moved.push(MovedPlan { plan, moved_to: date });
         } else {
             pending.push(plan);
         }
     }
     moved.sort_by(|a, b| {
-        (plan_date_moved(a), &a.assertion.id).cmp(&(plan_date_moved(b), &b.assertion.id))
+        (plan_date(&a.plan), &a.plan.assertion.id).cmp(&(plan_date(&b.plan), &b.plan.assertion.id))
     });
     (pending, moved)
-}
-
-fn plan_date_moved(plan: &MovedPlan<'_>) -> Option<NaiveDate> {
-    match &plan.assertion.body {
-        AssertionBody::Event { when, .. } => event_start(when.as_ref(), plan.fact),
-        _ => plan.fact.when.as_ref().map(crate::state::start_of),
-    }
 }
 
 fn range_connector(prefix: &str, between: &str) -> bool {
