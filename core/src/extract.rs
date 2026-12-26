@@ -272,16 +272,23 @@ fn remember(
         .or_insert(next);
 }
 
-/// One hop through confirmed, non-excluded links. Callers apply this before and
-/// after topic expansion so a child found only by topic still pulls its parent,
-/// without walking a second hop from that parent.
+/// One hop through confirmed, non-excluded links, starting only from `starts`.
+/// The first pass starts from the current match set. The second pass starts
+/// only from entities that topic expansion added, so a name-matched child can
+/// pull its parent without that parent then pulling every sibling. Already
+/// matched ids are skipped before the shared `EXTRA_ITEMS` budget is applied.
 fn expand_confirmed_neighbors(
     k: &Knowledge,
     reg: &Registry,
     state: &State,
     matched: &mut BTreeMap<EntityId, EntitySummary>,
     batch_projects: &[EntityId],
+    starts: &BTreeSet<EntityId>,
+    remaining: &mut usize,
 ) {
+    if *remaining == 0 {
+        return;
+    }
     let exclusions = crate::relationships::active_exclusions(
         &k.assertions,
         crate::relationships::projection_day(k),
@@ -293,8 +300,8 @@ fn expand_confirmed_neighbors(
         ) {
             continue;
         }
-        let from_hit = matched.contains_key(&edge.from);
-        let to_hit = edge.to.as_ref().is_some_and(|t| matched.contains_key(t));
+        let from_hit = starts.contains(&edge.from);
+        let to_hit = edge.to.as_ref().is_some_and(|t| starts.contains(t));
         if from_hit {
             if let Some(to) = &edge.to {
                 neighbors.push(to.clone());
@@ -306,12 +313,11 @@ fn expand_confirmed_neighbors(
     }
     neighbors.sort();
     neighbors.dedup();
-    for id in neighbors.into_iter().take(EXTRA_ITEMS) {
-        if matched.contains_key(&id) {
-            continue;
-        }
+    let extra: Vec<_> = neighbors.into_iter().filter(|id| !matched.contains_key(id)).take(*remaining).collect();
+    for id in extra {
         if let Some(e) = reg.get(&id) {
             remember(matched, e, reg, batch_projects);
+            *remaining -= 1;
         }
     }
 }
@@ -454,10 +460,14 @@ pub fn gather(
     // before expanding through links; they never suppress unrelated retrieval of
     // an entity for which only one link to one parent was excluded.
     if k.scoped_identity {
-        expand_confirmed_neighbors(k, reg, state, &mut matched, &batch_projects);
+        let mut remaining = EXTRA_ITEMS;
+        let starts: BTreeSet<_> = matched.keys().cloned().collect();
+        expand_confirmed_neighbors(k, reg, state, &mut matched, &batch_projects, &starts, &mut remaining);
         if k.filed.len() > RECENT_NOTES {
+            let before: BTreeSet<_> = matched.keys().cloned().collect();
             expand_topic_candidates(&notes, reg, state, &mut matched);
-            expand_confirmed_neighbors(k, reg, state, &mut matched, &batch_projects);
+            let added: BTreeSet<_> = matched.keys().filter(|id| !before.contains(*id)).cloned().collect();
+            expand_confirmed_neighbors(k, reg, state, &mut matched, &batch_projects, &added, &mut remaining);
         }
     } else if k.filed.len() > RECENT_NOTES {
         expand_topic_candidates(&notes, reg, state, &mut matched);
