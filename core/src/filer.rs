@@ -341,7 +341,7 @@ fn rebuild_locked(kb: &Kb) -> Result<()> {
     let k = store::load_with_notes(kb, &notes)?;
     let reg = Registry::from_knowledge(&k);
     let st = state::compute(&k, &notes, &reg);
-    views::write_all(kb, &st, &reg, &notes)?;
+    views::write_all_from(kb, &st, &reg, &notes, &k)?;
     index::rebuild(kb, &k, &notes, &st)
 }
 
@@ -367,7 +367,7 @@ fn after_filing_locked(kb: &Kb, before: &crate::memory::Memory, message: &str) -
 }
 
 fn write_views_and_commit(kb: &Kb, m: &crate::memory::Memory, message: &str) -> Result<CommitOutcome> {
-    views::write_all(kb, &m.st, &m.reg, &m.notes)?;
+    views::write_all_from(kb, &m.st, &m.reg, &m.notes, &m.k)?;
     Ok(git::commit(&kb.root, message).unwrap_or_else(|e| CommitOutcome::Skipped(format!("{e:#}"))))
 }
 

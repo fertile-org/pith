@@ -202,6 +202,10 @@ fn render(state: &State, reg: &Registry, notes: &[Note], knowledge: &Knowledge) 
 
     // Items.
     let items = item_page_slugs(state);
+    let mut plans_by_item: BTreeMap<EntityId, Vec<crate::temporal::PendingPlan<'_>>> = BTreeMap::new();
+    for plan in crate::temporal::pending_plans(knowledge, state, reg) {
+        plans_by_item.entry(plan.item.clone()).or_default().push(plan);
+    }
     for (id, s) in &items {
         let st = &state.items[id];
         let mut out = doc(&cx.name(id));
@@ -225,7 +229,7 @@ fn render(state: &State, reg: &Registry, notes: &[Note], knowledge: &Knowledge) 
         if let Some(subtype) = reg.subtype(st.project.as_ref(), id) {
             let _ = writeln!(out, "- Subtype: {subtype}");
         }
-        item_plans(&mut out, &cx, knowledge, id);
+        item_plans(&mut out, &cx, plans_by_item.get(id).map(Vec::as_slice).unwrap_or(&[]));
         item_relationships(&mut out, &cx, id, &items);
         out.push_str("\n## History\n\n");
         let mut facts: Vec<&Fact> = st.facts.iter().filter_map(|f| state.facts.get(f)).collect();
@@ -340,11 +344,7 @@ fn render(state: &State, reg: &Registry, notes: &[Note], knowledge: &Knowledge) 
     files
 }
 
-fn item_plans(out: &mut String, cx: &Ctx<'_>, knowledge: &Knowledge, id: &EntityId) {
-    let plans: Vec<_> = crate::temporal::pending_plans(knowledge, cx.state, cx.reg)
-        .into_iter()
-        .filter(|plan| &plan.item == id)
-        .collect();
+fn item_plans(out: &mut String, cx: &Ctx<'_>, plans: &[crate::temporal::PendingPlan<'_>]) {
     if plans.is_empty() {
         return;
     }
@@ -438,7 +438,19 @@ fn item_line(cx: &Ctx, id: &EntityId, st: &crate::state::ItemState, up: &str) ->
 pub fn write_all(kb: &Kb, state: &State, reg: &Registry, notes: &[Note]) -> Result<()> {
     crate::knowledge_format::check(&kb.root)?;
     let knowledge = store::load_with_notes(kb, notes)?;
-    let files = render(state, reg, notes, &knowledge);
+    write_all_from(kb, state, reg, notes, &knowledge)
+}
+
+/// Same as [`write_all`], using knowledge the caller already loaded.
+pub(crate) fn write_all_from(
+    kb: &Kb,
+    state: &State,
+    reg: &Registry,
+    notes: &[Note],
+    knowledge: &Knowledge,
+) -> Result<()> {
+    crate::knowledge_format::check(&kb.root)?;
+    let files = render(state, reg, notes, knowledge);
     for (rel, content) in &files {
         let path = kb.root.join(rel);
         if let Some(dir) = path.parent() {
