@@ -19,19 +19,7 @@ pub(crate) fn is_event_clause(quote: &str) -> bool {
     static SEPARATE_PLAN: LazyLock<Regex> = LazyLock::new(|| Regex::new(
         r"(?i)(?:[,;.!?]\s*|\s+(?:and|but|và|nhưng)\s+)(?:(?:we|they|I)\s+(?:will|plan|intend)\b|(?:will|plans?\s+to|intend\s+to|scheduled\s+to)\b|(?:(?:chúng tôi|chúng ta|mình|tôi)\s+)?(?:dự kiến|lên kế hoạch|sẽ)\b)"
     ).expect("event clause boundary"));
-    let hard_boundary = quote.split([';', '\n'])
-        .filter(|part| !part.trim().is_empty()).nth(1).is_some();
-    static SENTENCE_END: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"[.!?]["”’)]*\s+\S"#).expect("sentence boundary")
-    });
-    static ABBREVIATION: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)\b(?:mr|mrs|ms|dr|prof|st|e\.g|i\.e|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)$")
-            .expect("sentence abbreviation")
-    });
-    let sentence_boundary = SENTENCE_END.find_iter(quote).any(|end| {
-        !end.as_str().starts_with('.') || !ABBREVIATION.is_match(&quote[..end.start()])
-    });
-    !hard_boundary && !sentence_boundary && !SEPARATE_PLAN.is_match(quote)
+    crate::evidence::folded_clauses(quote).len() <= 1 && !SEPARATE_PLAN.is_match(quote)
 }
 
 fn future_or_conditional(quote: &str) -> (bool, bool) {

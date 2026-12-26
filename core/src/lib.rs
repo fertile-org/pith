@@ -4,6 +4,7 @@ pub mod ids;
 pub mod kb;
 mod knowledge_format;
 pub mod text;
+pub(crate) mod evidence;
 pub mod inbox;
 pub mod entities;
 pub mod records;

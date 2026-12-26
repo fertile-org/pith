@@ -11,7 +11,8 @@ use crate::prep::{prepare, Prepared};
 use crate::records::{DecisionOp, Fact, IdeaOp, IdeaStatus, ItemOp, ItemStatus, Outcome, When};
 use crate::state::{ItemState, State};
 use crate::store::Knowledge;
-use crate::text::{fold, folded_clauses};
+use crate::evidence;
+use crate::text::fold;
 use chrono::{FixedOffset, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -168,22 +169,8 @@ pub(crate) fn appears(hay: &str, needle: &str) -> bool {
     false
 }
 
-fn project_alias_in_scope<'a>(reg: &'a Registry, project: &'a crate::entities::Entity) -> impl Iterator<Item = &'a str> + 'a {
-    reg.aliases_in_scope(project, Some(&project.id)).map(String::as_str)
-        .chain(reg.scoped_aliases(None, &project.id))
-        .chain(reg.scoped_aliases(Some(&project.id), &project.id))
-        .filter(|alias| !reg.alias_excluded_in_scope(&project.id, alias, Some(&project.id)))
-}
-
 pub(crate) fn named_projects(reg: &Registry, text: &str) -> Vec<EntityId> {
-    reg.all()
-        .filter(|e| e.kind == EntityKind::Project)
-        .filter(|e| {
-            appears(text, &fold(&e.name))
-                || project_alias_in_scope(reg, e).any(|alias| appears(text, &fold(alias)))
-        })
-        .map(|e| e.id.clone())
-        .collect()
+    evidence::named_projects(reg, text)
 }
 
 fn scoped_alias_hit(reg: &Registry, entity: &crate::entities::Entity, text: &str, projects: &[EntityId]) -> bool {
@@ -303,37 +290,41 @@ fn expand_topic_candidates(
         if remaining == 0 {
             break;
         }
-        let q = fold(&p.note.text);
-        let projects: BTreeMap<_, _> = matched.values()
-            .filter(|e| e.kind == EntityKind::Project)
-            .filter_map(|e| {
-                let names: Vec<_> = std::iter::once(&e.name).chain(&e.aliases)
-                    .map(|name| fold(name)).collect();
-                names.iter().any(|name| appears(&q, name)).then_some((e.id.clone(), names))
-            })
-            .collect();
-        if projects.is_empty() {
-            continue;
-        }
-        let candidates = crate::memory::ranked_by(reg, remaining, |e| {
-            if e.kind != EntityKind::Item || matched.contains_key(&e.id) {
-                return None;
+        for clause in evidence::clauses_or_whole(&p.note.text) {
+            if remaining == 0 {
+                break;
             }
-            let project = state.items.get(&e.id)?.project.as_ref()?;
-            let names = projects.get(project)?;
-            let shared = |word: &str| {
-                word.chars().count() >= 3 && appears(&q, word)
-                    && !names.iter().any(|name| appears(name, word))
-            };
-            let title = fold(&e.name);
-            let topics = title.split(|c: char| !c.is_alphanumeric())
-                .filter(|word| shared(word) || word.strip_suffix('s').is_some_and(shared))
-                .collect::<BTreeSet<_>>();
-            (!topics.is_empty()).then_some(topics.len())
-        });
-        remaining -= candidates.len();
-        for e in candidates {
-            remember(matched, e, reg, &named_projects(reg, &q));
+            let projects: BTreeMap<_, _> = matched.values()
+                .filter(|e| e.kind == EntityKind::Project)
+                .filter_map(|e| {
+                    let names: Vec<_> = std::iter::once(&e.name).chain(&e.aliases)
+                        .map(|name| fold(name)).collect();
+                    names.iter().any(|name| appears(&clause, name)).then_some((e.id.clone(), names))
+                })
+                .collect();
+            if projects.is_empty() {
+                continue;
+            }
+            let candidates = crate::memory::ranked_by(reg, remaining, |e| {
+                if e.kind != EntityKind::Item || matched.contains_key(&e.id) {
+                    return None;
+                }
+                let project = state.items.get(&e.id)?.project.as_ref()?;
+                let names = projects.get(project)?;
+                let shared = |word: &str| {
+                    word.chars().count() >= 3 && appears(&clause, word)
+                        && !names.iter().any(|name| appears(name, word))
+                };
+                let title = fold(&e.name);
+                let topics = title.split(|c: char| !c.is_alphanumeric())
+                    .filter(|word| shared(word) || word.strip_suffix('s').is_some_and(shared))
+                    .collect::<BTreeSet<_>>();
+                (!topics.is_empty()).then_some(topics.len())
+            });
+            remaining -= candidates.len();
+            for e in candidates {
+                remember(matched, e, reg, &named_projects(reg, &clause));
+            }
         }
     }
 }
@@ -355,35 +346,21 @@ pub fn gather(
 
     let mut matched: BTreeMap<EntityId, EntitySummary> = BTreeMap::new();
     for p in &notes {
-        let clauses = {
-            let split = folded_clauses(&p.note.text);
-            if split.is_empty() { vec![fold(&p.note.text)] } else { split }
-        };
-        for clause in &clauses {
-            let projects = named_projects(reg, clause);
+        for clause in evidence::clauses_or_whole(&p.note.text) {
+            let projects = named_projects(reg, &clause);
             for e in reg.all() {
-                let hit = appears(clause, &fold(&e.name))
-                    || usable_aliases(reg, e, &projects).iter().any(|alias| appears(clause, &fold(alias)))
-                    || scoped_alias_hit(reg, e, clause, &projects);
+                let hit = appears(&clause, &fold(&e.name))
+                    || usable_aliases(reg, e, &projects).iter().any(|alias| appears(&clause, &fold(alias)))
+                    || scoped_alias_hit(reg, e, &clause, &projects);
                 if hit {
                     remember(&mut matched, e, reg, &projects);
                 }
             }
-        }
-    }
-    if k.scoped_identity {
-        // Scope learned aliases to projects named in the same clause.
-        for p in &notes {
-            let clauses = {
-                let split = folded_clauses(&p.note.text);
-                if split.is_empty() { vec![fold(&p.note.text)] } else { split }
-            };
-            for clause in &clauses {
-                let projects = named_projects(reg, clause);
+            if k.scoped_identity {
                 for e in reg.all() {
                     let aliases: BTreeSet<_> = projects.iter().map(Some).chain(std::iter::once(None))
                         .flat_map(|project| reg.scoped_aliases(project, &e.id))
-                        .filter(|alias| appears(clause, &fold(alias)))
+                        .filter(|alias| appears(&clause, &fold(alias)))
                         .filter(|alias| alias_usable(reg, e, alias, &projects))
                         .collect();
                     if !aliases.is_empty() {
@@ -401,21 +378,8 @@ pub fn gather(
     }
     let mut key_items: BTreeSet<EntityId> = BTreeSet::new();
     for p in &notes {
-        let clauses = {
-            let split = folded_clauses(&p.note.text);
-            if split.is_empty() { vec![fold(&p.note.text)] } else { split }
-        };
         for m in &p.mentions {
-            let mention_clauses: Vec<_> = clauses.iter()
-                .filter(|clause| appears(clause, &fold(m)))
-                .cloned()
-                .collect();
-            let scopes = if mention_clauses.is_empty() {
-                vec![fold(&p.note.text)]
-            } else {
-                mention_clauses
-            };
-            for clause in scopes {
+            for clause in evidence::clauses_containing(&p.note.text, m) {
                 let projects = named_projects(reg, &clause);
                 match resolve_mention(reg, m, &projects, &state.items) {
                     Resolution::Known(id) => {
@@ -434,11 +398,12 @@ pub fn gather(
                 }
             }
         }
-        let projects = named_projects(reg, &fold(&p.note.text));
         for key in &p.ticket_keys {
             let id = entity_id(EntityKind::Item, key);
             if let Some(e) = reg.get(&id) {
-                remember(&mut matched, e, reg, &projects);
+                for clause in evidence::clauses_containing(&p.note.text, key) {
+                    remember(&mut matched, e, reg, &named_projects(reg, &clause));
+                }
                 key_items.insert(e.id.clone());
             }
         }
