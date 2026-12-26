@@ -332,7 +332,6 @@ pub fn derive(k: &Knowledge, reg: &Registry, state: &State) -> Vec<Question> {
         let groups = feedback::open_link_groups(k, reg, state);
         if !groups.is_empty() {
             let rev = feedback::revision(k, reg);
-            let retracted = relationships::retracted_fact_ids(&k.records);
             for ((project, parent, source_key), members) in groups {
                 if members.is_empty() {
                     continue;
@@ -344,9 +343,12 @@ pub fn derive(k: &Knowledge, reg: &Registry, state: &State) -> Vec<Question> {
                         .filter(|fid| state.facts.contains_key(fid)).collect();
                     facts.sort();
                     facts.dedup();
+                    let about = relationships::assertion_subjects(a);
                     let excerpts = a.sources.iter().map(|s| SourceExcerpt {
                         note: s.note.clone(), quote: s.quote.clone(), fact: s.fact.clone(),
-                        historical: s.fact.as_ref().is_some_and(|fact| retracted.contains(fact)),
+                        historical: s.fact.as_ref().is_some_and(|fact| {
+                            !relationships::fact_still_supports(k, Some(state), Some(reg), fact, &about)
+                        }),
                     }).collect();
                     group_at = Some(group_at.map_or(a.at, |cur: DateTime<FixedOffset>| cur.max(a.at)));
                     candidates.push(LinkCandidateView {

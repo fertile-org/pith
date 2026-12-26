@@ -1403,12 +1403,20 @@ fn push_excerpt(out: &mut Vec<SourceExcerpt>, excerpt: SourceExcerpt) {
     }
 }
 
-fn assertion_excerpts(assertion: &Assertion, retracted: &BTreeSet<FactId>) -> Vec<SourceExcerpt> {
+fn assertion_excerpts(
+    k: &Knowledge,
+    st: &State,
+    reg: &Registry,
+    assertion: &Assertion,
+) -> Vec<SourceExcerpt> {
+    let about = crate::relationships::assertion_subjects(assertion);
     assertion.sources.iter().map(|source| SourceExcerpt {
         note: source.note.clone(),
         quote: source.quote.clone(),
         fact: source.fact.clone(),
-        historical: source.fact.as_ref().is_some_and(|fact| retracted.contains(fact)),
+        historical: source.fact.as_ref().is_some_and(|fact| {
+            !crate::relationships::fact_still_supports(k, Some(st), Some(reg), fact, &about)
+        }),
     }).collect()
 }
 
@@ -1494,7 +1502,6 @@ fn push_batch_provenance(
     reg: &Registry,
     subject: &EntityId,
     batch: &BatchId,
-    retracted: &BTreeSet<FactId>,
     provenance: &mut Vec<SourceExcerpt>,
 ) {
     let corrections: Vec<Correction> = k.records.iter().filter_map(|record| match record {
@@ -1510,14 +1517,22 @@ fn push_batch_provenance(
                 if let Some(historical) = historical_fact(k, fact, Some(&correction))
                     .filter(|fact| fact_involves(reg, fact, subject))
                 {
-                    push_excerpt(provenance, fact_excerpt_with(&historical, retracted.contains(&historical.id)));
+                    push_excerpt(provenance, fact_excerpt_with(
+                        &historical,
+                        !crate::relationships::fact_still_supports(k, Some(st), Some(reg), &historical.id, std::slice::from_ref(subject)),
+                    ));
                 }
             }
             CorrectionOp::Replace { fact, with, .. } => {
                 if let Some(mut historical) = original_fact(k, fact).cloned() {
                     historical.body = with.clone();
                     if fact_involves(reg, &historical, subject) {
-                        push_excerpt(provenance, fact_excerpt_with(&historical, retracted.contains(&historical.id)));
+                        push_excerpt(provenance, fact_excerpt_with(
+                            &historical,
+                            !crate::relationships::fact_still_supports(k, Some(st), Some(reg), fact, std::slice::from_ref(subject)),
+                        ));
+                    } else {
+                        push_excerpt(provenance, fact_excerpt_with(&historical, true));
                     }
                 }
             }
@@ -1529,7 +1544,10 @@ fn push_batch_provenance(
                     _ => None,
                 }) {
                     if source.body.entities().iter().chain(source.speaker.as_ref()).any(|id| id == from) {
-                        push_excerpt(provenance, fact_excerpt_with(&source, retracted.contains(&source.id)));
+                        push_excerpt(provenance, fact_excerpt_with(
+                            &source,
+                            !crate::relationships::fact_still_supports(k, Some(st), Some(reg), &source.id, std::slice::from_ref(subject)),
+                        ));
                     }
                 }
             }
@@ -1560,11 +1578,10 @@ fn alias_excerpts(
     subject: &EntityId,
     alias: &str,
     batch: Option<&BatchId>,
-    retracted: &BTreeSet<FactId>,
 ) -> Vec<SourceExcerpt> {
     let mut provenance = Vec::new();
     for source in alias_source_batches(k, reg, subject, alias, batch) {
-        push_batch_provenance(k, st, reg, subject, &source, retracted, &mut provenance);
+        push_batch_provenance(k, st, reg, subject, &source, &mut provenance);
     }
     let folded = fold(alias);
     let mut lexical = Vec::new();
@@ -1587,12 +1604,12 @@ fn alias_excerpts(
     provenance
 }
 
-fn exclusion_excerpts(k: &Knowledge, targets: &[AssertionId], retracted: &BTreeSet<FactId>) -> Vec<SourceExcerpt> {
+fn exclusion_excerpts(k: &Knowledge, st: &State, reg: &Registry, targets: &[AssertionId]) -> Vec<SourceExcerpt> {
     let by_id: BTreeMap<_, _> = k.assertions.iter().map(|a| (&a.id, a)).collect();
     let mut out = Vec::new();
     for id in targets {
         if let Some(assertion) = by_id.get(id) {
-            for excerpt in assertion_excerpts(assertion, retracted) {
+            for excerpt in assertion_excerpts(k, st, reg, assertion) {
                 push_excerpt(&mut out, excerpt);
             }
         }
@@ -1800,322 +1817,6 @@ fn knowledge_after_merge(k: &Knowledge, merge: &Correction) -> Knowledge {
     next
 }
 
-fn assertion_display(a: &Assertion, st: &State, reg: &Registry) -> (Vec<EntityId>, Option<EntityId>) {
-    let mut ends = match &a.body {
-        AssertionBody::PartOf { from, to }
-        | AssertionBody::RelatedTo { from, to }
-        | AssertionBody::DependsOn { from, to } => vec![reg.canon(from), reg.canon(to)],
-        AssertionBody::BlockedBy { from, to, .. } => {
-            let mut ids = vec![reg.canon(from)];
-            if let Some(to) = to {
-                ids.push(reg.canon(to));
-            }
-            ids
-        }
-        AssertionBody::Alias { subject, .. }
-        | AssertionBody::Subtype { subject, .. }
-        | AssertionBody::Preference { subject, .. } => vec![reg.canon(subject)],
-        _ => Vec::new(),
-    };
-    ends.sort();
-    let project = a.project.as_ref().map(|p| reg.canon(p)).or_else(|| {
-        edge_scope(a, reg, st).map(|scope| scope.0).or_else(|| {
-            let scopes: BTreeSet<_> = ends.iter().filter_map(|id| item_project(st, id, reg)).collect();
-            (scopes.len() == 1).then(|| scopes.into_iter().next().expect("one project"))
-        })
-    });
-    (ends, project)
-}
-
-fn merge_changes_assertion(k: &Knowledge, notes: &[Note], merge: &Correction, assertion: &Assertion) -> bool {
-    let prior = knowledge_before(k, merge);
-    let after = knowledge_after_merge(k, merge);
-    let (prior_reg, prior_st) = snapshot(&prior, notes);
-    let (after_reg, after_st) = snapshot(&after, notes);
-    assertion_display(assertion, &prior_st, &prior_reg) != assertion_display(assertion, &after_st, &after_reg)
-}
-
-fn merge_assertion_changes(
-    k: &Knowledge,
-    notes: &[Note],
-    _st: &State,
-    _reg: &Registry,
-) -> BTreeMap<AssertionId, DateTime<FixedOffset>> {
-    let by_id = owner_corrections(k);
-    let mut changed = BTreeMap::new();
-    walk_owner_actions(&by_id, |at, _trigger, correction| {
-        if !matches!(correction.op, CorrectionOp::MergeEntity { .. }) {
-            return;
-        }
-        for assertion in &k.assertions {
-            if merge_changes_assertion(k, notes, correction, assertion) {
-                changed.entry(assertion.id.clone()).or_insert(at);
-            }
-        }
-    });
-    changed
-}
-
-fn displayed_item_project(
-    assigned: &BTreeMap<EntityId, Option<EntityId>>,
-    latest: &BTreeMap<EntityId, Option<EntityId>>,
-    id: &EntityId,
-) -> Option<EntityId> {
-    assigned.get(id).cloned().flatten().or_else(|| latest.get(id).cloned().flatten())
-}
-
-fn displayed_edge_scope(
-    assertion: &Assertion,
-    assigned: &BTreeMap<EntityId, Option<EntityId>>,
-    latest: &BTreeMap<EntityId, Option<EntityId>>,
-    reg: &Registry,
-) -> Option<EntityId> {
-    if let Some(project) = assertion.project.as_ref() {
-        return Some(reg.canon(project));
-    }
-    let ends = match &assertion.body {
-        AssertionBody::PartOf { from, to }
-        | AssertionBody::RelatedTo { from, to }
-        | AssertionBody::DependsOn { from, to } => vec![reg.canon(from), reg.canon(to)],
-        AssertionBody::BlockedBy { from, to, .. } => {
-            let mut ids = vec![reg.canon(from)];
-            if let Some(to) = to { ids.push(reg.canon(to)); }
-            ids
-        }
-        _ => return None,
-    };
-    let scopes: BTreeSet<_> = ends.iter().filter_map(|id| displayed_item_project(assigned, latest, id)).collect();
-    (scopes.len() == 1).then(|| scopes.into_iter().next().expect("one project"))
-}
-
-fn registry_at_batches(k: &Knowledge, completed: &BTreeSet<BatchId>) -> Registry {
-    let mut prefix = k.clone();
-    prefix.entities.retain(|record| completed.contains(&record.batch));
-    prefix.records.retain(|record| match record {
-        Record::Fact(fact) => completed.contains(&fact.batch),
-        Record::Correction(correction) => completed.contains(&correction.batch),
-    });
-    prefix.assertions.retain(|assertion| completed.contains(&assertion.batch));
-    prefix.batch_ends.retain(|batch, _| completed.contains(batch));
-    prefix.filed.retain(|line| completed.contains(&line.batch));
-    Registry::from_knowledge(&prefix)
-}
-
-fn fact_scope_changes(
-    k: &Knowledge,
-    notes: &[Note],
-    _st: &State,
-    _reg: &Registry,
-) -> (BTreeMap<AssertionId, DateTime<FixedOffset>>, BTreeMap<String, DateTime<FixedOffset>>, BTreeMap<String, DateTime<FixedOffset>>) {
-    let mut assertions = BTreeMap::new();
-    let mut aliases = BTreeMap::new();
-    let mut entities = BTreeMap::new();
-    let captured: BTreeMap<_, _> = notes.iter().map(|n| (&n.id, n.captured_at)).collect();
-    let planned: BTreeSet<_> = k.assertions.iter().filter_map(|assertion| match &assertion.body {
-        AssertionBody::Event { fact, role: crate::assertions::EventRole::Planned, .. } => Some(fact.clone()),
-        _ => None,
-    }).collect();
-    let originals: BTreeMap<_, _> = k.records.iter().filter_map(|record| match record {
-        Record::Fact(fact) => Some((fact.id.clone(), fact.clone())),
-        _ => None,
-    }).collect();
-    let corrections: Vec<_> = k.records.iter().filter_map(|record| match record {
-        Record::Correction(correction) => Some(correction.clone()),
-        _ => None,
-    }).collect();
-    let record_batch = |record: &Record| match record {
-        Record::Fact(fact) => fact.batch.clone(),
-        Record::Correction(correction) => correction.batch.clone(),
-    };
-    let record_at = |record: &Record| match record {
-        Record::Fact(fact) => fact.at,
-        Record::Correction(correction) => correction.at,
-    };
-    let mut batch_times = k.batch_ends.clone();
-    for record in &k.records {
-        batch_times.entry(record_batch(record)).or_insert_with(|| record_at(record));
-    }
-    let mut batches: Vec<_> = batch_times.into_iter().map(|(batch, at)| (at, batch)).collect();
-    batches.sort_by(|a, b| (a.0, a.1.as_str()).cmp(&(b.0, b.1.as_str())));
-    let mut previous_item: BTreeMap<EntityId, Option<EntityId>> = BTreeMap::new();
-    let mut previous_edge: BTreeMap<AssertionId, Option<EntityId>> = BTreeMap::new();
-    let stamp = |at: DateTime<FixedOffset>,
-                     assigned: &BTreeMap<EntityId, Option<EntityId>>,
-                     latest: &BTreeMap<EntityId, Option<EntityId>>,
-                     previous_item: &mut BTreeMap<EntityId, Option<EntityId>>,
-                     previous_edge: &mut BTreeMap<AssertionId, Option<EntityId>>,
-                     aliases: &mut BTreeMap<String, DateTime<FixedOffset>>,
-                     assertions: &mut BTreeMap<AssertionId, DateTime<FixedOffset>>,
-                     entities: &mut BTreeMap<String, DateTime<FixedOffset>>,
-                     reg: &Registry| {
-        let mut ids: BTreeSet<_> = assigned.keys().cloned().collect();
-        ids.extend(latest.keys().cloned());
-        ids.extend(previous_item.keys().cloned());
-        for id in ids {
-            let displayed = displayed_item_project(assigned, latest, &id);
-            let before = previous_item.get(&id).cloned().flatten();
-            if before != displayed && (previous_item.contains_key(&id) || displayed.is_some()) {
-                entities.entry(format!("entity:{}", id.as_str()))
-                    .and_modify(|existing: &mut DateTime<FixedOffset>| *existing = (*existing).max(at))
-                    .or_insert(at);
-                if let Some(entity) = reg.get(&id) {
-                    for alias in &entity.aliases {
-                        aliases.entry(registry_alias_key(&id, alias))
-                            .and_modify(|existing: &mut DateTime<FixedOffset>| *existing = (*existing).max(at))
-                            .or_insert(at);
-                    }
-                }
-            }
-            previous_item.insert(id.clone(), displayed);
-            for assertion in &k.assertions {
-                if assertion.project.is_some() {
-                    continue;
-                }
-                let ends = match &assertion.body {
-                    AssertionBody::PartOf { from, to }
-                    | AssertionBody::RelatedTo { from, to }
-                    | AssertionBody::DependsOn { from, to } => vec![reg.canon(from), reg.canon(to)],
-                    AssertionBody::BlockedBy { from, to, .. } => {
-                        let mut ids = vec![reg.canon(from)];
-                        if let Some(to) = to { ids.push(reg.canon(to)); }
-                        ids
-                    }
-                    _ => continue,
-                };
-                if !ends.iter().any(|end| end == &id) {
-                    continue;
-                }
-                let scope = displayed_edge_scope(assertion, assigned, latest, reg);
-                let before = previous_edge.get(&assertion.id).cloned().flatten();
-                if before != scope && (previous_edge.contains_key(&assertion.id) || scope.is_some()) {
-                    assertions.entry(assertion.id.clone())
-                        .and_modify(|existing: &mut DateTime<FixedOffset>| *existing = (*existing).max(at))
-                        .or_insert(at);
-                }
-                previous_edge.insert(assertion.id.clone(), scope);
-            }
-        }
-    };
-    let mut completed = BTreeSet::new();
-    for (at, batch) in batches {
-        completed.insert(batch);
-        let prefix: Vec<_> = corrections.iter()
-            .filter(|correction| completed.contains(&correction.batch))
-            .cloned()
-            .collect();
-        let mut live: BTreeMap<_, _> = originals.iter()
-            .filter(|(_, fact)| completed.contains(&fact.batch))
-            .map(|(id, fact)| (id.clone(), fact.clone()))
-            .collect();
-        for correction in crate::records::effective_corrections(&prefix) {
-            match correction.op {
-                CorrectionOp::Retract { fact } => {
-                    live.remove(&fact);
-                }
-                CorrectionOp::Replace { fact, with, when } => {
-                    if let Some(current) = live.get_mut(&fact) {
-                        current.body = with;
-                        if when.is_some() {
-                            current.when = when;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        let mut ordered: Vec<_> = live.values().filter(|fact| {
-            matches!(fact.body, FactBody::Item { op, .. } if !matches!(op, crate::records::ItemOp::Plan))
-                && !planned.contains(&fact.id)
-        }).collect();
-        ordered.sort_by(|a, b| {
-            let a_cap = captured.get(&a.note).copied().unwrap_or(a.at);
-            let b_cap = captured.get(&b.note).copied().unwrap_or(b.at);
-            let a_date = a.when.as_ref().map(crate::state::start_of).unwrap_or_else(|| a_cap.date_naive());
-            let b_date = b.when.as_ref().map(crate::state::start_of).unwrap_or_else(|| b_cap.date_naive());
-            (a_date, a_cap, &a.id).cmp(&(b_date, b_cap, &b.id))
-        });
-        let hist = registry_at_batches(k, &completed);
-        let mut assigned: BTreeMap<EntityId, Option<EntityId>> = BTreeMap::new();
-        let mut latest: BTreeMap<EntityId, Option<EntityId>> = BTreeMap::new();
-        for fact in ordered {
-            let FactBody::Item { op, item, project, .. } = &fact.body else { continue };
-            let id = hist.canon(item);
-            latest.entry(id.clone()).or_insert(None);
-            if let Some(project) = project {
-                latest.insert(id.clone(), Some(hist.canon(project)));
-                let assignment = matches!(op, crate::records::ItemOp::Create | crate::records::ItemOp::Assign);
-                let original_project = originals.get(&fact.id).and_then(|original| match &original.body {
-                    FactBody::Item { project, .. } => project.as_ref(),
-                    _ => None,
-                });
-                if assignment || matches!(op, crate::records::ItemOp::LinkProject) || original_project != Some(project) {
-                    assigned.insert(id.clone(), Some(hist.canon(project)));
-                }
-            }
-        }
-        stamp(at, &assigned, &latest, &mut previous_item, &mut previous_edge, &mut aliases, &mut assertions, &mut entities, &hist);
-    }
-    (assertions, aliases, entities)
-}
-
-fn evidence_last_changes(k: &Knowledge) -> BTreeMap<AssertionId, DateTime<FixedOffset>> {
-    let corrections: Vec<_> = k.records.iter().filter_map(|record| match record {
-        Record::Correction(correction) => Some(correction.clone()),
-        _ => None,
-    }).collect();
-    let record_batch = |record: &Record| match record {
-        Record::Fact(fact) => fact.batch.clone(),
-        Record::Correction(correction) => correction.batch.clone(),
-    };
-    let record_at = |record: &Record| match record {
-        Record::Fact(fact) => fact.at,
-        Record::Correction(correction) => correction.at,
-    };
-    let mut batch_times = k.batch_ends.clone();
-    for record in &k.records {
-        batch_times.entry(record_batch(record)).or_insert_with(|| record_at(record));
-    }
-    for assertion in &k.assertions {
-        batch_times.entry(assertion.batch.clone()).or_insert(assertion.at);
-    }
-    let mut batches: Vec<_> = batch_times.into_iter().map(|(batch, at)| (at, batch)).collect();
-    batches.sort_by(|a, b| (a.0, a.1.as_str()).cmp(&(b.0, b.1.as_str())));
-    let mut previous: BTreeMap<AssertionId, BTreeSet<FactId>> = BTreeMap::new();
-    let mut changed = BTreeMap::new();
-    let mut completed = BTreeSet::new();
-    for (at, batch) in batches {
-        completed.insert(batch);
-        let prefix: Vec<_> = corrections.iter()
-            .filter(|correction| completed.contains(&correction.batch))
-            .cloned()
-            .collect();
-        let retracted: BTreeSet<_> = crate::records::effective_corrections(&prefix)
-            .into_iter()
-            .filter_map(|correction| match correction.op {
-                CorrectionOp::Retract { fact } => Some(fact),
-                _ => None,
-            })
-            .collect();
-        for assertion in &k.assertions {
-            if !completed.contains(&assertion.batch) {
-                continue;
-            }
-            let cited: BTreeSet<_> = assertion.sources.iter()
-                .filter_map(|source| source.fact.clone())
-                .filter(|fact| retracted.contains(fact))
-                .collect();
-            if previous.get(&assertion.id).is_some_and(|seen| seen != &cited)
-                || (previous.get(&assertion.id).is_none() && !cited.is_empty())
-            {
-                changed.entry(assertion.id.clone())
-                    .and_modify(|existing: &mut DateTime<FixedOffset>| *existing = (*existing).max(at))
-                    .or_insert(at);
-            }
-            previous.insert(assertion.id.clone(), cited);
-        }
-    }
-    changed
-}
 
 fn last_changes<'a>(k: &'a Knowledge, replay: &relationships::DecisionReplay) -> BTreeMap<&'a AssertionId, DateTime<FixedOffset>> {
     let by_id: BTreeMap<_, _> = k.assertions.iter().map(|a| (&a.id, a)).collect();
@@ -2150,7 +1851,7 @@ fn last_changes<'a>(k: &'a Knowledge, replay: &relationships::DecisionReplay) ->
     result
 }
 
-fn registry_last_changes(k: &Knowledge, notes: &[Note], reg: &Registry, st: &State) -> BTreeMap<String, DateTime<FixedOffset>> {
+fn registry_last_changes(k: &Knowledge, notes: &[Note], reg: &Registry) -> BTreeMap<String, DateTime<FixedOffset>> {
     let by_id = owner_corrections(k);
     let mut changed = BTreeMap::new();
     walk_owner_actions(&by_id, |at, _trigger, correction| {
@@ -2199,9 +1900,75 @@ fn registry_last_changes(k: &Knowledge, notes: &[Note], reg: &Registry, st: &Sta
             _ => {}
         }
     });
-    let (_, fact_aliases, _) = fact_scope_changes(k, notes, st, reg);
-    for (key, at) in fact_aliases {
-        changed.entry(key).and_modify(|existing| *existing = (*existing).max(at)).or_insert(at);
+    changed
+}
+
+fn knowledge_through(k: &Knowledge, completed: &BTreeSet<BatchId>) -> Knowledge {
+    let mut prefix = k.clone();
+    prefix.entities.retain(|record| completed.contains(&record.batch));
+    prefix.records.retain(|record| match record {
+        Record::Fact(fact) => completed.contains(&fact.batch),
+        Record::Correction(correction) => completed.contains(&correction.batch),
+    });
+    prefix.assertions.retain(|assertion| completed.contains(&assertion.batch));
+    prefix.batch_ends.retain(|batch, _| completed.contains(batch));
+    prefix.filed.retain(|line| completed.contains(&line.batch));
+    prefix
+}
+
+fn display_view(entry: &MemoryEntry) -> (String, String, bool, bool, Option<EntityId>, BTreeSet<(String, bool)>) {
+    (
+        entry.key.clone(),
+        entry.belief.clone(),
+        entry.active,
+        entry.confirmed,
+        entry.project.clone(),
+        entry.excerpts.iter().map(|e| (e.quote.clone(), e.historical)).collect(),
+    )
+}
+
+fn replay_display_changes(k: &Knowledge, notes: &[Note]) -> BTreeMap<String, DateTime<FixedOffset>> {
+    let record_batch = |record: &Record| match record {
+        Record::Fact(fact) => fact.batch.clone(),
+        Record::Correction(correction) => correction.batch.clone(),
+    };
+    let record_at = |record: &Record| match record {
+        Record::Fact(fact) => fact.at,
+        Record::Correction(correction) => correction.at,
+    };
+    let mut batch_times = k.batch_ends.clone();
+    for record in &k.records {
+        batch_times.entry(record_batch(record)).or_insert_with(|| record_at(record));
+    }
+    for assertion in &k.assertions {
+        batch_times.entry(assertion.batch.clone()).or_insert(assertion.at);
+    }
+    let mut batches: Vec<_> = batch_times.into_iter().map(|(batch, at)| (at, batch)).collect();
+    batches.sort_by(|a, b| (a.0, a.1.as_str()).cmp(&(b.0, b.1.as_str())));
+    let mut completed = BTreeSet::new();
+    let mut previous: BTreeMap<String, _> = BTreeMap::new();
+    let mut changed = BTreeMap::new();
+    for (at, batch) in batches {
+        completed.insert(batch);
+        let prefix = knowledge_through(k, &completed);
+        let (reg, st) = snapshot(&prefix, notes);
+        let rows = build_entries_with_changes(&prefix, notes, &reg, &st, None);
+        let mut current = BTreeMap::new();
+        for row in rows {
+            let view = display_view(&row);
+            if previous.get(&row.key).is_some_and(|old| old != &view) || !previous.contains_key(&row.key) {
+                if previous.contains_key(&row.key) {
+                    changed.insert(row.key.clone(), at);
+                }
+            }
+            current.insert(row.key, view);
+        }
+        for key in previous.keys() {
+            if !current.contains_key(key) {
+                changed.insert(key.clone(), at);
+            }
+        }
+        previous = current;
     }
     changed
 }
@@ -2226,15 +1993,25 @@ fn registry_alias_key(id: &EntityId, value: &str) -> String {
 }
 
 fn build_entries(k: &Knowledge, notes: &[Note], reg: &Registry, st: &State) -> Vec<MemoryEntry> {
+    let displayed = replay_display_changes(k, notes);
+    build_entries_with_changes(k, notes, reg, st, Some(&displayed))
+}
+
+fn build_entries_with_changes(
+    k: &Knowledge,
+    notes: &[Note],
+    reg: &Registry,
+    st: &State,
+    displayed: Option<&BTreeMap<String, DateTime<FixedOffset>>>,
+) -> Vec<MemoryEntry> {
     let day = projection_day(k);
     let active = st.graph.supported.clone();
     let replay = decision_replay(&k.assertions, day);
     let changed = last_changes(k, &replay);
-    let merged = merge_assertion_changes(k, notes, st, reg);
-    let (fact_changed, _, entity_changed) = fact_scope_changes(k, notes, st, reg);
-    let evidence_changed = evidence_last_changes(k);
-    let retracted = crate::relationships::retracted_fact_ids(&k.records);
-    let registry_changed = registry_last_changes(k, notes, reg, st);
+    let registry_changed = registry_last_changes(k, notes, reg);
+    let stamp = |key: &str, base: DateTime<FixedOffset>| {
+        displayed.and_then(|map| map.get(key).copied()).unwrap_or(base).max(base)
+    };
     let mut out = Vec::new();
 
     for a in &k.assertions {
@@ -2270,12 +2047,11 @@ fn build_entries(k: &Knowledge, notes: &[Note], reg: &Registry, st: &State) -> V
             },
             origin: Some(a.origin),
             basis: Some(proposal_basis(a).to_string()),
-            excerpts: assertion_excerpts(a, &retracted),
-            at: a.at
-                .max(changed.get(&a.id).copied().unwrap_or(a.at))
-                .max(merged.get(&a.id).copied().unwrap_or(a.at))
-                .max(fact_changed.get(&a.id).copied().unwrap_or(a.at))
-                .max(evidence_changed.get(&a.id).copied().unwrap_or(a.at)),
+            excerpts: assertion_excerpts(k, st, reg, a),
+            at: stamp(
+                &format!("assertion:{}", a.id.as_str()),
+                a.at.max(changed.get(&a.id).copied().unwrap_or(a.at)),
+            ),
             affected,
             offer_exclusion,
         });
@@ -2314,10 +2090,13 @@ fn build_entries(k: &Knowledge, notes: &[Note], reg: &Registry, st: &State) -> V
             active: governs,
             origin: Some(AssertionOrigin::Owner),
             basis: Some("owner".into()),
-            excerpts: exclusion_excerpts(k, targets, &retracted),
-            at: a.at
-                .max(changed.get(&a.id).copied().unwrap_or(a.at))
-                .max(registry_changed.get(&format!("exclusion:{}", a.id)).copied().unwrap_or(a.at)),
+            excerpts: exclusion_excerpts(k, st, reg, targets),
+            at: stamp(
+                &format!("exclusion:{}", a.id),
+                a.at
+                    .max(changed.get(&a.id).copied().unwrap_or(a.at))
+                    .max(registry_changed.get(&format!("exclusion:{}", a.id)).copied().unwrap_or(a.at)),
+            ),
             affected,
             offer_exclusion: false,
         });
@@ -2328,7 +2107,7 @@ fn build_entries(k: &Knowledge, notes: &[Note], reg: &Registry, st: &State) -> V
         let excerpts = match &scope.belief {
             BeliefKey::Alias { subject, value } => {
                 let batch = reg.alias_history(subject, value).map(|(batch, _)| batch);
-                alias_excerpts(k, st, reg, subject, value, batch, &retracted)
+                alias_excerpts(k, st, reg, subject, value, batch)
             }
             _ => vec![],
         };
@@ -2342,7 +2121,10 @@ fn build_entries(k: &Knowledge, notes: &[Note], reg: &Registry, st: &State) -> V
             project: None,
             confirmed: true, active: true, origin: Some(AssertionOrigin::Owner),
             basis: Some("owner".into()), excerpts,
-            at: correction.at.max(registry_changed.get(&format!("exclusion:{}", correction.id)).copied().unwrap_or(correction.at)),
+            at: stamp(
+                &format!("exclusion:{}", correction.id),
+                correction.at.max(registry_changed.get(&format!("exclusion:{}", correction.id)).copied().unwrap_or(correction.at)),
+            ),
             affected, offer_exclusion: false,
         });
     }
@@ -2355,6 +2137,7 @@ fn build_entries(k: &Knowledge, notes: &[Note], reg: &Registry, st: &State) -> V
             let key = registry_alias_key(&e.id, value);
             let at = source.map(|(_, at)| *at).into_iter().chain(registry_changed.get(&key).copied()).max();
             let batch = source.map(|(batch, _)| batch.clone());
+            let stamped = stamp(&key, at.unwrap_or_default());
             out.push(MemoryEntry {
                 key, assertion: None,
                 batch: batch.clone(), kind: "alias".into(),
@@ -2363,8 +2146,8 @@ fn build_entries(k: &Knowledge, notes: &[Note], reg: &Registry, st: &State) -> V
                 project: if e.kind == EntityKind::Project { Some(e.id.clone()) } else { item_project(st, &e.id, reg) },
                 confirmed: true, active: true, origin: Some(AssertionOrigin::Owner),
                 basis: Some("registry".into()),
-                excerpts: alias_excerpts(k, st, reg, &e.id, value, batch.as_ref(), &retracted),
-                at: at.unwrap_or_default(),
+                excerpts: alias_excerpts(k, st, reg, &e.id, value, batch.as_ref()),
+                at: stamped,
                 affected: vec![e.id.clone()], offer_exclusion: true,
             });
         }
@@ -2378,8 +2161,8 @@ fn build_entries(k: &Knowledge, notes: &[Note], reg: &Registry, st: &State) -> V
         let project = if e.kind == EntityKind::Project { Some(e.id.clone()) } else { item_project(st, &e.id, reg) };
         let key = format!("entity:{}", e.id.as_str());
         let at = facts.iter().map(|f| f.at).chain(reg.created_at(&e.id))
-            .chain(registry_changed.get(&key).copied())
-            .chain(entity_changed.get(&key).copied()).max();
+            .chain(registry_changed.get(&key).copied()).max();
+        let stamped = stamp(&key, at.unwrap_or_default());
         out.push(MemoryEntry {
             key,
             assertion: None,
@@ -2393,9 +2176,10 @@ fn build_entries(k: &Knowledge, notes: &[Note], reg: &Registry, st: &State) -> V
             origin: None,
             basis: Some("inference".into()),
             excerpts: facts.iter().take(3).map(|f| SourceExcerpt {
-                note: f.note.clone(), quote: f.quote.clone(), fact: Some(f.id.clone()), historical: false,
+                note: f.note.clone(), quote: f.quote.clone(), fact: Some(f.id.clone()),
+                historical: !crate::relationships::fact_still_supports(k, Some(st), Some(reg), &f.id, std::slice::from_ref(&e.id)),
             }).collect(),
-            at: at.unwrap_or_default(),
+            at: stamped,
             affected: vec![e.id.clone()],
             offer_exclusion: false,
         });

@@ -235,6 +235,86 @@ pub(crate) fn retracted_fact_ids(records: &[Record]) -> BTreeSet<FactId> {
         .collect()
 }
 
+/// Entities a memory row is about, used to judge whether a cited fact still supports it.
+pub(crate) fn assertion_subjects(a: &Assertion) -> Vec<EntityId> {
+    match &a.body {
+        AssertionBody::Alias { subject, .. }
+        | AssertionBody::Subtype { subject, .. }
+        | AssertionBody::Preference { subject, .. } => vec![subject.clone()],
+        AssertionBody::PartOf { from, to }
+        | AssertionBody::RelatedTo { from, to }
+        | AssertionBody::DependsOn { from, to } => vec![from.clone(), to.clone()],
+        AssertionBody::BlockedBy { from, to, .. } => {
+            let mut ids = vec![from.clone()];
+            if let Some(to) = to {
+                ids.push(to.clone());
+            }
+            ids
+        }
+        AssertionBody::Supersedes { .. } | AssertionBody::Event { .. } | AssertionBody::Decision { .. } => vec![],
+    }
+}
+
+fn effective_fact(k: &Knowledge, id: &FactId) -> Option<crate::records::Fact> {
+    let mut fact = k.records.iter().find_map(|record| match record {
+        Record::Fact(fact) if fact.id == *id => Some(fact.clone()),
+        _ => None,
+    })?;
+    let corrections: Vec<Correction> = k.records.iter().filter_map(|record| match record {
+        Record::Correction(correction) => Some(correction.clone()),
+        _ => None,
+    }).collect();
+    for correction in effective_corrections(&corrections) {
+        match correction.op {
+            CorrectionOp::Retract { fact: retracted } if retracted == *id => return None,
+            CorrectionOp::Replace { fact: target, with, when } if target == *id => {
+                fact.body = with;
+                if when.is_some() {
+                    fact.when = when;
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(fact)
+}
+
+fn fact_was_replaced(k: &Knowledge, id: &FactId) -> bool {
+    let corrections: Vec<Correction> = k.records.iter().filter_map(|record| match record {
+        Record::Correction(correction) => Some(correction.clone()),
+        _ => None,
+    }).collect();
+    effective_corrections(&corrections).into_iter().any(|correction| {
+        matches!(correction.op, CorrectionOp::Replace { fact, .. } if fact == *id)
+    })
+}
+
+fn fact_involves(fact: &crate::records::Fact, reg: Option<&Registry>, id: &EntityId) -> bool {
+    let id = reg.map(|reg| reg.canon(id)).unwrap_or_else(|| id.clone());
+    fact.body.entities().iter().chain(fact.speaker.as_ref()).any(|entity| {
+        reg.map(|reg| reg.canon(entity)).unwrap_or_else(|| entity.clone()) == id
+    })
+}
+
+/// False when the cited fact is retracted, or a Replace dropped an entity the row is about.
+pub(crate) fn fact_still_supports(
+    k: &Knowledge,
+    st: Option<&State>,
+    reg: Option<&Registry>,
+    fact_id: &FactId,
+    about: &[EntityId],
+) -> bool {
+    if retracted_fact_ids(&k.records).contains(fact_id) {
+        return false;
+    }
+    let fact = st.and_then(|state| state.facts.get(fact_id).cloned()).or_else(|| effective_fact(k, fact_id));
+    let Some(fact) = fact else { return false };
+    if !fact_was_replaced(k, fact_id) {
+        return true;
+    }
+    about.is_empty() || about.iter().all(|id| fact_involves(&fact, reg, id))
+}
+
 fn decision_parts(a: &Assertion) -> (DecisionAction, &[AssertionId], &[AssertionId]) {
     let AssertionBody::Decision {
         action,
@@ -877,6 +957,7 @@ fn active_assertions_inner<'a>(
     inferred: Option<&BTreeMap<EntityId, EntityId>>,
     speakers: &BTreeMap<FactId, EntityId>,
     suppressed: &BTreeSet<AssertionId>,
+    knowledge: Option<&Knowledge>,
 ) -> (Vec<(&'a Assertion, bool)>, DecisionReplay) {
     let mut replay = decision_replay(assertions, day);
     let by_id: BTreeMap<&AssertionId, &Assertion> =
@@ -971,22 +1052,28 @@ fn active_assertions_inner<'a>(
         cands.remove(id);
     }
 
-    // Source facts removed by retraction no longer back a source citation.
-    fn live_sources<'s>(a: &'s Assertion, retracted: &BTreeSet<FactId>) -> Vec<&'s crate::assertions::AssertionSource> {
+    // A cited fact backs a source only while the shared support predicate holds.
+    let source_live = |a: &Assertion, fact: &FactId| {
+        knowledge.map_or_else(
+            || !retracted_facts.contains(fact),
+            |k| fact_still_supports(k, state, reg, fact, &assertion_subjects(a)),
+        )
+    };
+    let live_sources = |a: &'a Assertion| -> Vec<&'a crate::assertions::AssertionSource> {
         a.sources
             .iter()
-            .filter(|s| s.fact.as_ref().is_none_or(|fact| !retracted.contains(fact)))
+            .filter(|s| s.fact.as_ref().is_none_or(|fact| source_live(a, fact)))
             .collect()
-    }
+    };
     let retracted_source_notes = |a: &Assertion| -> BTreeSet<NoteId> {
         a.sources
             .iter()
-            .filter(|s| s.fact.as_ref().is_some_and(|fact| retracted_facts.contains(fact)))
+            .filter(|s| s.fact.as_ref().is_some_and(|fact| !source_live(a, fact)))
             .map(|s| s.note.clone())
             .collect()
     };
-    let source_ok = |a: &Assertion| {
-        a.origin == AssertionOrigin::Owner || !live_sources(a, retracted_facts).is_empty()
+    let source_ok = |a: &'a Assertion| {
+        a.origin == AssertionOrigin::Owner || !live_sources(a).is_empty()
     };
 
     // Least fixed point over depends_on: unsupported cycles never bootstrap
@@ -1021,7 +1108,7 @@ fn active_assertions_inner<'a>(
                             }
                         }
                     }
-                    live_sources(a, retracted_facts)
+                    live_sources(a)
                         .iter()
                         .any(|s| !tainted.contains(&s.note) && source_supports_claim(a, s, reg, state, inferred, speakers))
                 };
@@ -1126,7 +1213,7 @@ pub(crate) fn resolve<'a>(
     loop {
         let (live, replay) = active_assertions_inner(
             &k.assertions, day, &retracted, Some(reg), &exclusions, state,
-            Some(&inferred), &speakers, &suppressed,
+            Some(&inferred), &speakers, &suppressed, Some(k),
         );
         let mut graph = project_graph(k, reg, state, &live, &replay, Some(&inferred));
         let projected: BTreeSet<_> = graph.edges.keys().cloned().collect();
@@ -1273,7 +1360,7 @@ pub fn active_assertions(
     assertions: &[Assertion],
     day: NaiveDate,
 ) -> Vec<(&Assertion, bool)> {
-    active_assertions_inner(assertions, day, &BTreeSet::new(), None, &[], None, None, &BTreeMap::new(), &BTreeSet::new()).0
+    active_assertions_inner(assertions, day, &BTreeSet::new(), None, &[], None, None, &BTreeMap::new(), &BTreeSet::new(), None).0
 }
 
 /// Exclusions from decisions still active on `day`. Withdrawn exclusions drop out.
@@ -1286,7 +1373,7 @@ pub fn unresolved_successors(
     assertions: &[Assertion],
     day: NaiveDate,
 ) -> Vec<BTreeSet<AssertionId>> {
-    active_assertions_inner(assertions, day, &BTreeSet::new(), None, &[], None, None, &BTreeMap::new(), &BTreeSet::new()).1.unresolved
+    active_assertions_inner(assertions, day, &BTreeSet::new(), None, &[], None, None, &BTreeMap::new(), &BTreeSet::new(), None).1.unresolved
 }
 
 /// Synced decisions quarantined because of dependency cycles (and their dependents).

@@ -4,7 +4,7 @@ use pith_core::assertions::{Assertion, AssertionBody, AssertionOrigin, Assertion
 use pith_core::config::Config;
 use pith_core::entities::{EntityKind, EntityOp, EntityRecord};
 use pith_core::extract::{self, ExtractOutput};
-use pith_core::feedback::{self, DecisionRequest, MemoryFilter};
+use pith_core::feedback::{self, DecisionRequest, MemoryEntry, MemoryFilter};
 use pith_core::ids::{new_assertion_id, new_batch_id, new_fact_id, AssertionId, BatchId, EntityId};
 use pith_core::inbox::Note;
 use pith_core::kb::Kb;
@@ -18,7 +18,7 @@ use pith_core::relationships;
 use pith_core::store;
 use pith_core::validate;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
@@ -1329,6 +1329,174 @@ fn run_liveness_sequence(sequence: &str) {
         m.st.graph.edges.keys().collect::<Vec<_>>(),
         "{sequence}: shuffled logs must keep the same graph"
     );
+}
+
+fn row_view(entry: &MemoryEntry) -> (String, bool, bool, Option<EntityId>, Vec<(String, bool)>) {
+    (
+        entry.belief.clone(),
+        entry.active,
+        entry.confirmed,
+        entry.project.clone(),
+        entry
+            .excerpts
+            .iter()
+            .map(|e| (e.quote.clone(), e.historical))
+            .collect(),
+    )
+}
+
+#[test]
+fn excerpts_and_last_change_follow_displayed_rows() {
+    let (_dir, kb, topup, child, parent) = seed_graph_kb();
+    let at = common::t0();
+    let support_note = common::add(&kb, "UI is part of Voucher", at + common::secs(1));
+    let support_batch = new_batch_id();
+    let support_fact = fact(&support_batch, &support_note);
+    store::append_batch(
+        &kb,
+        &support_batch,
+        &[Record::Fact(support_fact.clone())],
+        &[],
+        &[filing(&support_batch, &support_note, Outcome::Filed)],
+        support_note.captured_at,
+    )
+    .unwrap();
+    let mut link = owner(
+        &kb,
+        AssertionBody::PartOf {
+            from: child.clone(),
+            to: parent.clone(),
+        },
+        Some(topup.clone()),
+    );
+    link.origin = AssertionOrigin::Inference;
+    link.status = Status::Unconfirmed;
+    link.sources = vec![AssertionSource {
+        note: support_note.id.clone(),
+        fact: Some(support_fact.id.clone()),
+        quote: support_note.text.clone(),
+    }];
+    store::append_batch_with_assertions(
+        &kb,
+        &link.batch,
+        &[],
+        &[],
+        &[],
+        std::slice::from_ref(&link),
+        at + common::secs(2),
+    )
+    .unwrap();
+
+    let snapshot = |kb: &Kb| {
+        let m = memory::Memory::load(kb).unwrap();
+        m.memory_entries(&MemoryFilter::default())
+            .into_iter()
+            .map(|e| (e.key.clone(), (row_view(&e), e.at)))
+            .collect::<BTreeMap<_, _>>()
+    };
+
+    let mut previous = snapshot(&kb);
+    let check = |kb: &Kb, previous: &mut BTreeMap<String, (_, _)>, changed: bool, label: &str| {
+        let now = snapshot(kb);
+        for (key, (view, at)) in &now {
+            if let Some((old_view, old_at)) = previous.get(key) {
+                if view != old_view {
+                    assert!(
+                        at > old_at,
+                        "{label}: {key} changed but last change stayed {at}"
+                    );
+                } else if !changed {
+                    assert_eq!(
+                        at, old_at,
+                        "{label}: unrelated batch moved {key} from {old_at} to {at}"
+                    );
+                }
+            }
+        }
+        *previous = now;
+    };
+
+    let pending = memory::Memory::load(&kb).unwrap();
+    feedback::decide(
+        &kb,
+        &DecisionRequest {
+            expected_revision: pending.decision_revision(),
+            candidate_ids: vec![link.id.clone()],
+            confirm: vec![link.id.clone()],
+            ..Default::default()
+        },
+        at + common::secs(3),
+    )
+    .unwrap();
+    check(&kb, &mut previous, true, "confirm");
+
+    let unrelated = common::add(&kb, "Unrelated weather note", at + common::secs(4));
+    let ub = new_batch_id();
+    store::append_batch(
+        &kb,
+        &ub,
+        &[],
+        &[],
+        &[filing(&ub, &unrelated, Outcome::NoFacts)],
+        unrelated.captured_at,
+    )
+    .unwrap();
+    check(&kb, &mut previous, false, "unrelated");
+
+    let batch = new_batch_id();
+    store::append_batch(
+        &kb,
+        &batch,
+        &[Record::Correction(Correction {
+            id: new_fact_id(),
+            batch: batch.clone(),
+            op: CorrectionOp::Replace {
+                fact: support_fact.id.clone(),
+                with: FactBody::Note {
+                    tags: vec!["unrelated".into()],
+                },
+                when: None,
+            },
+            source: CorrectionSource::Owner,
+            status: Status::Confirmed,
+            resolves: None,
+            at: at + common::secs(5),
+        })],
+        &[],
+        &[],
+        at + common::secs(5),
+    )
+    .unwrap();
+    let after = memory::Memory::load(&kb).unwrap();
+    let row = after
+        .memory_entries(&MemoryFilter::default())
+        .into_iter()
+        .find(|e| e.assertion.as_ref() == Some(&link.id))
+        .expect("link row");
+    assert!(
+        row.excerpts.iter().all(|e| e.historical),
+        "Replace that drops support must mark excerpts historical: {:?}",
+        row.excerpts
+    );
+    let qs = questions::derive(&after.k, &after.reg, &after.st);
+    for q in qs {
+        if let Some(link_q) = q.link {
+            for candidate in link_q.candidates {
+                assert!(
+                    candidate
+                        .excerpts
+                        .iter()
+                        .all(|e| e.historical || e.quote != support_note.text),
+                    "Questions must mark replaced support historical: {:?}",
+                    candidate.excerpts
+                );
+            }
+        }
+    }
+    check(&kb, &mut previous, true, "replace");
+
+    questions::retract(&kb, &support_fact.id, at + common::secs(6)).ok();
+    check(&kb, &mut previous, true, "retract");
 }
 
 fn thousand_batch_kb() -> (tempfile::TempDir, Kb) {
