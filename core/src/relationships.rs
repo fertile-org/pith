@@ -980,19 +980,23 @@ fn relationship_excluded_from_graph(
     if reg.is_retracted(&from) || to.as_ref().is_some_and(|id| reg.is_retracted(id)) {
         return true;
     }
+    let lookup = |id: &EntityId| {
+        state.and_then(|state| item_project(state, id, reg))
+            .or_else(|| inferred.and_then(|projects| projects.get(id).cloned()))
+    };
+    let scopes: BTreeSet<_> = std::iter::once(&from)
+        .chain(to.as_ref())
+        .filter_map(lookup)
+        .collect();
     let mut project = a.project.as_ref().map(|id| reg.canon(id));
-    if project.is_none() {
-        let lookup = |id: &EntityId| {
-            state.and_then(|state| item_project(state, id, reg))
-                .or_else(|| inferred.and_then(|projects| projects.get(id).cloned()))
-        };
-        let scopes: BTreeSet<_> = std::iter::once(&from)
-            .chain(to.as_ref())
-            .filter_map(lookup)
-            .collect();
-        if scopes.len() == 1 {
-            project = Some(scopes.into_iter().next().expect("one project"));
-        }
+    if kind == EdgeKind::PartOf
+        && (scopes.len() > 1
+            || project.as_ref().is_some_and(|p| scopes.iter().any(|scope| scope != p)))
+    {
+        return true;
+    }
+    if project.is_none() && scopes.len() == 1 {
+        project = Some(scopes.into_iter().next().expect("one project"));
     }
     project.as_ref().is_some_and(|id| reg.is_retracted(id))
         || is_excluded(&replay.exclusions, reg, project.as_ref(), kind, &from, to.as_ref())
@@ -1123,51 +1127,56 @@ fn active_assertions_inner<'a>(
     // Least fixed point over depends_on: unsupported cycles never bootstrap
     // themselves. When cited evidence or a dependency fails, surviving sources
     // must still semantically support the claim independently of failed notes.
-    let replaced_now: BTreeSet<AssertionId> = cands
-        .values()
-        .filter(|(_, confirmed)| *confirmed)
-        .flat_map(|(a, _)| a.replaces.iter().cloned())
-        .collect();
-    let mut supported: BTreeSet<AssertionId> = BTreeSet::new();
-    loop {
-        let mut changed = false;
-        for (id, (a, _)) in &cands {
-            if supported.contains(*id) || !source_ok(a) {
-                continue;
-            }
-            let is_active = |d: &AssertionId| {
-                !replaced_now.contains(d)
-                    && (supported.contains(d) || replay.applied.contains(d))
-                    && by_id.get(d).is_none_or(|dep| !relationship_excluded_from_graph(dep, &replay, reg, state, inferred))
-            };
-            let add = if exclusion_invalidates_quotes(a, retracted_facts, reg, state, inferred, speakers) {
-                false
-            } else if !a.depends_on.is_empty() && a.depends_on.iter().all(is_active) {
-                true
-            } else if a.depends_on.is_empty() && retracted_source_notes(a).is_empty() {
-                true
-            } else {
-                let mut tainted: BTreeSet<NoteId> = retracted_source_notes(a);
-                for dep in &a.depends_on {
-                    if !is_active(dep) {
-                        if let Some(dep_a) = by_id.get(dep) {
-                            tainted.extend(dep_a.sources.iter().map(|s| &s.note).cloned());
+    let support_with = |replaced_now: &BTreeSet<AssertionId>| {
+        let mut supported: BTreeSet<AssertionId> = BTreeSet::new();
+        loop {
+            let mut changed = false;
+            for (id, (a, _)) in &cands {
+                if supported.contains(*id) || !source_ok(a) {
+                    continue;
+                }
+                let is_active = |d: &AssertionId| {
+                    !replaced_now.contains(d)
+                        && (supported.contains(d) || replay.applied.contains(d))
+                        && by_id.get(d).is_none_or(|dep| !relationship_excluded_from_graph(dep, &replay, reg, state, inferred))
+                };
+                let add = if exclusion_invalidates_quotes(a, retracted_facts, reg, state, inferred, speakers) {
+                    false
+                } else if !a.depends_on.is_empty() && a.depends_on.iter().all(is_active) {
+                    true
+                } else if a.depends_on.is_empty() && retracted_source_notes(a).is_empty() {
+                    true
+                } else {
+                    let mut tainted: BTreeSet<NoteId> = retracted_source_notes(a);
+                    for dep in &a.depends_on {
+                        if !is_active(dep) {
+                            if let Some(dep_a) = by_id.get(dep) {
+                                tainted.extend(dep_a.sources.iter().map(|s| &s.note).cloned());
+                            }
                         }
                     }
+                    live_sources(a, retracted_facts)
+                        .iter()
+                        .any(|s| !tainted.contains(&s.note) && source_supports_claim(a, s, reg, state, inferred, speakers))
+                };
+                if add {
+                    supported.insert((*id).clone());
+                    changed = true;
                 }
-                live_sources(a, retracted_facts)
-                    .iter()
-                    .any(|s| !tainted.contains(&s.note) && source_supports_claim(a, s, reg, state, inferred, speakers))
-            };
-            if add {
-                supported.insert((*id).clone());
-                changed = true;
+            }
+            if !changed {
+                break;
             }
         }
-        if !changed {
-            break;
-        }
-    }
+        supported
+    };
+    let unconstrained = support_with(&BTreeSet::new());
+    let replaced_now: BTreeSet<AssertionId> = cands
+        .iter()
+        .filter(|(id, (_, confirmed))| *confirmed && unconstrained.contains(*id))
+        .flat_map(|(_, (a, _))| a.replaces.iter().cloned())
+        .collect();
+    let supported = support_with(&replaced_now);
 
     let eligible: Vec<(&Assertion, bool)> = cands
         .into_iter()

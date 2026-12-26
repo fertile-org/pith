@@ -11,7 +11,7 @@ use crate::prep::{prepare, Prepared};
 use crate::records::{DecisionOp, Fact, IdeaOp, IdeaStatus, ItemOp, ItemStatus, Outcome, When};
 use crate::state::{ItemState, State};
 use crate::store::Knowledge;
-use crate::text::fold;
+use crate::text::{fold, folded_clauses};
 use chrono::{FixedOffset, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -355,34 +355,44 @@ pub fn gather(
 
     let mut matched: BTreeMap<EntityId, EntitySummary> = BTreeMap::new();
     for p in &notes {
-        let text = fold(&p.note.text);
-        let projects = named_projects(reg, &text);
-        for e in reg.all() {
-            let hit = appears(&text, &fold(&e.name))
-                || usable_aliases(reg, e, &projects).iter().any(|alias| appears(&text, &fold(alias)))
-                || scoped_alias_hit(reg, e, &text, &projects);
-            if hit {
-                remember(&mut matched, e, reg, &projects);
+        let clauses = {
+            let split = folded_clauses(&p.note.text);
+            if split.is_empty() { vec![fold(&p.note.text)] } else { split }
+        };
+        for clause in &clauses {
+            let projects = named_projects(reg, clause);
+            for e in reg.all() {
+                let hit = appears(clause, &fold(&e.name))
+                    || usable_aliases(reg, e, &projects).iter().any(|alias| appears(clause, &fold(alias)))
+                    || scoped_alias_hit(reg, e, clause, &projects);
+                if hit {
+                    remember(&mut matched, e, reg, &projects);
+                }
             }
         }
     }
     if k.scoped_identity {
-        // Scope learned aliases to projects named in the same note.
+        // Scope learned aliases to projects named in the same clause.
         for p in &notes {
-            let text = fold(&p.note.text);
-            let projects = named_projects(reg, &text);
-            for e in reg.all() {
-                let aliases: BTreeSet<_> = projects.iter().map(Some).chain(std::iter::once(None))
-                    .flat_map(|project| reg.scoped_aliases(project, &e.id))
-                    .filter(|alias| appears(&text, &fold(alias)))
-                    .filter(|alias| alias_usable(reg, e, alias, &projects))
-                    .collect();
-                if !aliases.is_empty() {
-                    remember(&mut matched, e, reg, &projects);
-                    let entry = matched.get_mut(&e.id).expect("remembered");
-                    for alias in aliases {
-                        if !entry.aliases.iter().any(|existing| existing == alias) {
-                            entry.aliases.push(alias.to_owned());
+            let clauses = {
+                let split = folded_clauses(&p.note.text);
+                if split.is_empty() { vec![fold(&p.note.text)] } else { split }
+            };
+            for clause in &clauses {
+                let projects = named_projects(reg, clause);
+                for e in reg.all() {
+                    let aliases: BTreeSet<_> = projects.iter().map(Some).chain(std::iter::once(None))
+                        .flat_map(|project| reg.scoped_aliases(project, &e.id))
+                        .filter(|alias| appears(clause, &fold(alias)))
+                        .filter(|alias| alias_usable(reg, e, alias, &projects))
+                        .collect();
+                    if !aliases.is_empty() {
+                        remember(&mut matched, e, reg, &projects);
+                        let entry = matched.get_mut(&e.id).expect("remembered");
+                        for alias in aliases {
+                            if !entry.aliases.iter().any(|existing| existing == alias) {
+                                entry.aliases.push(alias.to_owned());
+                            }
                         }
                     }
                 }
@@ -391,24 +401,40 @@ pub fn gather(
     }
     let mut key_items: BTreeSet<EntityId> = BTreeSet::new();
     for p in &notes {
-        let projects = named_projects(reg, &fold(&p.note.text));
+        let clauses = {
+            let split = folded_clauses(&p.note.text);
+            if split.is_empty() { vec![fold(&p.note.text)] } else { split }
+        };
         for m in &p.mentions {
-            match resolve_mention(reg, m, &projects, &state.items) {
-                Resolution::Known(id) => {
-                    if let Some(e) = reg.get(&id) {
-                        remember(&mut matched, e, reg, &projects);
-                    }
-                }
-                Resolution::Ambiguous { candidates, .. } => {
-                    for id in candidates {
+            let mention_clauses: Vec<_> = clauses.iter()
+                .filter(|clause| appears(clause, &fold(m)))
+                .cloned()
+                .collect();
+            let scopes = if mention_clauses.is_empty() {
+                vec![fold(&p.note.text)]
+            } else {
+                mention_clauses
+            };
+            for clause in scopes {
+                let projects = named_projects(reg, &clause);
+                match resolve_mention(reg, m, &projects, &state.items) {
+                    Resolution::Known(id) => {
                         if let Some(e) = reg.get(&id) {
                             remember(&mut matched, e, reg, &projects);
                         }
                     }
+                    Resolution::Ambiguous { candidates, .. } => {
+                        for id in candidates {
+                            if let Some(e) = reg.get(&id) {
+                                remember(&mut matched, e, reg, &projects);
+                            }
+                        }
+                    }
+                    Resolution::New(_) => {}
                 }
-                Resolution::New(_) => {}
             }
         }
+        let projects = named_projects(reg, &fold(&p.note.text));
         for key in &p.ticket_keys {
             let id = entity_id(EntityKind::Item, key);
             if let Some(e) = reg.get(&id) {
@@ -499,11 +525,15 @@ pub fn gather(
     }
     recent.reverse();
 
-    // A mixed request must not export an alias that any named project excludes,
-    // even if another note in the same batch still allows that alias.
-    for entry in matched.values_mut() {
-        if let Some(e) = reg.get(&entry.id) {
-            entry.aliases.retain(|alias| alias_usable(reg, e, alias, &batch_projects));
+    // A mixed multi-note request must not export an alias that any named project
+    // excludes, even if another note in the same batch still allows that alias.
+    // A single mixed note keeps clause-local aliases so Gift evidence can still
+    // export a name that only Topup excludes.
+    if notes.len() > 1 {
+        for entry in matched.values_mut() {
+            if let Some(e) = reg.get(&entry.id) {
+                entry.aliases.retain(|alias| alias_usable(reg, e, alias, &batch_projects));
+            }
         }
     }
 

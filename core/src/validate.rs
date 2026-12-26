@@ -11,7 +11,7 @@ use crate::prep::Prepared;
 use crate::records::*;
 use crate::state::State;
 use crate::temporal::Event;
-use crate::text::{fold, quote_in};
+use crate::text::{fold, folded_clauses, quote_in};
 use chrono::{DateTime, Datelike, FixedOffset};
 use regex::Regex;
 use std::collections::{BTreeSet, HashSet};
@@ -58,6 +58,8 @@ struct Checks<'a> {
     note: &'a str,
     /// The folded quote for the fact or correction being checked.
     quote: &'a str,
+    /// The original quote, with newlines preserved for clause isolation.
+    quote_raw: &'a str,
     /// Folded names the owner @mentioned in their own text.
     owner_mentions: &'a [String],
     known_fact: &'a dyn Fn(&FactId) -> bool,
@@ -363,55 +365,14 @@ fn clause_quote_matches(part: &str, quote: &str) -> bool {
     !stripped.is_empty() && fold(part).contains(stripped)
 }
 
-fn abbreviation_period(before: &str) -> bool {
-    let word = before.rsplit(|c: char| !c.is_alphanumeric()).next().unwrap_or("");
-    matches!(word, "dr" | "mr" | "mrs" | "ms" | "prof" | "st" | "jr" | "sr" | "vs" | "etc" | "mt" | "ft")
-        || word.chars().count() == 1
-}
-
-fn split_clauses(line: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut start = 0;
-    let chars: Vec<(usize, char)> = line.char_indices().collect();
-    for (i, (idx, ch)) in chars.iter().enumerate() {
-        let boundary = match ch {
-            ';' | '!' | '?' | '\n' => true,
-            '.' => {
-                if abbreviation_period(&line[start..*idx]) {
-                    false
-                } else {
-                    chars.get(i + 1).map(|(_, next)| next.is_whitespace()).unwrap_or(true)
-                }
-            }
-            _ => false,
-        };
-        if boundary {
-            let part = line[start..*idx].trim();
-            if !part.is_empty() {
-                parts.push(part.to_string());
-            }
-            start = idx + ch.len_utf8();
-        }
-    }
-    let tail = line[start..].trim();
-    if !tail.is_empty() {
-        parts.push(tail.to_string());
-    }
-    parts
-}
-
-fn folded_clauses(text: &str) -> Vec<String> {
-    text.lines()
-        .flat_map(|line| split_clauses(&fold(line)))
-        .filter(|part| !part.is_empty())
-        .collect()
-}
-
 fn clause_text_for_quote(line: &str, quote: &str, focus: Option<&str>) -> String {
     let parts = folded_clauses(line);
     let matches: Vec<_> = parts.iter().filter(|part| clause_quote_matches(part, quote)).cloned().collect();
     if matches.len() == 1 {
         return matches.into_iter().next().expect("one clause");
+    }
+    if folded_clauses(quote).len() > 1 {
+        return String::new();
     }
     if let Some(focus) = focus.filter(|focus| !focus.is_empty()) {
         let focused: Vec<_> = parts.iter()
@@ -444,10 +405,12 @@ fn located_line(ck: &Checks, quote: &str) -> String {
 fn clause_projects_for(reg: &Registry, ck: &Checks, quote: &str) -> Vec<EntityId> {
     let quote_clauses = folded_clauses(quote);
     if quote_clauses.len() == 1 {
-        let from_quote = crate::extract::named_projects(reg, quote);
+        let from_quote = crate::extract::named_projects(reg, &quote_clauses[0]);
         if !from_quote.is_empty() {
             return from_quote;
         }
+    } else if quote_clauses.len() > 1 {
+        return Vec::new();
     }
     let line = located_line(ck, quote);
     let clause = clause_text_for_quote(&line, quote, ck.focus);
@@ -465,16 +428,16 @@ fn clause_projects_for(reg: &Registry, ck: &Checks, quote: &str) -> Vec<EntityId
 }
 
 fn clause_projects(reg: &Registry, ck: &Checks) -> Vec<EntityId> {
-    clause_projects_for(reg, ck, ck.quote)
+    clause_projects_for(reg, ck, ck.quote_raw)
 }
 
 fn local_project_evidence(ck: &Checks) -> String {
-    let line = located_line(ck, ck.quote);
-    let clause = clause_text_for_quote(&line, ck.quote, ck.focus);
+    let line = located_line(ck, ck.quote_raw);
+    let clause = clause_text_for_quote(&line, ck.quote_raw, ck.focus);
     if !clause.is_empty() {
         return clause;
     }
-    if folded_clauses(ck.quote).len() == 1 {
+    if folded_clauses(ck.quote_raw).len() == 1 {
         ck.quote.to_string()
     } else {
         String::new()
@@ -489,7 +452,7 @@ fn speaker_scopes(
     ck: &Checks,
     evidence: &str,
 ) -> Vec<EntityId> {
-    let clause = clause_projects_for(reg, ck, ck.quote);
+    let clause = clause_projects_for(reg, ck, ck.quote_raw);
     let clause = if clause.is_empty() {
         clause_projects_for(reg, ck, evidence)
     } else {
@@ -911,6 +874,7 @@ fn build_fact(
         state,
         note: &note_folded,
         quote: &quote_folded,
+        quote_raw: &raw.quote,
         owner_mentions: &owner_mentions,
         known_fact,
         focus: item_focus.as_deref(),
@@ -937,7 +901,8 @@ fn build_fact(
         }
     }
     let speaker_name = chat_speaker.clone().or_else(|| raw.speaker.clone());
-    let chat_evidence = chat_speaker.as_ref().zip(line).map(|(who, line)| fold(&format!("{who}: {}", line.text)));
+    let chat_evidence_raw = chat_speaker.as_ref().zip(line).map(|(who, line)| format!("{who}: {}", line.text));
+    let chat_evidence = chat_evidence_raw.as_ref().map(|text| fold(text));
     let speaker_scopes = speaker_scopes(&run.reg, &body, raw, state, &ck, ck.quote);
     let speaker_project = speaker_scopes.first().cloned();
     let speaker_ck = Checks {
@@ -946,6 +911,7 @@ fn build_fact(
         state: ck.state,
         note: ck.note,
         quote: chat_evidence.as_deref().unwrap_or(ck.quote),
+        quote_raw: chat_evidence_raw.as_deref().unwrap_or(ck.quote_raw),
         owner_mentions: ck.owner_mentions,
         known_fact: ck.known_fact,
         focus: ck.focus,
@@ -1149,6 +1115,7 @@ pub(crate) fn validate_for_device(
                         state,
                         note: &note_folded,
                         quote: &quote_folded,
+                        quote_raw: &c.quote,
                         owner_mentions: &prep.owner_mentions.iter().map(|m| fold(m)).collect::<Vec<_>>(),
                         known_fact: &known_target,
                         focus: item_focus.as_deref(),

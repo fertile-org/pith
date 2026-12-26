@@ -650,3 +650,131 @@ fn identity_preview_discloses_source_canonical_name_loss() {
     assert!(removed.iter().any(|alias| alias.as_str() == Some("Lan Tran")),
         "CLI preview must disclose the source canonical name the merge makes unusable: {impact}");
 }
+
+#[test]
+fn questions_cli_labels_retracted_excerpts_historical() {
+    use pith_core::assertions::{Assertion, AssertionBody, AssertionOrigin, AssertionSource, VERSION};
+    use pith_core::feedback;
+    use pith_core::ids::new_assertion_id;
+    use pith_core::memory::Memory;
+
+    let dir = tempfile::tempdir().unwrap();
+    let kb = Kb::init(&dir.path().join("kb"), "Minh", &[]).unwrap();
+    std::fs::write(kb.facts_root().join("FORMAT"), "2\n").unwrap();
+    let at = DateTime::parse_from_rfc3339("2026-12-12T10:00:00+07:00").unwrap();
+    let topup = EntityId::new("project/topup");
+    let child = EntityId::new("item/payment-retry");
+    let parent = EntityId::new("item/voucher-feature");
+    let seed_note = pith_core::inbox::append(&kb, "Payment retry and Voucher feature are in Topup.", at).unwrap();
+    let item_fact = |fid: &str, id: &EntityId| Fact {
+        id: FactId::new(fid),
+        note: seed_note.id.clone(),
+        batch: BatchId::new("b_seed"),
+        body: FactBody::Item {
+            op: ItemOp::Create, item: id.clone(), to: None, to_status: None, due: None,
+            project: Some(topup.clone()), text: None,
+        },
+        when: None, when_text: None, quote: seed_note.text.clone(), speaker: None,
+        status: Status::Confirmed, doubts: vec![], by: "model".into(), at,
+    };
+    store::append_batch(&kb, &BatchId::new("b_seed"), &[
+        Record::Fact(item_fact("f_cli_child", &child)),
+        Record::Fact(item_fact("f_cli_parent", &parent)),
+    ], &[
+        EntityRecord { batch: BatchId::new("b_seed"), at, status: Status::Confirmed,
+            op: EntityOp::Create { id: topup.clone(), kind: EntityKind::Project, name: "Topup".into() } },
+        EntityRecord { batch: BatchId::new("b_seed"), at, status: Status::Confirmed,
+            op: EntityOp::Create { id: child.clone(), kind: EntityKind::Item, name: "Payment retry".into() } },
+        EntityRecord { batch: BatchId::new("b_seed"), at, status: Status::Confirmed,
+            op: EntityOp::Create { id: parent.clone(), kind: EntityKind::Item, name: "Voucher feature".into() } },
+    ], &[FiledLine { note: seed_note.id.clone(), batch: BatchId::new("b_seed"), outcome: Outcome::Filed, at }], at).unwrap();
+
+    let first_at = at + chrono::Duration::seconds(1);
+    let first_note = pith_core::inbox::append(&kb, "Payment retry is part of Voucher feature", first_at).unwrap();
+    let first_fact = Fact {
+        id: FactId::new("f_cli_first"), note: first_note.id.clone(), batch: BatchId::new("b_first"),
+        body: FactBody::Item {
+            op: ItemOp::Status, item: child.clone(), to: None,
+            to_status: Some(ItemStatus::Open), due: None, project: Some(topup.clone()), text: None,
+        },
+        when: None, when_text: None, quote: first_note.text.clone(), speaker: None,
+        status: Status::Confirmed, doubts: vec![], by: "model".into(), at: first_at,
+    };
+    store::append_batch(&kb, &BatchId::new("b_first"), &[Record::Fact(first_fact.clone())], &[],
+        &[FiledLine { note: first_note.id.clone(), batch: BatchId::new("b_first"), outcome: Outcome::Filed, at: first_at }],
+        first_at).unwrap();
+
+    let second_at = at + chrono::Duration::seconds(2);
+    let second_note = pith_core::inbox::append(&kb, "Payment retry still belongs to Voucher feature", second_at).unwrap();
+    let second_fact = Fact {
+        id: FactId::new("f_cli_second"), note: second_note.id.clone(), batch: BatchId::new("b_second"),
+        body: FactBody::Item {
+            op: ItemOp::Status, item: child.clone(), to: None,
+            to_status: Some(ItemStatus::Open), due: None, project: Some(topup.clone()), text: None,
+        },
+        when: None, when_text: None, quote: second_note.text.clone(), speaker: None,
+        status: Status::Confirmed, doubts: vec![], by: "model".into(), at: second_at,
+    };
+    store::append_batch(&kb, &BatchId::new("b_second"), &[Record::Fact(second_fact.clone())], &[],
+        &[FiledLine { note: second_note.id.clone(), batch: BatchId::new("b_second"), outcome: Outcome::Filed, at: second_at }],
+        second_at).unwrap();
+
+    let proposal = Assertion {
+        v: VERSION,
+        id: new_assertion_id(),
+        device: kb.device.clone(),
+        batch: BatchId::new("b_link"),
+        at: second_at,
+        origin: AssertionOrigin::Inference,
+        status: Status::Unconfirmed,
+        project: Some(topup.clone()),
+        generated_from: None,
+        body: AssertionBody::PartOf { from: child, to: parent },
+        valid_from: None,
+        valid_until: None,
+        sources: vec![
+            AssertionSource { note: first_note.id.clone(), fact: Some(first_fact.id.clone()), quote: first_note.text.clone() },
+            AssertionSource { note: second_note.id.clone(), fact: Some(second_fact.id.clone()), quote: second_note.text.clone() },
+        ],
+        depends_on: vec![],
+        replaces: vec![],
+    };
+    feedback::save_assertion(&kb, &proposal).unwrap();
+
+    let retract_at = at + chrono::Duration::seconds(3);
+    store::append_batch(&kb, &BatchId::new("b_retract"), &[Record::Correction(Correction {
+        id: FactId::new("c_cli_retract"),
+        batch: BatchId::new("b_retract"),
+        op: CorrectionOp::Retract { fact: first_fact.id.clone() },
+        source: CorrectionSource::Owner,
+        status: Status::Confirmed,
+        resolves: None,
+        at: retract_at,
+    })], &[], &[], retract_at).unwrap();
+
+    let loaded = Memory::load(&kb).unwrap();
+    let question = pith_core::questions::derive(&loaded.k, &loaded.reg, &loaded.st)
+        .into_iter().find(|q| q.link.is_some())
+        .expect("open parent-link question");
+    let excerpts = &question.link.as_ref().unwrap().candidates[0].excerpts;
+    assert!(excerpts.iter().any(|e| e.quote == first_note.text && e.historical),
+        "core Questions must mark the retracted quote historical: {excerpts:?}");
+
+    let mut child_proc = Command::new(env!("CARGO_BIN_EXE_pith"))
+        .args(["--kb", kb.root.to_str().unwrap(), "questions"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child_proc.stdin.take().unwrap().write_all(b"\n").unwrap();
+    let out = child_proc.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains(&format!("Historical: “{}”", first_note.text))
+        || text.contains(&format!("Historical: \"{}\"", first_note.text)),
+        "CLI Questions must label the retracted excerpt historical: {text}");
+    assert!(text.contains(&second_note.text),
+        "CLI Questions must still print the remaining live source: {text}");
+    assert!(!text.contains(&format!("       “{}”", first_note.text)),
+        "CLI Questions must not print a retracted quote as a current excerpt: {text}");
+}

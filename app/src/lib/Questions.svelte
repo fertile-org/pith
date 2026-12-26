@@ -190,7 +190,7 @@
                       onchange={(event) => select(q, candidate.assertion, event.currentTarget.checked)} />
                     <span><b>{candidate.child_name}</b> → {candidate.parent_name}
                       {#each candidate.excerpts as excerpt}
-                        <small class="muted">“{excerpt.quote}”</small>
+                        <small class="muted">{#if excerpt.historical}<span class="muted">Historical:</span> {/if}“{excerpt.quote}”</small>
                       {/each}
                     </span>
                   </label>

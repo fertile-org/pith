@@ -49,11 +49,12 @@ function installBackend() {
   }
   function emit() { callbacks[listeners.status]?.({ payload: counts() }) }
   const source = { note: "n_1", quote: "Voucher UI and Voucher sorting may be part of the feature.", fact: "f_1" }
+  const historicalSource = { note: "n_0", quote: "Voucher UI was previously linked to the feature.", fact: "f_0", historical: true }
   const link = () => ({
     parent: "item/feature", project: "project/topup", revision: `${version}`, candidate_ids: ["a_ui", "a_sort"],
     candidates: [["a_ui", "Voucher UI"], ["a_sort", "Voucher sorting"]].map(([assertion, child_name]) => ({
       assertion, child: `item/${assertion}`, child_name, parent: "item/feature", parent_name: "Topup voucher feature",
-      explicit: false, facts: ["f_1"], excerpts: [source],
+      explicit: false, facts: ["f_1"], excerpts: [source, historicalSource],
     })),
   })
   const question = () => ({
@@ -244,6 +245,8 @@ describe.skipIf(!chrome)("owner workflow in Chromium", () => {
     await evaluate(`document.querySelector('a[href="#questions"]').focus()`)
     await key("Enter")
     await waitFor(`document.querySelectorAll('fieldset input[type=checkbox]').length === 2`)
+    expect(await evaluate(`document.body.innerText`)).toMatch(/Historical:.*Voucher UI was previously linked to the feature/)
+    expect(await evaluate(`document.body.innerText`)).toMatch(/Voucher UI and Voucher sorting may be part of the feature/)
     await evaluate(`document.querySelector('a[href="#settings"]').focus()`)
     await key("Tab")
     expect(await evaluate(`document.activeElement.type`)).toBe("checkbox")

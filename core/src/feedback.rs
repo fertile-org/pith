@@ -1490,7 +1490,7 @@ fn alias_source_batches(k: &Knowledge, reg: &Registry, subject: &EntityId, alias
 
 fn push_batch_provenance(
     k: &Knowledge,
-    _st: &State,
+    st: &State,
     reg: &Registry,
     subject: &EntityId,
     batch: &BatchId,
@@ -1538,8 +1538,16 @@ fn push_batch_provenance(
     }
     for record in &k.records {
         if let Record::Fact(fact) = record {
-            if fact.batch == *batch && fact_involves(reg, fact, subject) {
-                push_excerpt(provenance, fact_excerpt_with(fact, retracted.contains(&fact.id)));
+            if fact.batch != *batch {
+                continue;
+            }
+            let original_involves = fact_involves(reg, fact, subject);
+            let current = st.facts.get(&fact.id);
+            let current_involves = current.is_some_and(|live| fact_involves(reg, live, subject));
+            if current_involves {
+                push_excerpt(provenance, fact_excerpt_with(current.expect("live fact"), false));
+            } else if original_involves {
+                push_excerpt(provenance, fact_excerpt_with(fact, true));
             }
         }
     }
@@ -2050,6 +2058,65 @@ fn fact_scope_changes(
     (assertions, aliases, entities)
 }
 
+fn evidence_last_changes(k: &Knowledge) -> BTreeMap<AssertionId, DateTime<FixedOffset>> {
+    let corrections: Vec<_> = k.records.iter().filter_map(|record| match record {
+        Record::Correction(correction) => Some(correction.clone()),
+        _ => None,
+    }).collect();
+    let record_batch = |record: &Record| match record {
+        Record::Fact(fact) => fact.batch.clone(),
+        Record::Correction(correction) => correction.batch.clone(),
+    };
+    let record_at = |record: &Record| match record {
+        Record::Fact(fact) => fact.at,
+        Record::Correction(correction) => correction.at,
+    };
+    let mut batch_times = k.batch_ends.clone();
+    for record in &k.records {
+        batch_times.entry(record_batch(record)).or_insert_with(|| record_at(record));
+    }
+    for assertion in &k.assertions {
+        batch_times.entry(assertion.batch.clone()).or_insert(assertion.at);
+    }
+    let mut batches: Vec<_> = batch_times.into_iter().map(|(batch, at)| (at, batch)).collect();
+    batches.sort_by(|a, b| (a.0, a.1.as_str()).cmp(&(b.0, b.1.as_str())));
+    let mut previous: BTreeMap<AssertionId, BTreeSet<FactId>> = BTreeMap::new();
+    let mut changed = BTreeMap::new();
+    let mut completed = BTreeSet::new();
+    for (at, batch) in batches {
+        completed.insert(batch);
+        let prefix: Vec<_> = corrections.iter()
+            .filter(|correction| completed.contains(&correction.batch))
+            .cloned()
+            .collect();
+        let retracted: BTreeSet<_> = crate::records::effective_corrections(&prefix)
+            .into_iter()
+            .filter_map(|correction| match correction.op {
+                CorrectionOp::Retract { fact } => Some(fact),
+                _ => None,
+            })
+            .collect();
+        for assertion in &k.assertions {
+            if !completed.contains(&assertion.batch) {
+                continue;
+            }
+            let cited: BTreeSet<_> = assertion.sources.iter()
+                .filter_map(|source| source.fact.clone())
+                .filter(|fact| retracted.contains(fact))
+                .collect();
+            if previous.get(&assertion.id).is_some_and(|seen| seen != &cited)
+                || (previous.get(&assertion.id).is_none() && !cited.is_empty())
+            {
+                changed.entry(assertion.id.clone())
+                    .and_modify(|existing: &mut DateTime<FixedOffset>| *existing = (*existing).max(at))
+                    .or_insert(at);
+            }
+            previous.insert(assertion.id.clone(), cited);
+        }
+    }
+    changed
+}
+
 fn last_changes<'a>(k: &'a Knowledge, replay: &relationships::DecisionReplay) -> BTreeMap<&'a AssertionId, DateTime<FixedOffset>> {
     let by_id: BTreeMap<_, _> = k.assertions.iter().map(|a| (&a.id, a)).collect();
     let mut changes: Vec<_> = k.assertions.iter().filter_map(|a| match &a.body {
@@ -2168,6 +2235,7 @@ fn build_entries(k: &Knowledge, notes: &[Note], reg: &Registry, st: &State) -> V
     let changed = last_changes(k, &replay);
     let merged = merge_assertion_changes(k, notes, st, reg);
     let (fact_changed, _, entity_changed) = fact_scope_changes(k, notes, st, reg);
+    let evidence_changed = evidence_last_changes(k);
     let retracted = crate::relationships::retracted_fact_ids(&k.records);
     let registry_changed = registry_last_changes(k, notes, reg, st);
     let mut out = Vec::new();
@@ -2209,7 +2277,8 @@ fn build_entries(k: &Knowledge, notes: &[Note], reg: &Registry, st: &State) -> V
             at: a.at
                 .max(changed.get(&a.id).copied().unwrap_or(a.at))
                 .max(merged.get(&a.id).copied().unwrap_or(a.at))
-                .max(fact_changed.get(&a.id).copied().unwrap_or(a.at)),
+                .max(fact_changed.get(&a.id).copied().unwrap_or(a.at))
+                .max(evidence_changed.get(&a.id).copied().unwrap_or(a.at)),
             affected,
             offer_exclusion,
         });

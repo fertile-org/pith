@@ -375,7 +375,11 @@ fn run_questions(kb: &Kb, input: &mut dyn BufRead) -> Result<()> {
             for (i, candidate) in link.candidates.iter().enumerate() {
                 println!("    {}. {} → {}", i + 1, candidate.child_name, candidate.parent_name);
                 for excerpt in &candidate.excerpts {
-                    println!("       “{}”", excerpt.quote);
+                    if excerpt.historical {
+                        println!("       Historical: “{}”", excerpt.quote);
+                    } else {
+                        println!("       “{}”", excerpt.quote);
+                    }
                 }
             }
         }
