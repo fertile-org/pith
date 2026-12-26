@@ -21,14 +21,19 @@ mod common;
 use common::personal::{self, Case, Fixture};
 use pith_core::{
     ask::{self, Mode, QueryPlan},
+    assertions::{AssertionBody, EventBasis, EventRole},
     config::Config,
     entities::{entity_id, EntityKind},
-    extract, filer,
+    extract,
+    feedback::{self, DecisionRequest, MemoryFilter},
+    filer,
     ids::{EntityId, FactId, NoteId},
-    inbox::Note,
+    inbox::{self, Note},
     llm::{JsonRequest, Model, ModelError},
     memory::Memory,
+    questions::{self, AnswerOption},
     records::{Fact, FactBody, ItemOp, ItemStatus, Outcome, When},
+    store, views,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -268,6 +273,502 @@ fn topup_block_and_plan_are_recovered_without_inventing_a_restart() {
         recover(resumed.captured_at, ItemStatus::InProgress, actual_day),
         Some(actual_day)
     );
+}
+
+/// Format 2 Topup sequence in one disposable KB. Model replies and clocks are
+/// canned: this checks filing, questions, Memory, Graph, Ask and rebuild, not
+/// real model quality, and it does not replace the owner's native app walkthrough.
+#[test]
+fn topup_format_two_sequence_recovers_block_plan_links_and_rebuild() {
+    let case = personal::topup();
+    let f = Fixture::seed_with_format(&case, 2);
+    let snapshot = Memory::load(&f.kb).unwrap();
+    assert!(snapshot.k.scoped_identity);
+    let ui = f.sources["ui"].item.clone();
+    let sort = f.sources["sort"].item.clone();
+    let gift = f.sources["gift"].item.clone();
+    let topup = EntityId::new("project/topup");
+    assert_ne!(ui, gift);
+    assert_eq!(
+        snapshot.reg.get(&ui).unwrap().name,
+        snapshot.reg.get(&gift).unwrap().name
+    );
+    assert_eq!(snapshot.st.items[&ui].project.as_ref(), Some(&topup));
+    assert_ne!(snapshot.st.items[&gift].project.as_ref(), Some(&topup));
+    assert_eq!(snapshot.st.items[&ui].status, ItemStatus::Done);
+    assert_eq!(snapshot.st.items[&sort].status, ItemStatus::Done);
+    assert_eq!(snapshot.st.items[&gift].status, ItemStatus::Done);
+    assert_eq!(snapshot.notes.len(), case.history.len() + case.gap as usize);
+
+    let parent_name = case.parent.as_ref().unwrap();
+    let planned = case.planned.unwrap();
+    let effective = case.effective.unwrap();
+    let condition = case.condition.as_ref().unwrap();
+    let blocked_quote = "Topup voucher feature is stopped by compliance";
+    let restart_quote = "we will continue to run it again in 1/1/2027 after unblock";
+    let update = common::add(&f.kb, &case.text, case.at);
+    let capture = snapshot.filing(std::slice::from_ref(&update), &Config::default());
+    assert_eq!(capture.today, effective);
+    let visible: BTreeSet<_> = capture.entities.iter().map(|entity| &entity.id).collect();
+    assert!(visible.contains(&ui) && visible.contains(&sort));
+    assert!(!visible.contains(&gift));
+    personal::file_note(
+        &f.kb,
+        &f.dir.path().join("topup-format-two"),
+        &update,
+        vec![
+            json!({
+                "type": "item", "op": "status", "item": parent_name, "project": "Topup",
+                "to_status": case.status, "quote": blocked_quote,
+                "event": { "role": "observed", "basis": case.basis, "reason": "stopped by compliance" }
+            }),
+            json!({
+                "type": "item", "op": "status", "item": parent_name, "project": "Topup",
+                "to_status": "in_progress", "quote": restart_quote,
+                "event": {
+                    "role": "planned", "basis": "explicit", "when": planned,
+                    "date_text": "1/1/2027", "condition": condition
+                }
+            }),
+        ],
+    );
+
+    let filed = Memory::load(&f.kb).unwrap();
+    let feature = filed
+        .st
+        .facts
+        .values()
+        .find(|fact| fact.note == update.id)
+        .and_then(|fact| match &fact.body {
+            FactBody::Item { item, .. } => Some(item.clone()),
+            _ => None,
+        })
+        .expect("feature item");
+    assert_eq!(filed.st.items[&feature].status, ItemStatus::Blocked);
+    assert_eq!(filed.st.items[&feature].since, Some(effective));
+    assert_eq!(filed.st.items[&ui].status, ItemStatus::Done);
+    assert_eq!(filed.st.items[&sort].status, ItemStatus::Done);
+    let day = pith_core::relationships::projection_day(&filed.k);
+    let active = pith_core::relationships::active_assertions(&filed.k.assertions, day);
+    assert!(active.iter().any(|(assertion, _)| matches!(
+        &assertion.body,
+        AssertionBody::Event {
+            role: EventRole::Observed,
+            basis: EventBasis::CaptureInferred,
+            reason: Some(reason),
+            when: Some(When::Day(when)),
+            ..
+        } if reason == "stopped by compliance" && *when == effective
+    )));
+    assert!(active.iter().any(|(assertion, _)| matches!(
+        &assertion.body,
+        AssertionBody::Event {
+            role: EventRole::Planned,
+            condition: Some(stored),
+            when: Some(When::Day(when)),
+            ..
+        } if stored == condition
+            && *when == planned
+            && assertion.sources.iter().any(|source| source.quote == restart_quote)
+    )));
+    assert!(!filed.st.facts.values().any(|fact| {
+        fact.note == update.id
+            && matches!(
+                &fact.body,
+                FactBody::Item {
+                    op: ItemOp::Status,
+                    to_status: Some(ItemStatus::InProgress),
+                    ..
+                }
+            )
+    }));
+    let questions = questions::derive(&filed.k, &filed.reg, &filed.st);
+    let link_questions: Vec<_> = questions.iter().filter(|q| q.link.is_some()).collect();
+    assert_eq!(link_questions.len(), 1, "{questions:?}");
+    let question = link_questions[0];
+    let link = question.link.as_ref().unwrap();
+    let children: BTreeSet<_> = link.candidates.iter().map(|c| c.child.clone()).collect();
+    assert_eq!(children, BTreeSet::from([ui.clone(), sort.clone()]));
+    assert!(link.candidates.iter().all(|c| c.child != gift));
+    assert!(question.options.contains(&AnswerOption::LinkBoth));
+    assert!(!question
+        .options
+        .iter()
+        .any(|option| matches!(option, AnswerOption::PickEntity(_))));
+
+    let candidate_ids = link.candidate_ids.clone();
+    let preview = filed.decision_preview(&candidate_ids).unwrap();
+    assert_eq!(preview.candidate_ids.len(), 2);
+    assert_eq!(
+        preview
+            .candidates
+            .iter()
+            .filter_map(|entry| entry.assertion.clone())
+            .collect::<BTreeSet<_>>(),
+        candidate_ids.iter().cloned().collect::<BTreeSet<_>>()
+    );
+    let confirm_at = case.at + common::secs(1);
+    let decision = feedback::decide(
+        &f.kb,
+        &DecisionRequest {
+            expected_revision: preview.revision.clone(),
+            candidate_ids: preview.candidate_ids.clone(),
+            confirm: preview.candidate_ids.clone(),
+            ..Default::default()
+        },
+        confirm_at,
+    )
+    .unwrap();
+
+    let defects = std::cell::RefCell::new(Vec::<String>::new());
+    let confirmed = Memory::load(&f.kb).unwrap();
+    assert_eq!(confirmed.st.items[&feature].status, ItemStatus::Blocked);
+    assert_eq!(confirmed.st.items[&ui].status, ItemStatus::Done);
+    assert_eq!(confirmed.st.items[&sort].status, ItemStatus::Done);
+    assert_eq!(
+        confirmed
+            .st
+            .graph
+            .parents(&ui, Some(&topup))
+            .cloned()
+            .collect::<Vec<_>>(),
+        [feature.clone()]
+    );
+    assert_eq!(
+        confirmed
+            .st
+            .graph
+            .parents(&sort, Some(&topup))
+            .cloned()
+            .collect::<Vec<_>>(),
+        [feature.clone()]
+    );
+    assert_eq!(confirmed.st.graph.parents(&gift, None).count(), 0);
+    let hierarchy = confirmed.memory_entries(&MemoryFilter {
+        kind: Some("hierarchy".into()),
+        confirmed: Some(true),
+        ..Default::default()
+    });
+    for child in [&ui, &sort] {
+        assert!(
+            hierarchy.iter().any(|entry| {
+                entry.active
+                    && entry.confirmed
+                    && entry.affected.contains(child)
+                    && entry.affected.contains(&feature)
+            }),
+            "{hierarchy:?}"
+        );
+    }
+    assert!(!hierarchy.iter().any(|entry| entry.affected.contains(&gift)));
+    let parent_page = item_page(&f.kb.root, &confirmed, &feature);
+    assert!(parent_page.contains("- Status: blocked"), "{parent_page}");
+    assert!(parent_page.contains("## Confirmed links"), "{parent_page}");
+    assert!(parent_page.contains("Contains:"), "{parent_page}");
+    if !(parent_page.contains(restart_quote) || parent_page.contains(condition)) {
+        defects
+            .borrow_mut()
+            .push("Graph parent page omitted the planned restart and its condition".into());
+    }
+    let ui_page = item_page(&f.kb.root, &confirmed, &ui);
+    assert!(ui_page.contains("- Status: done"), "{ui_page}");
+    assert!(
+        ui_page.contains(&format!(
+            "Part of: [{}]",
+            confirmed.reg.get(&feature).unwrap().name
+        )),
+        "{ui_page}"
+    );
+    let gift_page = item_page(&f.kb.root, &confirmed, &gift);
+    assert!(!gift_page.contains("Part of:"), "{gift_page}");
+
+    let day_at = |date: &str| {
+        format!("{date}T10:00:00{}", case.at.offset())
+            .parse::<chrono::DateTime<chrono::FixedOffset>>()
+            .unwrap()
+    };
+    let follow_up = common::add(
+        &f.kb,
+        case.follow_up.as_ref().unwrap(),
+        day_at("2026-12-23"),
+    );
+    let follow_ctx = Memory::load(&f.kb)
+        .unwrap()
+        .filing(std::slice::from_ref(&follow_up), &Config::default());
+    let follow_visible: BTreeSet<_> = follow_ctx
+        .entities
+        .iter()
+        .map(|entity| &entity.id)
+        .collect();
+    if !follow_visible.contains(&feature) {
+        defects.borrow_mut().push(format!(
+            "Vietnamese follow-up did not reuse the confirmed parent link: {follow_visible:?}"
+        ));
+    }
+    assert!(!follow_visible.contains(&gift));
+    personal::file_note(
+        &f.kb,
+        &f.dir.path().join("topup-format-two-follow"),
+        &follow_up,
+        vec![json!({ "type": "note", "quote": follow_up.text })],
+    );
+    let after_follow = Memory::load(&f.kb).unwrap();
+    assert!(
+        questions::derive(&after_follow.k, &after_follow.reg, &after_follow.st)
+            .iter()
+            .all(|q| q.link.is_none()),
+        "settled link question must not repeat"
+    );
+    assert_eq!(after_follow.st.graph.parents(&ui, Some(&topup)).count(), 1);
+    assert_eq!(
+        after_follow.st.graph.parents(&sort, Some(&topup)).count(),
+        1
+    );
+
+    let recover =
+        |at: chrono::DateTime<chrono::FixedOffset>, expected_status, since, expect_plan: bool| {
+            let question = format!("What is the current status of {parent_name}?");
+            let model = RecoveryModel {
+                today: at.date_naive(),
+                parent: parent_name,
+            };
+            let (_, bundle) = ask::ask(&f.kb, &model, &Config::default(), &question, at).unwrap();
+            let row = bundle
+                .items
+                .iter()
+                .find(|row| row.id == format!("row:{feature}"))
+                .unwrap();
+            let fields = row.fields.as_ref().unwrap();
+            assert_eq!(fields["status"], json!(expected_status), "{at}");
+            assert_eq!(row.date, Some(since), "{at}");
+            let snapshot = Memory::load(&f.kb).unwrap();
+            let facts: Vec<_> = row.facts.iter().map(|id| &snapshot.st.facts[id]).collect();
+            if expect_plan
+                && !bundle.items.iter().any(|item| {
+                    item.quote.as_deref() == Some(restart_quote)
+                        && item.text.contains("planned")
+                        && item.text.contains(&planned.to_string())
+                        && item.text.contains(condition)
+                })
+            {
+                defects.borrow_mut().push(format!(
+                    "Ask on {at} omitted the planned restart and condition"
+                ));
+            }
+            let actual_restart = facts
+                .iter()
+                .find_map(|fact| match (&fact.body, &fact.when) {
+                    (
+                        FactBody::Item {
+                            op: ItemOp::Status,
+                            to_status: Some(ItemStatus::InProgress),
+                            ..
+                        },
+                        Some(When::Day(date)),
+                    ) => Some(*date),
+                    (
+                        FactBody::Item {
+                            op: ItemOp::Status,
+                            to_status: Some(ItemStatus::InProgress),
+                            ..
+                        },
+                        _,
+                    ) => Some(fact.at.date_naive()),
+                    _ => None,
+                });
+            actual_restart
+        };
+    for date in ["2026-12-23", "2027-01-01", "2027-01-02"] {
+        assert_eq!(
+            recover(day_at(date), ItemStatus::Blocked, effective, true),
+            case.actual_restart,
+            "{date}"
+        );
+        let asked = Memory::load(&f.kb).unwrap();
+        assert_eq!(asked.st.items[&feature].status, ItemStatus::Blocked);
+        assert_eq!(asked.st.items[&ui].status, ItemStatus::Done);
+        assert_eq!(asked.st.items[&sort].status, ItemStatus::Done);
+    }
+
+    let resumed = common::add(
+        &f.kb,
+        &format!("{parent_name} resumed on January 3, 2027."),
+        day_at("2027-01-03"),
+    );
+    personal::file_note(
+        &f.kb,
+        &f.dir.path().join("topup-format-two-resume"),
+        &resumed,
+        vec![json!({
+            "type": "item", "op": "status", "item": parent_name, "project": "Topup",
+            "to_status": "in_progress", "quote": resumed.text,
+            "event": {
+                "role": "observed", "basis": "explicit", "when": "2027-01-03",
+                "date_text": "January 3, 2027"
+            }
+        })],
+    );
+    let actual_day = resumed.captured_at.date_naive();
+    assert_eq!(
+        recover(
+            resumed.captured_at,
+            ItemStatus::InProgress,
+            actual_day,
+            false
+        ),
+        Some(actual_day)
+    );
+
+    let undo =
+        questions::undo_batch(&f.kb, &decision, day_at("2027-01-03") + common::secs(1)).unwrap();
+    let undone = Memory::load(&f.kb).unwrap();
+    assert_eq!(undone.st.graph.parents(&ui, Some(&topup)).count(), 0);
+    assert_eq!(undone.st.graph.parents(&sort, Some(&topup)).count(), 0);
+    assert_eq!(
+        questions::derive(&undone.k, &undone.reg, &undone.st)
+            .iter()
+            .filter(|q| q.link.is_some())
+            .count(),
+        1
+    );
+    questions::undo_batch(&f.kb, &undo, day_at("2027-01-03") + common::secs(2)).unwrap();
+    let redone = Memory::load(&f.kb).unwrap();
+    assert_eq!(redone.st.graph.parents(&ui, Some(&topup)).count(), 1);
+    assert_eq!(redone.st.graph.parents(&sort, Some(&topup)).count(), 1);
+    assert!(questions::derive(&redone.k, &redone.reg, &redone.st)
+        .iter()
+        .all(|q| q.link.is_none()));
+
+    let stale = redone.decision_preview(&candidate_ids).unwrap();
+    let stale_revision = stale.revision.clone();
+    let interloper = common::add(
+        &f.kb,
+        "Unrelated capture after preview",
+        day_at("2027-01-03") + common::secs(3),
+    );
+    personal::file_note(
+        &f.kb,
+        &f.dir.path().join("topup-format-two-stale"),
+        &interloper,
+        vec![json!({ "type": "note", "quote": interloper.text })],
+    );
+    let before_stale = Memory::load(&f.kb).unwrap().decision_revision();
+    let err = feedback::decide(
+        &f.kb,
+        &DecisionRequest {
+            expected_revision: stale_revision,
+            candidate_ids: stale.candidate_ids.clone(),
+            confirm: stale.candidate_ids.clone(),
+            ..Default::default()
+        },
+        day_at("2027-01-03") + common::secs(4),
+    )
+    .unwrap_err();
+    assert!(
+        err.downcast_ref::<feedback::RefreshRequired>().is_some(),
+        "{err:#}"
+    );
+    assert_eq!(
+        Memory::load(&f.kb).unwrap().decision_revision(),
+        before_stale
+    );
+
+    let live = Memory::load(&f.kb).unwrap();
+    let ui_link = live
+        .k
+        .assertions
+        .iter()
+        .find(|assertion| {
+            matches!(&assertion.body, AssertionBody::PartOf { from, to } if from == &ui && to == &feature)
+                && live.st.graph.edges.get(&assertion.id).is_some_and(|edge| edge.confirmed)
+        })
+        .unwrap()
+        .id
+        .clone();
+    feedback::decide(
+        &f.kb,
+        &DecisionRequest {
+            expected_revision: live.decision_revision(),
+            candidate_ids: vec![ui_link.clone()],
+            forget: vec![ui_link.clone()],
+            exclude: true,
+            ..Default::default()
+        },
+        day_at("2027-01-03") + common::secs(5),
+    )
+    .unwrap();
+    let excluded = Memory::load(&f.kb).unwrap();
+    assert_eq!(excluded.st.graph.parents(&ui, Some(&topup)).count(), 0);
+    assert_eq!(excluded.st.graph.parents(&sort, Some(&topup)).count(), 1);
+    assert!(!pith_core::relationships::active_exclusions(
+        &excluded.k.assertions,
+        day_at("2027-01-03").date_naive()
+    )
+    .is_empty());
+    let retry = common::add(
+        &f.kb,
+        "Voucher UI is part of Topup voucher feature",
+        day_at("2027-01-03") + common::secs(6),
+    );
+    personal::file_note(
+        &f.kb,
+        &f.dir.path().join("topup-format-two-exclude"),
+        &retry,
+        vec![json!({ "type": "note", "quote": retry.text })],
+    );
+    let still_excluded = Memory::load(&f.kb).unwrap();
+    assert!(!still_excluded
+        .st
+        .graph
+        .edges
+        .values()
+        .any(|edge| edge.from == ui && edge.to.as_ref() == Some(&feature)));
+    assert!(
+        questions::derive(&still_excluded.k, &still_excluded.reg, &still_excluded.st)
+            .iter()
+            .all(|q| q.link.as_ref().is_none_or(|link| {
+                link.candidates
+                    .iter()
+                    .all(|candidate| candidate.child != ui)
+            }))
+    );
+
+    let incremental = Memory::load(&f.kb).unwrap();
+    filer::rebuild(&f.kb).unwrap();
+    let rebuilt = Memory::from_parts(inbox::read_all(&f.kb).unwrap(), store::load(&f.kb).unwrap());
+    assert_eq!(incremental.st.graph, rebuilt.st.graph);
+    assert_eq!(incremental.st.items, rebuilt.st.items);
+    assert_eq!(
+        questions::derive(&incremental.k, &incremental.reg, &incremental.st)
+            .iter()
+            .map(|q| q.id.clone())
+            .collect::<Vec<_>>(),
+        questions::derive(&rebuilt.k, &rebuilt.reg, &rebuilt.st)
+            .iter()
+            .map(|q| q.id.clone())
+            .collect::<Vec<_>>()
+    );
+    let incremental_rows = incremental.memory_entries(&MemoryFilter::default());
+    let rebuilt_rows = rebuilt.memory_entries(&MemoryFilter::default());
+    assert_eq!(incremental_rows, rebuilt_rows);
+    let defects = defects.into_inner();
+    assert!(defects.is_empty(), "{}", defects.join("\n"));
+}
+
+fn item_page(root: &std::path::Path, memory: &Memory, id: &EntityId) -> String {
+    let slug = views::slug(id);
+    let path = root.join("state/items").join(format!("{slug}.md"));
+    std::fs::read_to_string(&path).unwrap_or_else(|_| {
+        panic!(
+            "missing graph page for {} ({})",
+            memory
+                .reg
+                .get(id)
+                .map(|e| e.name.as_str())
+                .unwrap_or(id.as_str()),
+            path.display()
+        )
+    })
 }
 
 struct RecoveryModel<'a> {
