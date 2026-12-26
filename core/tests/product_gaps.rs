@@ -1377,3 +1377,334 @@ fn write_all_keeps_future_format_refusal_and_rebuild_writes_plans() {
     views::write_all(&kb, &memory.st, &memory.reg, &memory.notes).unwrap();
     assert_eq!(page(&kb, &item), before);
 }
+
+#[test]
+fn undone_replace_does_not_lend_its_time_to_an_earlier_status() {
+    let (dir, kb) = setup();
+    format_two(&kb);
+    file_item(
+        &kb,
+        &dir.path().join("create"),
+        "Alpha: Payment retry is open.",
+        at("2026-12-20T10:00:00+07:00"),
+        json!({
+            "type": "item", "op": "create", "item": "Payment retry", "project": "Alpha",
+            "to_status": "open", "quote": "Payment retry is open."
+        }),
+    );
+    let earlier = file_observed_status(
+        &kb,
+        &dir.path().join("earlier"),
+        "Payment retry is still blocked on 2026-12-22.",
+        at("2026-12-22T09:00:00+07:00"),
+        "blocked",
+        Some("2026-12-22"),
+    );
+    let earlier_id = Memory::load(&kb)
+        .unwrap()
+        .st
+        .facts
+        .values()
+        .find(|fact| fact.note == earlier.id)
+        .unwrap()
+        .id
+        .clone();
+    questions::replace_field(
+        &kb,
+        &earlier_id,
+        "status",
+        "in_progress",
+        at("2026-12-22T09:30:00+07:00"),
+    )
+    .unwrap();
+    file_observed_status(
+        &kb,
+        &dir.path().join("block"),
+        "Alpha: Payment retry is stopped by review.",
+        at("2026-12-22T10:00:00+07:00"),
+        "blocked",
+        Some("2026-12-22"),
+    );
+    file_item(
+        &kb,
+        &dir.path().join("plan"),
+        "Alpha: Payment retry will restart on 2027-01-01 after approval.",
+        at("2026-12-22T11:00:00+07:00"),
+        json!({
+            "type": "item", "op": "status", "item": "Payment retry", "project": "Alpha",
+            "to_status": "in_progress",
+            "quote": "Payment retry will restart on 2027-01-01 after approval.",
+            "event": {
+                "role": "planned", "basis": "explicit", "when": "2027-01-01",
+                "date_text": "2027-01-01", "condition": "after approval"
+            }
+        }),
+    );
+    assert_plan(&kb, PLAN_QUOTE, true, "earlier in_progress recorded before the plan");
+
+    let memory = Memory::load(&kb).unwrap();
+    let item = memory
+        .st
+        .items
+        .keys()
+        .find(|id| {
+            memory
+                .reg
+                .get(id)
+                .is_some_and(|entity| entity.name == "Payment retry")
+        })
+        .cloned()
+        .unwrap();
+    let blocked_id = status_fact(&memory, &item, ItemStatus::Blocked);
+    let replace = questions::replace_field(
+        &kb,
+        &blocked_id,
+        "status",
+        "in_progress",
+        at("2026-12-28T10:00:00+07:00"),
+    )
+    .unwrap();
+    assert_plan(&kb, PLAN_QUOTE, false, "owner Replace to in_progress overtakes");
+    questions::undo_batch(&kb, &replace, at("2026-12-29T10:00:00+07:00")).unwrap();
+    assert_plan(
+        &kb,
+        PLAN_QUOTE,
+        true,
+        "undone Replace must not give its time to the earlier in_progress status",
+    );
+
+    let later = questions::replace_field(
+        &kb,
+        &earlier_id,
+        "status",
+        "in_progress",
+        at("2026-12-28T11:00:00+07:00"),
+    )
+    .unwrap();
+    questions::undo_batch(&kb, &later, at("2026-12-29T11:00:00+07:00")).unwrap();
+    assert_plan(
+        &kb,
+        PLAN_QUOTE,
+        true,
+        "undone later Replace must not move the earlier status past the plan",
+    );
+}
+
+fn timing_status_store(status_facts: usize) -> (tempfile::TempDir, pith_core::kb::Kb) {
+    let (dir, kb) = setup();
+    format_two(&kb);
+    let when = at("2026-12-22T10:00:00+07:00");
+    let note = add(&kb, "Alpha timing store", when);
+    let batch = BatchId::new("b_timing");
+    let project = entity_id(EntityKind::Project, "Alpha");
+    let mut entities = vec![EntityRecord {
+        batch: batch.clone(),
+        op: EntityOp::Create {
+            id: project.clone(),
+            kind: EntityKind::Project,
+            name: "Alpha".into(),
+        },
+        status: Status::Confirmed,
+        at: when,
+    }];
+    let mut records = Vec::new();
+    let mut assertions = Vec::new();
+    let plans = 50usize;
+    for i in 0..plans {
+        let title = format!("Plan item {i:02}");
+        let item = entity_id(EntityKind::Item, &title);
+        entities.push(EntityRecord {
+            batch: batch.clone(),
+            op: EntityOp::Create {
+                id: item.clone(),
+                kind: EntityKind::Item,
+                name: title.clone(),
+            },
+            status: Status::Confirmed,
+            at: when,
+        });
+        let create = Fact {
+            id: FactId::new(format!("f_create_{i:02}")),
+            note: note.id.clone(),
+            batch: batch.clone(),
+            body: FactBody::Item {
+                op: ItemOp::Create,
+                item: item.clone(),
+                to: None,
+                to_status: Some(ItemStatus::Open),
+                due: None,
+                project: Some(project.clone()),
+                text: None,
+            },
+            when: Some(When::Day(day("2026-12-20"))),
+            when_text: None,
+            quote: "Alpha timing store".into(),
+            speaker: None,
+            status: Status::Confirmed,
+            doubts: vec![],
+            by: "timing fixture".into(),
+            at: at("2026-12-20T10:00:00+07:00"),
+        };
+        let blocked = Fact {
+            id: FactId::new(format!("f_block_{i:02}")),
+            note: note.id.clone(),
+            batch: batch.clone(),
+            body: FactBody::Item {
+                op: ItemOp::Status,
+                item: item.clone(),
+                to: None,
+                to_status: Some(ItemStatus::Blocked),
+                due: None,
+                project: Some(project.clone()),
+                text: None,
+            },
+            when: Some(When::Day(day("2026-12-22"))),
+            when_text: None,
+            quote: "Alpha timing store".into(),
+            speaker: None,
+            status: Status::Confirmed,
+            doubts: vec![],
+            by: "timing fixture".into(),
+            at: when,
+        };
+        let plan_at = at("2026-12-22T11:00:00+07:00");
+        let planned = Fact {
+            id: FactId::new(format!("f_plan_{i:02}")),
+            note: note.id.clone(),
+            batch: batch.clone(),
+            body: FactBody::Item {
+                op: ItemOp::Plan,
+                item: item.clone(),
+                to: None,
+                to_status: Some(ItemStatus::InProgress),
+                due: None,
+                project: Some(project.clone()),
+                text: None,
+            },
+            when: Some(When::Day(day("2027-01-01"))),
+            when_text: None,
+            quote: "Alpha timing store".into(),
+            speaker: None,
+            status: Status::Confirmed,
+            doubts: vec![],
+            by: "timing fixture".into(),
+            at: plan_at,
+        };
+        assertions.push(pith_core::assertions::Assertion {
+            v: pith_core::assertions::VERSION,
+            id: pith_core::ids::new_assertion_id(),
+            device: kb.device.clone(),
+            batch: batch.clone(),
+            at: plan_at,
+            origin: pith_core::assertions::AssertionOrigin::Extraction,
+            status: Status::Confirmed,
+            project: Some(project.clone()),
+            generated_from: Some(note.id.clone()),
+            body: pith_core::assertions::AssertionBody::Event {
+                fact: planned.id.clone(),
+                role: pith_core::assertions::EventRole::Planned,
+                basis: pith_core::assertions::EventBasis::Explicit,
+                when: Some(When::Day(day("2027-01-01"))),
+                condition: None,
+                reason: None,
+            },
+            valid_from: None,
+            valid_until: None,
+            sources: vec![pith_core::assertions::AssertionSource {
+                note: note.id.clone(),
+                fact: Some(planned.id.clone()),
+                quote: planned.quote.clone(),
+            }],
+            depends_on: vec![],
+            replaces: vec![],
+        });
+        records.push(Record::Fact(create));
+        records.push(Record::Fact(blocked));
+        records.push(Record::Fact(planned));
+    }
+    let mut written = plans * 2;
+    let mut extra = 0usize;
+    while written < status_facts {
+        let item_index = extra % plans;
+        let title = format!("Plan item {item_index:02}");
+        let item = entity_id(EntityKind::Item, &title);
+        records.push(Record::Fact(Fact {
+            id: FactId::new(format!("f_status_{extra:05}")),
+            note: note.id.clone(),
+            batch: batch.clone(),
+            body: FactBody::Item {
+                op: ItemOp::Status,
+                item,
+                to: None,
+                to_status: Some(ItemStatus::Blocked),
+                due: None,
+                project: Some(project.clone()),
+                text: None,
+            },
+            when: Some(When::Day(day("2026-12-22"))),
+            when_text: None,
+            quote: "Alpha timing store".into(),
+            speaker: None,
+            status: Status::Confirmed,
+            doubts: vec![],
+            by: "timing fixture".into(),
+            at: when + common::secs(extra as i64 + 1),
+        }));
+        written += 1;
+        extra += 1;
+    }
+    let filed = FiledLine {
+        note: note.id,
+        batch: batch.clone(),
+        outcome: Outcome::Filed,
+        at: when,
+    };
+    store::append_batch_with_assertions(
+        &kb,
+        &batch,
+        &records,
+        &entities,
+        &[filed],
+        &assertions,
+        when,
+    )
+    .unwrap();
+    filer::rebuild(&kb).unwrap();
+    (dir, kb)
+}
+
+fn time_current_retrieve(kb: &pith_core::kb::Kb) -> std::time::Duration {
+    let (memory, idx) = memory::consistent(kb).unwrap();
+    let plan = QueryPlan {
+        entities: vec![],
+        types: vec!["item".into()],
+        from: None,
+        to: None,
+        known_at: None,
+        effective_on: None,
+        mode: Mode::Current,
+        terms: vec![],
+    };
+    let start = std::time::Instant::now();
+    let bundle = memory.retrieve(&idx, &plan, 8_000_000).unwrap();
+    let elapsed = start.elapsed();
+    assert!(
+        bundle.items.iter().any(|item| item.text.contains("planned")),
+        "timing store must retrieve live plans"
+    );
+    elapsed
+}
+
+#[test]
+#[ignore = "release timing for pending plan scans"]
+fn pending_plans_timing_grows_linearly_with_status_facts() {
+    let (_dir_small, small) = timing_status_store(2_000);
+    let (_dir_large, large) = timing_status_store(8_000);
+    let small_elapsed = time_current_retrieve(&small);
+    let large_elapsed = time_current_retrieve(&large);
+    let ratio = large_elapsed.as_secs_f64() / small_elapsed.as_secs_f64().max(1e-9);
+    eprintln!(
+        "pending plans retrieve: 2000 facts {:?}, 8000 facts {:?}, ratio {ratio:.2}",
+        small_elapsed, large_elapsed
+    );
+}

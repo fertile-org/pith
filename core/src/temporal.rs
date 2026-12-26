@@ -4,13 +4,13 @@ use crate::assertions::{Assertion, AssertionBody, AssertionOrigin, AssertionSour
 use crate::dates::{ambiguous_numeric_date, dated_spans, explicit_dates, resolve_relative};
 use crate::entities::Registry;
 use crate::extract::RawFact;
-use crate::ids::{new_assertion_id, EntityId};
-use crate::records::{CorrectionOp, Fact, FactBody, ItemOp, ItemStatus, Record, When};
+use crate::ids::{new_assertion_id, EntityId, FactId};
+use crate::records::{Correction, CorrectionOp, Fact, FactBody, ItemOp, ItemStatus, Record, When};
 use crate::state::State;
 use crate::store::Knowledge;
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime};
 use regex::Regex;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::LazyLock;
 
 fn observed(scheduled: bool, conditional: bool) -> bool {
@@ -297,40 +297,59 @@ fn item_status(fact: &Fact) -> Option<(EntityId, ItemOp, Option<ItemStatus>)> {
     }
 }
 
-fn original_status(k: &Knowledge, id: &crate::ids::FactId) -> Option<ItemStatus> {
-    k.records.iter().find_map(|record| match record {
-        Record::Fact(fact) if &fact.id == id => item_status(fact).and_then(|(_, _, status)| status),
-        _ => None,
-    })
-}
-
-/// Recording time of an effective status: the fact time, or a later Replace
-/// that produced the current `to_status`. The fact id is the stable tie-break.
-fn status_recorded(k: &Knowledge, fact: &Fact, status: ItemStatus) -> (DateTime<FixedOffset>, crate::ids::FactId) {
+/// Recording time of an effective status: the fact time, or a later in-effect
+/// Replace that produced the current `to_status`. The fact id is the stable tie-break.
+fn status_recorded(
+    fact: &Fact,
+    status: ItemStatus,
+    originals: &HashMap<FactId, Option<ItemStatus>>,
+    replaces: &HashMap<FactId, Vec<Correction>>,
+) -> (DateTime<FixedOffset>, FactId) {
     let mut at = fact.at;
     let mut tie = fact.id.clone();
-    if original_status(k, &fact.id) != Some(status) {
-        for record in &k.records {
-            let Record::Correction(correction) = record else { continue };
-            let CorrectionOp::Replace { fact: target, with, .. } = &correction.op else { continue };
-            if target != &fact.id {
-                continue;
-            }
-            let FactBody::Item { to_status: Some(replaced), .. } = with else { continue };
-            if *replaced == status && (correction.at, &correction.id) > (at, &tie) {
-                at = correction.at;
-                tie = correction.id.clone();
+    if originals.get(&fact.id).copied().flatten() != Some(status) {
+        if let Some(corrections) = replaces.get(&fact.id) {
+            for correction in corrections {
+                let CorrectionOp::Replace { with, .. } = &correction.op else { continue };
+                let FactBody::Item { to_status: Some(replaced), .. } = with else { continue };
+                if *replaced == status && (correction.at, &correction.id) > (at, &tie) {
+                    at = correction.at;
+                    tie = correction.id.clone();
+                }
             }
         }
     }
     (at, tie)
 }
 
+fn status_index(k: &Knowledge) -> (HashMap<FactId, Option<ItemStatus>>, HashMap<FactId, Vec<Correction>>) {
+    let mut originals = HashMap::new();
+    let mut corrections = Vec::new();
+    for record in &k.records {
+        match record {
+            Record::Fact(fact) => {
+                originals.insert(
+                    fact.id.clone(),
+                    item_status(fact).and_then(|(_, _, status)| status),
+                );
+            }
+            Record::Correction(correction) => corrections.push(correction.clone()),
+        }
+    }
+    let mut replaces: HashMap<FactId, Vec<Correction>> = HashMap::new();
+    for correction in crate::records::effective_corrections(&corrections) {
+        if let CorrectionOp::Replace { fact, .. } = &correction.op {
+            replaces.entry(fact.clone()).or_default().push(correction);
+        }
+    }
+    (originals, replaces)
+}
+
 fn recorded_after(
     status_at: DateTime<FixedOffset>,
-    status_id: &crate::ids::FactId,
+    status_id: &FactId,
     plan_at: DateTime<FixedOffset>,
-    plan_id: &crate::ids::FactId,
+    plan_id: &FactId,
 ) -> bool {
     (status_at, status_id) > (plan_at, plan_id)
 }
@@ -341,7 +360,7 @@ fn overtakes(plan_target: Option<ItemStatus>, status: ItemStatus) -> bool {
 
 struct StatusFact {
     recorded_at: DateTime<FixedOffset>,
-    recorded_id: crate::ids::FactId,
+    recorded_id: FactId,
     start: NaiveDate,
     status: ItemStatus,
 }
@@ -374,23 +393,8 @@ pub(crate) fn pending_plans<'a>(
     state: &'a State,
     reg: &Registry,
 ) -> Vec<PendingPlan<'a>> {
-    let mut status_by_item: BTreeMap<EntityId, Vec<StatusFact>> = BTreeMap::new();
-    for fact in state.facts.values() {
-        let Some((item, op, Some(status))) = item_status(fact) else { continue };
-        if op == ItemOp::Plan {
-            continue;
-        }
-        let (recorded_at, recorded_id) = status_recorded(k, fact, status);
-        let start = fact.when.as_ref().map(crate::state::start_of).unwrap_or_else(|| recorded_at.date_naive());
-        status_by_item.entry(reg.canon(&item)).or_default().push(StatusFact {
-            recorded_at,
-            recorded_id,
-            start,
-            status,
-        });
-    }
-
-    let mut plans = Vec::new();
+    let mut live_plans = Vec::new();
+    let mut planned_items = BTreeSet::new();
     for assertion in &k.assertions {
         let Some(&confirmed) = state.graph.live.get(&assertion.id) else { continue };
         let AssertionBody::Event { fact, role: EventRole::Planned, .. } = &assertion.body else {
@@ -399,6 +403,36 @@ pub(crate) fn pending_plans<'a>(
         let Some(stored) = state.facts.get(fact) else { continue };
         let Some((item, _, target)) = item_status(stored) else { continue };
         let item = reg.canon(&item);
+        planned_items.insert(item.clone());
+        live_plans.push((assertion, stored, item, target, confirmed));
+    }
+    if live_plans.is_empty() {
+        return Vec::new();
+    }
+
+    let (originals, replaces) = status_index(k);
+    let mut status_by_item: BTreeMap<EntityId, Vec<StatusFact>> = BTreeMap::new();
+    for fact in state.facts.values() {
+        let Some((item, op, Some(status))) = item_status(fact) else { continue };
+        if op == ItemOp::Plan {
+            continue;
+        }
+        let item = reg.canon(&item);
+        if !planned_items.contains(&item) {
+            continue;
+        }
+        let (recorded_at, recorded_id) = status_recorded(fact, status, &originals, &replaces);
+        let start = fact.when.as_ref().map(crate::state::start_of).unwrap_or_else(|| recorded_at.date_naive());
+        status_by_item.entry(item).or_default().push(StatusFact {
+            recorded_at,
+            recorded_id,
+            start,
+            status,
+        });
+    }
+
+    let mut plans = Vec::new();
+    for (assertion, stored, item, target, confirmed) in live_plans {
         let recorded_day = stored.at.date_naive();
         let overtaken = status_by_item.get(&item).into_iter().flatten().any(|status| {
             recorded_after(status.recorded_at, &status.recorded_id, stored.at, &stored.id)
