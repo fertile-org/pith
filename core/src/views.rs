@@ -1,13 +1,14 @@
 //! Markdown views of the current state: `state/…` and `index.md`.
 //! Pure functions of the facts: sorted, no timestamps of generation.
 
-use crate::assertions::EdgeKind;
+use crate::assertions::{AssertionBody, EdgeKind};
 use crate::entities::{EntityKind, Registry};
 use crate::ids::{EntityId, FactId, NoteId};
 use crate::inbox::Note;
 use crate::kb::Kb;
 use crate::records::*;
 use crate::state::State;
+use crate::store::{self, Knowledge};
 use anyhow::{Context, Result};
 use chrono::NaiveDate;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -157,7 +158,7 @@ fn doc(title: &str) -> String {
 }
 
 /// All view files, keyed by path relative to the KB root (forward slashes).
-fn render(state: &State, reg: &Registry, notes: &[Note]) -> BTreeMap<String, String> {
+fn render(state: &State, reg: &Registry, notes: &[Note], knowledge: &Knowledge) -> BTreeMap<String, String> {
     let cx = Ctx { state, reg, notes: notes.iter().map(|n| (&n.id, n)).collect() };
     let mut files = BTreeMap::new();
 
@@ -224,6 +225,7 @@ fn render(state: &State, reg: &Registry, notes: &[Note]) -> BTreeMap<String, Str
         if let Some(subtype) = reg.subtype(st.project.as_ref(), id) {
             let _ = writeln!(out, "- Subtype: {subtype}");
         }
+        item_plans(&mut out, &cx, knowledge, id);
         item_relationships(&mut out, &cx, id, &items);
         out.push_str("\n## History\n\n");
         let mut facts: Vec<&Fact> = st.facts.iter().filter_map(|f| state.facts.get(f)).collect();
@@ -338,6 +340,39 @@ fn render(state: &State, reg: &Registry, notes: &[Note]) -> BTreeMap<String, Str
     files
 }
 
+fn item_plans(out: &mut String, cx: &Ctx<'_>, knowledge: &Knowledge, id: &EntityId) {
+    let plans: Vec<_> = crate::temporal::pending_plans(knowledge, cx.state, cx.reg)
+        .into_iter()
+        .filter(|plan| &plan.item == id)
+        .collect();
+    if plans.is_empty() {
+        return;
+    }
+    let _ = write!(out, "\n## Plans\n\n");
+    for plan in plans {
+        let AssertionBody::Event { when, condition, .. } = &plan.assertion.body else {
+            continue;
+        };
+        let date = when.as_ref().or(plan.fact.when.as_ref()).map(when_str)
+            .unwrap_or_else(|| "unknown effective time".into());
+        let quote = plan.assertion.sources.iter()
+            .find(|source| source.fact.as_ref() == Some(&plan.fact.id))
+            .map(|source| source.quote.as_str())
+            .unwrap_or(plan.fact.quote.as_str())
+            .replace('\n', " ");
+        let _ = write!(out, "- {date} · planned — \"{quote}\"");
+        if let Some(condition) = condition {
+            let _ = write!(out, " · condition: {condition}");
+        }
+        out.push_str(mark(plan.confirmed));
+        let links = cx.links(std::slice::from_ref(&plan.fact.id), "../../");
+        if !links.is_empty() {
+            let _ = write!(out, " · {links}");
+        }
+        out.push('\n');
+    }
+}
+
 fn item_relationships(out: &mut String, cx: &Ctx<'_>, id: &EntityId, items: &BTreeMap<EntityId, String>) {
     let link = |other: &EntityId| {
         let name = cx.name(other);
@@ -401,8 +436,9 @@ fn item_line(cx: &Ctx, id: &EntityId, st: &crate::state::ItemState, up: &str) ->
 
 /// Write every view, then delete files under `state/` that are no longer produced.
 pub fn write_all(kb: &Kb, state: &State, reg: &Registry, notes: &[Note]) -> Result<()> {
-    let files = render(state, reg, notes);
     crate::knowledge_format::check(&kb.root)?;
+    let knowledge = store::load_with_notes(kb, notes)?;
+    let files = render(state, reg, notes, &knowledge);
     for (rel, content) in &files {
         let path = kb.root.join(rel);
         if let Some(dir) = path.parent() {
