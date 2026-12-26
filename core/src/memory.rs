@@ -191,7 +191,7 @@ impl Memory {
         } else {
             self.waiting()
         };
-        ask::try_retrieve_temporal(idx, state, &self.reg, plan, &waiting, budget, &self.k)
+        ask::try_retrieve_temporal(idx, state, &self.reg, plan, &waiting, budget, &self.k, &self.notes)
     }
 }
 

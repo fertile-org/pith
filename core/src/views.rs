@@ -203,8 +203,13 @@ fn render(state: &State, reg: &Registry, notes: &[Note], knowledge: &Knowledge) 
     // Items.
     let items = item_page_slugs(state);
     let mut plans_by_item: BTreeMap<EntityId, Vec<crate::temporal::PendingPlan<'_>>> = BTreeMap::new();
-    for plan in crate::temporal::pending_plans(knowledge, state, reg) {
+    let mut moved_by_item: BTreeMap<EntityId, Vec<crate::temporal::MovedPlan<'_>>> = BTreeMap::new();
+    let (pending, moved) = crate::temporal::pending_plans(knowledge, state, reg, notes);
+    for plan in pending {
         plans_by_item.entry(plan.item.clone()).or_default().push(plan);
+    }
+    for plan in moved {
+        moved_by_item.entry(plan.item.clone()).or_default().push(plan);
     }
     for (id, s) in &items {
         let st = &state.items[id];
@@ -234,8 +239,25 @@ fn render(state: &State, reg: &Registry, notes: &[Note], knowledge: &Knowledge) 
         out.push_str("\n## History\n\n");
         let mut facts: Vec<&Fact> = st.facts.iter().filter_map(|f| state.facts.get(f)).collect();
         facts.sort_by(|a, b| (cx.fact_date(a), &a.id).cmp(&(cx.fact_date(b), &b.id)));
-        for f in facts {
-            let _ = writeln!(out, "{}", cx.history_line(f, "../../"));
+        let moved = moved_by_item.get(id).map(Vec::as_slice).unwrap_or(&[]);
+        let mut fact_i = 0;
+        let mut moved_i = 0;
+        while fact_i < facts.len() || moved_i < moved.len() {
+            let take_moved = match (facts.get(fact_i), moved.get(moved_i)) {
+                (Some(fact), Some(plan)) => {
+                    let plan_date = moved_plan_date(plan);
+                    (plan_date, plan.assertion.id.as_str()) < (cx.fact_date(fact), fact.id.as_str())
+                }
+                (None, Some(_)) => true,
+                _ => false,
+            };
+            if take_moved {
+                let _ = writeln!(out, "{}", moved_history_line(&cx, &moved[moved_i], "../../"));
+                moved_i += 1;
+            } else {
+                let _ = writeln!(out, "{}", cx.history_line(facts[fact_i], "../../"));
+                fact_i += 1;
+            }
         }
         files.insert(format!("state/items/{s}.md"), out);
     }
@@ -342,6 +364,41 @@ fn render(state: &State, reg: &Registry, notes: &[Note], knowledge: &Knowledge) 
     }
     files.insert("index.md".into(), out);
     files
+}
+
+fn moved_plan_date(plan: &crate::temporal::MovedPlan<'_>) -> NaiveDate {
+    match &plan.assertion.body {
+        AssertionBody::Event { when, .. } => when
+            .as_ref()
+            .or(plan.fact.when.as_ref())
+            .map(crate::state::start_of)
+            .unwrap_or_else(|| plan.fact.at.date_naive()),
+        _ => plan.fact.when.as_ref().map(crate::state::start_of).unwrap_or_else(|| plan.fact.at.date_naive()),
+    }
+}
+
+fn moved_history_line(cx: &Ctx<'_>, plan: &crate::temporal::MovedPlan<'_>, up: &str) -> String {
+    let AssertionBody::Event { when, condition, .. } = &plan.assertion.body else {
+        return String::new();
+    };
+    let date = when.as_ref().or(plan.fact.when.as_ref()).map(when_str)
+        .unwrap_or_else(|| "unknown effective time".into());
+    let quote = plan.assertion.sources.iter()
+        .find(|source| source.fact.as_ref() == Some(&plan.fact.id))
+        .map(|source| source.quote.as_str())
+        .unwrap_or(plan.fact.quote.as_str())
+        .replace('\n', " ");
+    let mut line = format!("- {date} · planned — \"{quote}\"");
+    if let Some(condition) = condition {
+        let _ = write!(line, " · condition: {condition}");
+    }
+    line.push_str(mark(plan.confirmed));
+    let links = cx.links(std::slice::from_ref(&plan.fact.id), up);
+    if !links.is_empty() {
+        let _ = write!(line, " · {links}");
+    }
+    let _ = write!(line, " · moved to {}", plan.moved_to);
+    line
 }
 
 fn item_plans(out: &mut String, cx: &Ctx<'_>, plans: &[crate::temporal::PendingPlan<'_>]) {

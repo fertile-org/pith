@@ -181,6 +181,74 @@ fn plan_visible_on(bundle: &ask::Bundle, quote: &str, date: &str) -> bool {
     })
 }
 
+fn history_plan(entity: &str) -> QueryPlan {
+    let mut plan = current_plan(entity);
+    plan.mode = Mode::History;
+    plan
+}
+
+fn page_section<'a>(rendered: &'a str, title: &str) -> &'a str {
+    let header = format!("## {title}\n");
+    let Some(start) = rendered.find(&header) else {
+        return "";
+    };
+    let rest = &rendered[start + header.len()..];
+    rest.split("\n## ").next().unwrap_or(rest)
+}
+
+const OTHER_DEVICE: &str = "d_abcdefghijklm";
+const MOVED_QUOTE: &str = "Payment retry will restart on 2027-02-01 after approval.";
+
+fn add_captured_on(
+    kb: &pith_core::kb::Kb,
+    device: &str,
+    text: &str,
+    when: DateTime<FixedOffset>,
+) -> Note {
+    let id = pith_core::ids::new_note_id(when.naive_local());
+    let dir = kb.inbox_root().join(device);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{}.md", when.format("%Y-%m-%d")));
+    let mut body = std::fs::read_to_string(&path).unwrap_or_default();
+    body.push_str(&format!(
+        "## {} · {}\n{}\n\n",
+        when.format("%H:%M:%S%:z"),
+        id,
+        text
+    ));
+    std::fs::write(&path, body).unwrap();
+    Note {
+        id,
+        device: device.into(),
+        captured_at: when,
+        text: text.into(),
+    }
+}
+
+fn file_plan(
+    kb: &pith_core::kb::Kb,
+    rec: &Path,
+    text: &str,
+    when: DateTime<FixedOffset>,
+    date: &str,
+    status: &str,
+) -> Note {
+    file_item(
+        kb,
+        rec,
+        text,
+        when,
+        json!({
+            "type": "item", "op": "status", "item": "Payment retry", "project": "Alpha",
+            "to_status": status, "quote": text.trim_start_matches("Alpha: "),
+            "event": {
+                "role": "planned", "basis": "explicit", "when": date,
+                "date_text": date, "condition": "after approval"
+            }
+        }),
+    )
+}
+
 fn ask_plan(kb: &pith_core::kb::Kb, quote: &str) -> bool {
     plan_visible(&retrieve(kb, &current_plan("Payment retry")), quote)
 }
@@ -1142,39 +1210,42 @@ fn pending_plan_overtaken_rule_ignores_shuffled_log_order() {
 }
 
 #[test]
-fn second_plan_with_later_date_is_observed_without_changing_the_rule() {
+fn later_plan_on_one_device_moves_the_earlier_plan() {
     let (dir, kb, item, _blocked, _planned) = seed_blocked_with_plan();
-    file_item(
+    file_plan(
         &kb,
         &dir.path().join("moved"),
         "Alpha: Payment retry will restart on 2027-02-01 after approval.",
         at("2026-12-24T10:00:00+07:00"),
-        json!({
-            "type": "item", "op": "status", "item": "Payment retry", "project": "Alpha",
-            "to_status": "in_progress",
-            "quote": "Payment retry will restart on 2027-02-01 after approval.",
-            "event": {
-                "role": "planned", "basis": "explicit", "when": "2027-02-01",
-                "date_text": "2027-02-01", "condition": "after approval"
-            }
-        }),
+        "2027-02-01",
+        "in_progress",
     );
     let bundle = retrieve(&kb, &current_plan("Payment retry"));
     assert!(
-        plan_visible(&bundle, PLAN_QUOTE),
-        "later plan with the same target must not hide the original date: {bundle:?}"
+        !plan_visible(&bundle, PLAN_QUOTE),
+        "moved plan must leave current Ask: {bundle:?}"
     );
     assert!(
-        plan_visible_on(
-            &bundle,
-            "Payment retry will restart on 2027-02-01 after approval.",
-            "2027-02-01"
-        ),
-        "later plan with the same target stays pending too: {bundle:?}"
+        plan_visible_on(&bundle, MOVED_QUOTE, "2027-02-01"),
+        "newest plan stays pending: {bundle:?}"
     );
     let rendered = page(&kb, &item);
-    assert!(rendered.contains("2027-01-01"), "{rendered}");
-    assert!(rendered.contains("2027-02-01"), "{rendered}");
+    let plans = page_section(&rendered, "Plans");
+    let history = page_section(&rendered, "History");
+    assert!(
+        !plans.contains(PLAN_QUOTE),
+        "moved plan must not stay under Plans: {rendered}"
+    );
+    assert!(plans.contains(MOVED_QUOTE), "{rendered}");
+    assert!(history.contains("2027-01-01"), "{rendered}");
+    assert!(history.contains(PLAN_QUOTE), "{rendered}");
+    assert!(history.contains("after approval"), "{rendered}");
+    assert!(history.contains("inbox/"), "{rendered}");
+    assert!(history.contains("moved to 2027-02-01"), "{rendered}");
+    assert!(
+        !history.contains(MOVED_QUOTE),
+        "newest plan stays under Plans: {rendered}"
+    );
 }
 
 fn seed_history_item(
@@ -1487,6 +1558,763 @@ fn undone_replace_does_not_lend_its_time_to_an_earlier_status() {
         PLAN_QUOTE,
         true,
         "undone later Replace must not move the earlier status past the plan",
+    );
+}
+
+#[test]
+fn plan_chain_keeps_only_the_newest_pending() {
+    let (dir, kb, item, _blocked, _planned) = seed_blocked_with_plan();
+    file_plan(
+        &kb,
+        &dir.path().join("feb"),
+        "Alpha: Payment retry will restart on 2027-02-01 after approval.",
+        at("2026-12-24T10:00:00+07:00"),
+        "2027-02-01",
+        "in_progress",
+    );
+    file_plan(
+        &kb,
+        &dir.path().join("mar"),
+        "Alpha: Payment retry will restart on 2027-03-01 after approval.",
+        at("2026-12-26T10:00:00+07:00"),
+        "2027-03-01",
+        "in_progress",
+    );
+    let bundle = retrieve(&kb, &current_plan("Payment retry"));
+    assert!(!plan_visible(&bundle, PLAN_QUOTE), "{bundle:?}");
+    assert!(!plan_visible_on(&bundle, MOVED_QUOTE, "2027-02-01"), "{bundle:?}");
+    assert!(
+        plan_visible_on(
+            &bundle,
+            "Payment retry will restart on 2027-03-01 after approval.",
+            "2027-03-01"
+        ),
+        "{bundle:?}"
+    );
+    let rendered = page(&kb, &item);
+    let plans = page_section(&rendered, "Plans");
+    let history = page_section(&rendered, "History");
+    assert!(plans.contains("2027-03-01"), "{rendered}");
+    assert!(!plans.contains(PLAN_QUOTE), "{rendered}");
+    assert!(!plans.contains(MOVED_QUOTE), "{rendered}");
+    assert!(history.contains(PLAN_QUOTE), "{rendered}");
+    assert!(history.contains(MOVED_QUOTE), "{rendered}");
+    assert!(history.contains("moved to 2027-03-01"), "{rendered}");
+}
+
+#[test]
+fn retracting_the_newer_plan_restores_the_older_plan() {
+    let (dir, kb, item, _blocked, _planned) = seed_blocked_with_plan();
+    let moved = file_plan(
+        &kb,
+        &dir.path().join("moved"),
+        "Alpha: Payment retry will restart on 2027-02-01 after approval.",
+        at("2026-12-24T10:00:00+07:00"),
+        "2027-02-01",
+        "in_progress",
+    );
+    assert!(!ask_plan(&kb, PLAN_QUOTE));
+    let plan_id = plan_fact(&Memory::load(&kb).unwrap(), &moved);
+    retract_fact(
+        &kb,
+        &dir.path().join("retract-moved"),
+        &plan_id,
+        "Retract the February restart for Payment retry.",
+        at("2026-12-25T09:00:00+07:00"),
+    );
+    assert!(
+        ask_plan(&kb, PLAN_QUOTE),
+        "retracting the newer plan must restore the older plan"
+    );
+    let rendered = page(&kb, &item);
+    assert!(page_section(&rendered, "Plans").contains(PLAN_QUOTE), "{rendered}");
+    assert!(
+        !page_section(&rendered, "History").contains("moved to 2027-02-01"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn two_devices_one_hour_apart_keep_both_plans() {
+    let (dir, kb, item, _blocked, _planned) = seed_blocked_with_plan();
+    let note = add_captured_on(
+        &kb,
+        OTHER_DEVICE,
+        "Alpha: Payment retry will restart on 2027-02-01 after approval.",
+        at("2026-12-22T12:00:00+07:00"),
+    );
+    personal_file(
+        &kb,
+        &dir.path().join("other-device"),
+        &note,
+        vec![json!({
+            "type": "item", "op": "status", "item": "Payment retry", "project": "Alpha",
+            "to_status": "in_progress",
+            "quote": MOVED_QUOTE,
+            "event": {
+                "role": "planned", "basis": "explicit", "when": "2027-02-01",
+                "date_text": "2027-02-01", "condition": "after approval"
+            }
+        })],
+    );
+    let bundle = retrieve(&kb, &current_plan("Payment retry"));
+    assert!(plan_visible(&bundle, PLAN_QUOTE), "{bundle:?}");
+    assert!(plan_visible_on(&bundle, MOVED_QUOTE, "2027-02-01"), "{bundle:?}");
+    let rendered = page(&kb, &item);
+    let plans = page_section(&rendered, "Plans");
+    assert!(plans.contains(PLAN_QUOTE), "{rendered}");
+    assert!(plans.contains(MOVED_QUOTE), "{rendered}");
+    assert!(
+        !page_section(&rendered, "History").contains("moved to"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn two_devices_forty_eight_hours_apart_move_the_older_plan() {
+    let (dir, kb, item, _blocked, _planned) = seed_blocked_with_plan();
+    let note = add_captured_on(
+        &kb,
+        OTHER_DEVICE,
+        "Alpha: Payment retry will restart on 2027-02-01 after approval.",
+        at("2026-12-24T11:00:00+07:00"),
+    );
+    personal_file(
+        &kb,
+        &dir.path().join("other-device-later"),
+        &note,
+        vec![json!({
+            "type": "item", "op": "status", "item": "Payment retry", "project": "Alpha",
+            "to_status": "in_progress",
+            "quote": MOVED_QUOTE,
+            "event": {
+                "role": "planned", "basis": "explicit", "when": "2027-02-01",
+                "date_text": "2027-02-01", "condition": "after approval"
+            }
+        })],
+    );
+    let bundle = retrieve(&kb, &current_plan("Payment retry"));
+    assert!(!plan_visible(&bundle, PLAN_QUOTE), "{bundle:?}");
+    assert!(plan_visible_on(&bundle, MOVED_QUOTE, "2027-02-01"), "{bundle:?}");
+    let rendered = page(&kb, &item);
+    assert!(!page_section(&rendered, "Plans").contains(PLAN_QUOTE), "{rendered}");
+    assert!(
+        page_section(&rendered, "History").contains("moved to 2027-02-01"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn plans_with_different_target_statuses_both_stay() {
+    let (dir, kb, item, _blocked, _planned) = seed_blocked_with_plan();
+    file_plan(
+        &kb,
+        &dir.path().join("done-plan"),
+        "Alpha: Payment retry will finish on 2027-02-01 after approval.",
+        at("2026-12-24T10:00:00+07:00"),
+        "2027-02-01",
+        "done",
+    );
+    let bundle = retrieve(&kb, &current_plan("Payment retry"));
+    assert!(plan_visible(&bundle, PLAN_QUOTE), "{bundle:?}");
+    assert!(
+        plan_visible_on(
+            &bundle,
+            "Payment retry will finish on 2027-02-01 after approval.",
+            "2027-02-01"
+        ),
+        "{bundle:?}"
+    );
+    let rendered = page(&kb, &item);
+    assert!(page_section(&rendered, "Plans").contains(PLAN_QUOTE), "{rendered}");
+    assert!(
+        page_section(&rendered, "Plans")
+            .contains("Payment retry will finish on 2027-02-01 after approval."),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn plans_without_a_target_status_are_never_moved() {
+    let (dir, kb, item, _planned) = seed_plan_without_target();
+    file_item(
+        &kb,
+        &dir.path().join("later-checkin"),
+        "Payment retry is planned for a check-in on 2027-02-01 after approval.",
+        at("2026-12-24T10:00:00+07:00"),
+        json!({
+            "type": "item", "op": "plan", "item": "Payment retry", "project": "Alpha",
+            "quote": "Payment retry is planned for a check-in on 2027-02-01 after approval.",
+            "event": {
+                "role": "planned", "basis": "explicit", "when": "2027-02-01",
+                "date_text": "2027-02-01", "condition": "after approval"
+            }
+        }),
+    );
+    let bundle = retrieve(&kb, &current_plan("Payment retry"));
+    assert!(plan_visible(&bundle, TARGETLESS_QUOTE), "{bundle:?}");
+    assert!(
+        plan_visible_on(
+            &bundle,
+            "Payment retry is planned for a check-in on 2027-02-01 after approval.",
+            "2027-02-01"
+        ),
+        "{bundle:?}"
+    );
+    let rendered = page(&kb, &item);
+    assert!(
+        page_section(&rendered, "Plans").contains(TARGETLESS_QUOTE),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn undated_newer_plan_moves_nothing() {
+    let (dir, kb, item, _blocked, _planned) = seed_blocked_with_plan();
+    file_item(
+        &kb,
+        &dir.path().join("undated"),
+        "Alpha: Payment retry will restart after approval.",
+        at("2026-12-24T10:00:00+07:00"),
+        json!({
+            "type": "item", "op": "status", "item": "Payment retry", "project": "Alpha",
+            "to_status": "in_progress",
+            "quote": "Payment retry will restart after approval.",
+            "event": {
+                "role": "planned", "basis": "unknown", "condition": "after approval"
+            }
+        }),
+    );
+    let bundle = retrieve(&kb, &current_plan("Payment retry"));
+    assert!(plan_visible(&bundle, PLAN_QUOTE), "{bundle:?}");
+    assert!(
+        bundle.items.iter().any(|item| {
+            item.quote.as_deref() == Some("Payment retry will restart after approval.")
+                && item.text.contains("planned")
+        }),
+        "{bundle:?}"
+    );
+    let rendered = page(&kb, &item);
+    assert!(page_section(&rendered, "Plans").contains(PLAN_QUOTE), "{rendered}");
+}
+
+fn seed_confirmed_blocked_with_plan() -> (tempfile::TempDir, pith_core::kb::Kb, EntityId) {
+    let (dir, kb) = setup();
+    format_two(&kb);
+    let create_at = at("2026-12-20T10:00:00+07:00");
+    let block_at = at("2026-12-22T10:00:00+07:00");
+    let plan_at = at("2026-12-22T11:00:00+07:00");
+    let created = add(&kb, "Alpha: Payment retry is open.", create_at);
+    let blocked = add(&kb, "Alpha: Payment retry is stopped by review.", block_at);
+    let planned = add(
+        &kb,
+        "Alpha: Payment retry will restart on 2027-01-01 after approval.",
+        plan_at,
+    );
+    let batch = BatchId::new("b_confirmedplan");
+    let project = entity_id(EntityKind::Project, "Alpha");
+    let item = entity_id(EntityKind::Item, "Payment retry");
+    let entities = vec![
+        EntityRecord {
+            batch: batch.clone(),
+            op: EntityOp::Create {
+                id: project.clone(),
+                kind: EntityKind::Project,
+                name: "Alpha".into(),
+            },
+            status: Status::Confirmed,
+            at: create_at,
+        },
+        EntityRecord {
+            batch: batch.clone(),
+            op: EntityOp::Create {
+                id: item.clone(),
+                kind: EntityKind::Item,
+                name: "Payment retry".into(),
+            },
+            status: Status::Confirmed,
+            at: create_at,
+        },
+    ];
+    let create = Fact {
+        id: FactId::new("f_confirmed_create"),
+        note: created.id.clone(),
+        batch: batch.clone(),
+        body: FactBody::Item {
+            op: ItemOp::Create,
+            item: item.clone(),
+            to: None,
+            to_status: Some(ItemStatus::Open),
+            due: None,
+            project: Some(project.clone()),
+            text: None,
+        },
+        when: Some(When::Day(day("2026-12-20"))),
+        when_text: None,
+        quote: "Payment retry is open.".into(),
+        speaker: None,
+        status: Status::Confirmed,
+        doubts: vec![],
+        by: "review fixture".into(),
+        at: create_at,
+    };
+    let block = Fact {
+        id: FactId::new("f_confirmed_block"),
+        note: blocked.id.clone(),
+        batch: batch.clone(),
+        body: FactBody::Item {
+            op: ItemOp::Status,
+            item: item.clone(),
+            to: None,
+            to_status: Some(ItemStatus::Blocked),
+            due: None,
+            project: Some(project.clone()),
+            text: None,
+        },
+        when: Some(When::Day(day("2026-12-22"))),
+        when_text: None,
+        quote: "Payment retry is stopped by review.".into(),
+        speaker: None,
+        status: Status::Confirmed,
+        doubts: vec![],
+        by: "review fixture".into(),
+        at: block_at,
+    };
+    let plan = Fact {
+        id: FactId::new("f_confirmed_plan"),
+        note: planned.id.clone(),
+        batch: batch.clone(),
+        body: FactBody::Item {
+            op: ItemOp::Plan,
+            item: item.clone(),
+            to: None,
+            to_status: Some(ItemStatus::InProgress),
+            due: None,
+            project: Some(project.clone()),
+            text: None,
+        },
+        when: Some(When::Day(day("2027-01-01"))),
+        when_text: None,
+        quote: PLAN_QUOTE.into(),
+        speaker: None,
+        status: Status::Confirmed,
+        doubts: vec![],
+        by: "review fixture".into(),
+        at: plan_at,
+    };
+    let assertions = [
+        (&created, &create, pith_core::assertions::EventRole::Observed, None),
+        (&blocked, &block, pith_core::assertions::EventRole::Observed, None),
+        (
+            &planned,
+            &plan,
+            pith_core::assertions::EventRole::Planned,
+            Some("after approval"),
+        ),
+    ]
+    .into_iter()
+    .map(|(note, fact, role, condition)| pith_core::assertions::Assertion {
+        v: pith_core::assertions::VERSION,
+        id: pith_core::ids::new_assertion_id(),
+        device: kb.device.clone(),
+        batch: batch.clone(),
+        at: fact.at,
+        origin: pith_core::assertions::AssertionOrigin::Extraction,
+        status: Status::Confirmed,
+        project: Some(project.clone()),
+        generated_from: Some(note.id.clone()),
+        body: pith_core::assertions::AssertionBody::Event {
+            fact: fact.id.clone(),
+            role,
+            basis: pith_core::assertions::EventBasis::Explicit,
+            when: fact.when.clone(),
+            condition: condition.map(str::to_string),
+            reason: None,
+        },
+        valid_from: None,
+        valid_until: None,
+        sources: vec![pith_core::assertions::AssertionSource {
+            note: note.id.clone(),
+            fact: Some(fact.id.clone()),
+            quote: fact.quote.clone(),
+        }],
+        depends_on: vec![],
+        replaces: vec![],
+    })
+    .collect::<Vec<_>>();
+    let filed = [&created, &blocked, &planned]
+        .into_iter()
+        .map(|note| FiledLine {
+            note: note.id.clone(),
+            batch: batch.clone(),
+            outcome: Outcome::Filed,
+            at: note.captured_at,
+        })
+        .collect::<Vec<_>>();
+    store::append_batch_with_assertions(
+        &kb,
+        &batch,
+        &[Record::Fact(create), Record::Fact(block), Record::Fact(plan)],
+        &entities,
+        &filed,
+        &assertions,
+        plan_at,
+    )
+    .unwrap();
+    filer::rebuild(&kb).unwrap();
+    (dir, kb, item)
+}
+
+#[test]
+fn unconfirmed_newer_plan_does_not_move_a_confirmed_older_plan() {
+    let (dir, kb, item) = seed_confirmed_blocked_with_plan();
+    file_item(
+        &kb,
+        &dir.path().join("unsure"),
+        "Alpha: Payment retry will restart on 2027-02-01 after approval.",
+        at("2026-12-24T10:00:00+07:00"),
+        json!({
+            "type": "item", "op": "status", "item": "Payment retry", "project": "Alpha",
+            "to_status": "in_progress",
+            "quote": MOVED_QUOTE,
+            "unsure": true,
+            "event": {
+                "role": "planned", "basis": "explicit", "when": "2027-02-01",
+                "date_text": "2027-02-01", "condition": "after approval"
+            }
+        }),
+    );
+    let memory = Memory::load(&kb).unwrap();
+    let older = memory
+        .k
+        .assertions
+        .iter()
+        .find(|assertion| {
+            matches!(
+                &assertion.body,
+                pith_core::assertions::AssertionBody::Event {
+                    role: pith_core::assertions::EventRole::Planned,
+                    when: Some(When::Day(when)),
+                    ..
+                } if *when == day("2027-01-01")
+            )
+        })
+        .expect("older plan");
+    let newer = memory
+        .k
+        .assertions
+        .iter()
+        .find(|assertion| {
+            matches!(
+                &assertion.body,
+                pith_core::assertions::AssertionBody::Event {
+                    role: pith_core::assertions::EventRole::Planned,
+                    when: Some(When::Day(when)),
+                    ..
+                } if *when == day("2027-02-01")
+            )
+        })
+        .expect("newer plan");
+    assert_eq!(older.status, Status::Confirmed);
+    assert_eq!(newer.status, Status::Unconfirmed);
+    let bundle = retrieve(&kb, &current_plan("Payment retry"));
+    assert!(plan_visible(&bundle, PLAN_QUOTE), "{bundle:?}");
+    assert!(plan_visible_on(&bundle, MOVED_QUOTE, "2027-02-01"), "{bundle:?}");
+    let rendered = page(&kb, &item);
+    assert!(page_section(&rendered, "Plans").contains(PLAN_QUOTE), "{rendered}");
+    assert!(page_section(&rendered, "Plans").contains(MOVED_QUOTE), "{rendered}");
+}
+
+#[test]
+fn two_plans_from_the_same_note_both_stay() {
+    let (dir, kb, item, _blocked, _planned) = seed_blocked_with_plan();
+    let note = add(
+        &kb,
+        "Alpha: Payment retry will restart on 2027-02-01 after approval. Payment retry will restart on 2027-03-01 after approval.",
+        at("2026-12-24T10:00:00+07:00"),
+    );
+    personal_file(
+        &kb,
+        &dir.path().join("same-note"),
+        &note,
+        vec![
+            json!({
+                "type": "item", "op": "status", "item": "Payment retry", "project": "Alpha",
+                "to_status": "in_progress",
+                "quote": MOVED_QUOTE,
+                "event": {
+                    "role": "planned", "basis": "explicit", "when": "2027-02-01",
+                    "date_text": "2027-02-01", "condition": "after approval"
+                }
+            }),
+            json!({
+                "type": "item", "op": "status", "item": "Payment retry", "project": "Alpha",
+                "to_status": "in_progress",
+                "quote": "Payment retry will restart on 2027-03-01 after approval.",
+                "event": {
+                    "role": "planned", "basis": "explicit", "when": "2027-03-01",
+                    "date_text": "2027-03-01", "condition": "after approval"
+                }
+            }),
+        ],
+    );
+    let bundle = retrieve(&kb, &current_plan("Payment retry"));
+    assert!(
+        !plan_visible(&bundle, PLAN_QUOTE),
+        "the earlier note's plan is still moved by a later note: {bundle:?}"
+    );
+    assert!(plan_visible_on(&bundle, MOVED_QUOTE, "2027-02-01"), "{bundle:?}");
+    assert!(
+        plan_visible_on(
+            &bundle,
+            "Payment retry will restart on 2027-03-01 after approval.",
+            "2027-03-01"
+        ),
+        "{bundle:?}"
+    );
+    let rendered = page(&kb, &item);
+    let plans = page_section(&rendered, "Plans");
+    assert!(plans.contains(MOVED_QUOTE), "{rendered}");
+    assert!(
+        plans.contains("Payment retry will restart on 2027-03-01 after approval."),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn a_plan_on_another_item_or_project_does_not_move() {
+    let (dir, kb, item, _blocked, _planned) = seed_blocked_with_plan();
+    file_item(
+        &kb,
+        &dir.path().join("other-item"),
+        "Alpha: Gift cards will restart on 2027-02-01 after approval.",
+        at("2026-12-24T10:00:00+07:00"),
+        json!({
+            "type": "item", "op": "create", "item": "Gift cards", "project": "Alpha",
+            "to_status": "blocked",
+            "quote": "Gift cards will restart on 2027-02-01 after approval.",
+            "event": {
+                "role": "planned", "basis": "explicit", "when": "2027-02-01",
+                "date_text": "2027-02-01", "condition": "after approval"
+            }
+        }),
+    );
+    file_item(
+        &kb,
+        &dir.path().join("other-project"),
+        "Beta: Payment retry will restart on 2027-02-01 after approval.",
+        at("2026-12-24T11:00:00+07:00"),
+        json!({
+            "type": "item", "op": "create", "item": "Payment retry", "project": "Beta",
+            "to_status": "blocked",
+            "quote": "Payment retry will restart on 2027-02-01 after approval.",
+            "event": {
+                "role": "planned", "basis": "explicit", "when": "2027-02-01",
+                "date_text": "2027-02-01", "condition": "after approval"
+            }
+        }),
+    );
+    assert!(ask_plan(&kb, PLAN_QUOTE));
+    let rendered = page(&kb, &item);
+    assert!(page_section(&rendered, "Plans").contains(PLAN_QUOTE), "{rendered}");
+}
+
+#[test]
+fn a_newer_plan_with_an_earlier_date_still_moves_the_older_plan() {
+    let (dir, kb, item, _blocked, _planned) = seed_blocked_with_plan();
+    file_plan(
+        &kb,
+        &dir.path().join("feb"),
+        "Alpha: Payment retry will restart on 2027-02-01 after approval.",
+        at("2026-12-24T10:00:00+07:00"),
+        "2027-02-01",
+        "in_progress",
+    );
+    file_plan(
+        &kb,
+        &dir.path().join("jan15"),
+        "Alpha: Payment retry will restart on 2027-01-15 after approval.",
+        at("2026-12-26T10:00:00+07:00"),
+        "2027-01-15",
+        "in_progress",
+    );
+    let bundle = retrieve(&kb, &current_plan("Payment retry"));
+    assert!(!plan_visible(&bundle, PLAN_QUOTE), "{bundle:?}");
+    assert!(!plan_visible_on(&bundle, MOVED_QUOTE, "2027-02-01"), "{bundle:?}");
+    assert!(
+        plan_visible_on(
+            &bundle,
+            "Payment retry will restart on 2027-01-15 after approval.",
+            "2027-01-15"
+        ),
+        "{bundle:?}"
+    );
+    let rendered = page(&kb, &item);
+    assert!(
+        page_section(&rendered, "History").contains("moved to 2027-01-15"),
+        "{rendered}"
+    );
+    assert!(
+        page_section(&rendered, "Plans")
+            .contains("Payment retry will restart on 2027-01-15 after approval."),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn overtaken_after_the_move_leaves_neither_plan_pending() {
+    let (dir, kb, item, _blocked, _planned) = seed_blocked_with_plan();
+    file_plan(
+        &kb,
+        &dir.path().join("moved"),
+        "Alpha: Payment retry will restart on 2027-02-01 after approval.",
+        at("2026-12-24T10:00:00+07:00"),
+        "2027-02-01",
+        "in_progress",
+    );
+    file_observed_status(
+        &kb,
+        &dir.path().join("resume"),
+        "Payment retry resumed on 2027-02-02.",
+        at("2027-02-02T10:00:00+07:00"),
+        "in_progress",
+        Some("2027-02-02"),
+    );
+    let bundle = retrieve(&kb, &current_plan("Payment retry"));
+    assert!(!plan_visible(&bundle, PLAN_QUOTE), "{bundle:?}");
+    assert!(!plan_visible_on(&bundle, MOVED_QUOTE, "2027-02-01"), "{bundle:?}");
+    let rendered = page(&kb, &item);
+    assert!(!page_section(&rendered, "Plans").contains(PLAN_QUOTE), "{rendered}");
+    assert!(!page_section(&rendered, "Plans").contains(MOVED_QUOTE), "{rendered}");
+}
+
+#[test]
+fn moved_plan_page_matches_rebuild() {
+    let (dir, kb, item, _blocked, _planned) = seed_blocked_with_plan();
+    file_plan(
+        &kb,
+        &dir.path().join("moved"),
+        "Alpha: Payment retry will restart on 2027-02-01 after approval.",
+        at("2026-12-24T10:00:00+07:00"),
+        "2027-02-01",
+        "in_progress",
+    );
+    let incremental = page(&kb, &item);
+    filer::rebuild(&kb).unwrap();
+    assert_eq!(page(&kb, &item), incremental);
+    assert!(
+        page_section(&incremental, "History").contains("moved to 2027-02-01"),
+        "{incremental}"
+    );
+}
+
+#[test]
+fn moved_plans_do_not_depend_on_log_order() {
+    let (dir, kb) = setup();
+    format_two(&kb);
+    let created = add(
+        &kb,
+        "Alpha: Payment retry is open.",
+        at("2026-12-20T10:00:00+07:00"),
+    );
+    let blocked = add(
+        &kb,
+        "Alpha: Payment retry is stopped by review.",
+        at("2026-12-22T10:00:00+07:00"),
+    );
+    let first = add(
+        &kb,
+        "Alpha: Payment retry will restart on 2027-01-01 after approval.",
+        at("2026-12-22T11:00:00+07:00"),
+    );
+    let second = add(
+        &kb,
+        "Alpha: Payment retry will restart on 2027-02-01 after approval.",
+        at("2026-12-24T10:00:00+07:00"),
+    );
+    personal_file(
+        &kb,
+        &dir.path().join("create"),
+        &created,
+        vec![json!({
+            "type": "item", "op": "create", "item": "Payment retry", "project": "Alpha",
+            "to_status": "open", "quote": "Payment retry is open."
+        })],
+    );
+    personal_file(
+        &kb,
+        &dir.path().join("second"),
+        &second,
+        vec![json!({
+            "type": "item", "op": "status", "item": "Payment retry", "project": "Alpha",
+            "to_status": "in_progress",
+            "quote": MOVED_QUOTE,
+            "event": {
+                "role": "planned", "basis": "explicit", "when": "2027-02-01",
+                "date_text": "2027-02-01", "condition": "after approval"
+            }
+        })],
+    );
+    personal_file(
+        &kb,
+        &dir.path().join("first"),
+        &first,
+        vec![json!({
+            "type": "item", "op": "status", "item": "Payment retry", "project": "Alpha",
+            "to_status": "in_progress",
+            "quote": PLAN_QUOTE,
+            "event": {
+                "role": "planned", "basis": "explicit", "when": "2027-01-01",
+                "date_text": "2027-01-01", "condition": "after approval"
+            }
+        })],
+    );
+    personal_file(
+        &kb,
+        &dir.path().join("block"),
+        &blocked,
+        vec![json!({
+            "type": "item", "op": "status", "item": "Payment retry", "project": "Alpha",
+            "to_status": "blocked", "quote": "Payment retry is stopped by review.",
+            "event": { "role": "observed", "basis": "explicit", "when": "2026-12-22",
+                "date_text": "2026-12-22", "reason": "stopped by review" }
+        })],
+    );
+    let memory = Memory::load(&kb).unwrap();
+    let item = item_of(&memory, &created);
+    let bundle = retrieve(&kb, &current_plan("Payment retry"));
+    assert!(!plan_visible(&bundle, PLAN_QUOTE), "{bundle:?}");
+    assert!(plan_visible_on(&bundle, MOVED_QUOTE, "2027-02-01"), "{bundle:?}");
+    let rendered = page(&kb, &item);
+    assert!(
+        page_section(&rendered, "History").contains("moved to 2027-02-01"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn history_ask_returns_the_moved_plan_with_its_original_date() {
+    let (dir, kb, _item, _blocked, _planned) = seed_blocked_with_plan();
+    file_plan(
+        &kb,
+        &dir.path().join("moved"),
+        "Alpha: Payment retry will restart on 2027-02-01 after approval.",
+        at("2026-12-24T10:00:00+07:00"),
+        "2027-02-01",
+        "in_progress",
+    );
+    let current = retrieve(&kb, &current_plan("Payment retry"));
+    assert!(!plan_visible(&current, PLAN_QUOTE), "{current:?}");
+    let history = retrieve(&kb, &history_plan("Payment retry"));
+    assert!(
+        plan_visible(&history, PLAN_QUOTE),
+        "history Ask must keep the older plan on its original date: {history:?}"
+    );
+    assert!(
+        history.items.iter().any(|item| {
+            item.quote.as_deref() == Some(PLAN_QUOTE) && item.date == Some(day("2027-01-01"))
+        }),
+        "{history:?}"
     );
 }
 

@@ -595,19 +595,19 @@ pub fn try_retrieve(
     budget_tokens: usize,
 ) -> Result<Bundle> {
     anyhow::ensure!(plan.known_at.is_none(), "use Memory::retrieve_history for a recorded-time cutoff");
-    try_retrieve_inner(idx, state, reg, plan, unfiled, budget_tokens, None)
+    try_retrieve_inner(idx, state, reg, plan, unfiled, budget_tokens, None, &[])
 }
 
 pub(crate) fn try_retrieve_temporal(
     idx: &Index, state: &State, reg: &Registry, plan: &QueryPlan, unfiled: &[Note], budget: usize,
-    knowledge: &Knowledge,
+    knowledge: &Knowledge, notes: &[Note],
 ) -> Result<Bundle> {
-    try_retrieve_inner(idx, state, reg, plan, unfiled, budget, Some(Events::new(knowledge, state)))
+    try_retrieve_inner(idx, state, reg, plan, unfiled, budget, Some(Events::new(knowledge, state)), notes)
 }
 
 fn try_retrieve_inner(
     idx: &Index, state: &State, reg: &Registry, plan: &QueryPlan, unfiled: &[Note],
-    budget_tokens: usize, events: Option<Events<'_>>,
+    budget_tokens: usize, events: Option<Events<'_>>, notes: &[Note],
 ) -> Result<Bundle> {
     let (ents, unknown) = resolve_names(reg, &plan.entities);
     let history = |types: &[String]| {
@@ -633,7 +633,7 @@ fn try_retrieve_inner(
                 let types_allow_items = plan.types.is_empty()
                     || plan.types.iter().any(|kind| kind == "item");
                 if types_allow_items {
-                    for pending in crate::temporal::pending_plans(events.knowledge, state, reg) {
+                    for pending in crate::temporal::pending_plans(events.knowledge, state, reg, notes).0 {
                         if !selected.contains(&pending.item) || supporting.contains(&pending.fact.id) {
                             continue;
                         }
