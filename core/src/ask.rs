@@ -485,6 +485,7 @@ fn history_items(
 }
 
 struct Events<'a> {
+    knowledge: &'a Knowledge,
     active: BTreeMap<&'a FactId, (&'a Assertion, bool)>,
     known: BTreeSet<&'a FactId>,
 }
@@ -504,7 +505,7 @@ impl<'a> Events<'a> {
                 active.insert(fact, (assertion, confirmed));
             }
         }
-        Self { active, known }
+        Self { knowledge: k, active, known }
     }
 
     fn item(&self, fact: &Fact, reg: &Registry, plan: &QueryPlan) -> Option<BundleItem> {
@@ -621,8 +622,26 @@ fn try_retrieve_inner(
             let rows = current_rows(state, reg, plan, &ents);
             if let Some(events) = &events {
                 let supporting: BTreeSet<_> = rows.iter().flat_map(|row| &row.facts).collect();
-                raw.extend(supporting.into_iter().filter_map(|id| state.facts.get(id))
+                raw.extend(supporting.iter().copied().filter_map(|id| state.facts.get(id))
                     .filter_map(|fact| events.item(fact, reg, plan)).map(|item| (item, None)));
+                // Live pending plans for the selected item rows. They are extra
+                // bundle items, not supporting facts of the status row.
+                let selected: BTreeSet<_> = rows.iter().filter_map(|row| {
+                    row.id.strip_prefix("row:").map(EntityId::new)
+                        .filter(|id| state.items.contains_key(id))
+                }).collect();
+                let types_allow_items = plan.types.is_empty()
+                    || plan.types.iter().any(|kind| kind == "item");
+                if types_allow_items {
+                    for pending in crate::temporal::pending_plans(events.knowledge, state, reg) {
+                        if !selected.contains(&pending.item) || supporting.contains(&pending.fact.id) {
+                            continue;
+                        }
+                        if let Some(item) = events.item(pending.fact, reg, plan) {
+                            raw.push((item, None));
+                        }
+                    }
+                }
             }
             raw.extend(rows.into_iter().map(|i| (i, None)));
             // Kinds with no state row come from the facts.

@@ -2,9 +2,12 @@
 
 use crate::assertions::{Assertion, AssertionBody, AssertionOrigin, AssertionSource, EventBasis, EventRole, VERSION};
 use crate::dates::{ambiguous_numeric_date, dated_spans, explicit_dates, resolve_relative};
+use crate::entities::Registry;
 use crate::extract::RawFact;
-use crate::ids::new_assertion_id;
+use crate::ids::{new_assertion_id, EntityId};
 use crate::records::{Fact, FactBody, ItemOp, ItemStatus, When};
+use crate::state::State;
+use crate::store::Knowledge;
 use chrono::{Datelike, NaiveDate, NaiveDateTime};
 use regex::Regex;
 use std::sync::LazyLock;
@@ -280,6 +283,96 @@ fn explicit_when(text: &str, captured: NaiveDate, role: EventRole) -> (Option<Wh
         }
         _ => (None, true),
     }
+}
+
+fn item_op(fact: &Fact) -> Option<(EntityId, ItemOp)> {
+    match &fact.body {
+        FactBody::Item { item, op, .. } => Some((item.clone(), *op)),
+        _ => None,
+    }
+}
+
+fn event_start(when: Option<&When>, fact: &Fact) -> Option<NaiveDate> {
+    when.or(fact.when.as_ref()).map(crate::state::start_of)
+}
+
+fn fulfills(plan: ItemOp, observed: ItemOp) -> bool {
+    plan == observed || (plan == ItemOp::Plan && observed == ItemOp::Status)
+}
+
+/// Live planned events that are still pending for current Ask and the item page.
+///
+/// A plan is pending only while its assertion is live in `state.graph.live` and
+/// no later live Observed event on the same item has overtaken it. Planned item
+/// facts are stored as `ItemOp::Plan`; an observed `Status` on that item
+/// fulfills them, and any other plan is fulfilled by the same operation. The
+/// plan is overtaken when that observed event's effective start is on or after
+/// the plan's effective start, or, if the plan has no effective time, when the
+/// observed start is after the plan fact's recorded day. Retracted, replaced,
+/// excluded or undone plans are not live and never appear. An overtaken plan is
+/// omitted rather than shown as still pending.
+pub(crate) struct PendingPlan<'a> {
+    pub assertion: &'a Assertion,
+    pub fact: &'a Fact,
+    pub item: EntityId,
+    pub confirmed: bool,
+}
+
+pub(crate) fn pending_plans<'a>(
+    k: &'a Knowledge,
+    state: &'a State,
+    reg: &Registry,
+) -> Vec<PendingPlan<'a>> {
+    let mut observed = Vec::new();
+    for assertion in &k.assertions {
+        if !state.graph.live.contains_key(&assertion.id) {
+            continue;
+        }
+        let AssertionBody::Event { fact, role: EventRole::Observed, when, .. } = &assertion.body else {
+            continue;
+        };
+        let Some(stored) = state.facts.get(fact) else { continue };
+        let Some((item, op)) = item_op(stored) else { continue };
+        let start = event_start(when.as_ref(), stored).unwrap_or_else(|| stored.at.date_naive());
+        observed.push((reg.canon(&item), op, start));
+    }
+
+    let mut plans = Vec::new();
+    for assertion in &k.assertions {
+        let Some(&confirmed) = state.graph.live.get(&assertion.id) else { continue };
+        let AssertionBody::Event { fact, role: EventRole::Planned, when, .. } = &assertion.body else {
+            continue;
+        };
+        let Some(stored) = state.facts.get(fact) else { continue };
+        let Some((item, op)) = item_op(stored) else { continue };
+        let item = reg.canon(&item);
+        let plan_start = event_start(when.as_ref(), stored);
+        let recorded = stored.at.date_naive();
+        let overtaken = observed.iter().any(|(observed_item, observed_op, observed_start)| {
+            observed_item == &item
+                && fulfills(op, *observed_op)
+                && match plan_start {
+                    Some(start) => *observed_start >= start,
+                    None => *observed_start > recorded,
+                }
+        });
+        if overtaken {
+            continue;
+        }
+        plans.push(PendingPlan { assertion, fact: stored, item, confirmed });
+    }
+    plans.sort_by(|a, b| {
+        let a_start = match &a.assertion.body {
+            AssertionBody::Event { when, .. } => event_start(when.as_ref(), a.fact),
+            _ => None,
+        };
+        let b_start = match &b.assertion.body {
+            AssertionBody::Event { when, .. } => event_start(when.as_ref(), b.fact),
+            _ => None,
+        };
+        (a_start, &a.assertion.id).cmp(&(b_start, &b.assertion.id))
+    });
+    plans
 }
 
 fn range_connector(prefix: &str, between: &str) -> bool {
