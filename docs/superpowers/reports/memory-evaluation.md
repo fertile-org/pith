@@ -50,13 +50,79 @@ The observed endpoints remain uncertain even under an independent-observations a
 
 The benchmark constructs prompts without sending them. It records the serialized system, user and schema bytes and an approximate tokens column using bytes divided by three, rounded up. Provider token usage is unmeasured. Latencies include snapshot access and prompt construction and exclude episode setup and model calls.
 
+## Phase 2
+
+The measured product code is from `3070689064a00ab307365396db0a51180a08babd`. The product fingerprint is `sha256:d7097f0a27c20793992addf9b81c16f37137aa65485986f20adfee49b1a79ce6`. The frozen Phase 1 control is `04991bbf5cae56be42600dbd05e22714331bef13`, whose product fingerprint remains `sha256:c660b637e421ba5fae36d9cf65621162cee44a423cb770b3d0420c4436d5830e`. The dataset revision is unchanged.
+
+Phase 2 scoped identity and the event-clause gate apply only to knowledge format 2. Format 1 remains the default. The runner therefore measured `phase_2` on a disposable format 2 fixture and `phase_2_format_1` on the default format. Each format used a separately seeded fixture. Format 2 wrote `facts/FORMAT` before the first history batch, matching the existing test helper. Labeled source IDs, item names and projects matched the format 1 seed for every case. The Topup gap still files 25 inventory notes through the production filer. On format 2 those notes stored distinct fallback item IDs, while format 1 collapsed most of them onto three unconfirmed inventory IDs. That changes unlabeled gap identities for Topup only. The labeled Topup keys stayed the same.
+
+Both Phase 2 modes used the same predictor as Phase 1. Ask used the question verbatim as one Search term and ran `Memory::retrieve`. Filing used `Memory::filing`. Labels were not passed to the predictor. Filing still scores item IDs from `entities`, `open_items` and `recent` in request order. Phase 2 filing can add graph neighbors and topic candidates into `entities`. Those IDs are already in the fields the predictor reads, and the model request contains the same three fields. No separate related-fact or link-candidate list was present. Ask prompt bytes still use the format 1 planner request, because the control bypasses model planning. Format 2 filing prompt bytes include the temporal extraction prompt and schema.
+
+The control run reproduced the Phase 1 count tables. Debug and release scores and result IDs agreed within each tree. Latency below is from the release builds only. Rows were paired on `dataset_revision`, `split` and `query`. Each selected mode had exactly one available row per key, and the key sets agreed.
+
+These cases are synthetic. Ask recall here is a literal-lexical control without model planning. Automatic precision is still unmeasured. There were no attempted automatic identities.
+
+### `phase_2` on format 2
+
+| Split | Intent | Recall at five | Empty-gold false positives | Forbidden target in top five | Active sources available | Forbidden source supplied | Errors |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Development | Ask | 0/40 | 0/4 | 0/40 | 0/40 | 0/40 | 0/40 |
+| Development | Filing | 42/42 | 4/4 | 40/41 | 40/42 | 40/41 | 0/41 |
+| Held-out | Ask | 0/200 | 0/20 | 0/200 | 0/200 | 0/200 | 0/200 |
+| Held-out | Filing | 200/200 | 20/20 | 200/200 | 200/200 | 200/200 | 0/200 |
+
+| Language | Development Ask | Development filing | Held-out Ask | Held-out filing |
+|---|---:|---:|---:|---:|
+| English | 0/10 | 12/12 | 0/50 | 50/50 |
+| Vietnamese | 0/10 | 10/10 | 0/50 | 50/50 |
+| Mixed | 0/10 | 10/10 | 0/50 | 50/50 |
+| Translated | 0/10 | 10/10 | 0/50 | 50/50 |
+
+| Ambiguity class | Development Ask | Development filing | Held-out Ask | Held-out filing |
+|---|---:|---:|---:|---:|
+| Concurrent owners | 0/8 | 8/8 | 0/40 | 40/40 |
+| Hostile text | 0/4 | 4/4 | 0/20 | 20/20 |
+| Literal | 0/4 | 4/4 | 0/20 | 20/20 |
+| No match | 0/0 | 0/0 | 0/0 | 0/0 |
+| Paraphrase | 0/8 | 8/8 | 0/40 | 40/40 |
+| Pasted instruction | 0/4 | 4/4 | 0/20 | 20/20 |
+| Scoped homonym | 0/8 | 10/10 | 0/40 | 40/40 |
+| Stale citation | 0/4 | 4/4 | 0/20 | 20/20 |
+
+### `phase_2_format_1` on the default format
+
+The format 1 Phase 2 counts match the format 2 counts above for every split, intent, language and ambiguity class. Result IDs and supplied source IDs also matched the frozen Phase 1 control on every query.
+
+### Comparison with the frozen Phase 1 control
+
+Score counts for both Phase 2 modes equal the Phase 1 tables. Against the control, each metric had zero improved queries and zero regressed queries on development and on held-out, for Ask and for filing. Held-out and development therefore have no ambiguity-class regressions to explain. The only result-ID difference was Topup filing under `phase_2`, where unlabeled inventory IDs changed after the format 2 gap seed. Topup still returned the two relevant historical IDs first, omitted the Gift ID, and kept the same scores.
+
+The literal Ask path still missed every positive request. Filing still exposed a forbidden candidate and source on every generated request except the Topup development case already described in the Phase 1 baseline.
+
+| Mode | Split | Intent | p95 retrieval/context latency | p95 serialized prompt bytes |
+|---|---|---|---:|---:|
+| Frozen Phase 1 control, release rerun | Development | Ask | 2.209 ms | 3,297 |
+| Frozen Phase 1 control, release rerun | Development | Filing | 1.029 ms | 8,320 |
+| Frozen Phase 1 control, release rerun | Held-out | Ask | 2.735 ms | 3,307 |
+| Frozen Phase 1 control, release rerun | Held-out | Filing | 0.894 ms | 8,270 |
+| `phase_2` | Development | Ask | 1.698 ms | 3,297 |
+| `phase_2` | Development | Filing | 0.685 ms | 10,680 |
+| `phase_2` | Held-out | Ask | 1.382 ms | 3,307 |
+| `phase_2` | Held-out | Filing | 0.655 ms | 10,630 |
+| `phase_2_format_1` | Development | Ask | 1.794 ms | 3,297 |
+| `phase_2_format_1` | Development | Filing | 0.500 ms | 8,320 |
+| `phase_2_format_1` | Held-out | Ask | 1.401 ms | 3,307 |
+| `phase_2_format_1` | Held-out | Filing | 0.632 ms | 8,270 |
+
+The Phase 1 latency table above remains the original baseline measurement. The control latencies in this section are a later release rerun on the same machine as the Phase 2 measurement. These small synthetic stores are not the 100k release probe. Format 2 filing prompts grew because the temporal extraction instructions and schema are appended. Ask prompt bytes stayed the same because the control still builds the format 1 planner request.
+
 ## Topup acceptance fixture
 
 The acceptance test files December 12 history under distinct scoped IDs, then files 25 inventory notes with completed items in separate successful batches on December 13. The December 22 note sets the parent to blocked effective on capture. Phase 1 stores the January 1 planned day in the due field and preserves the condition in the quoted source. Recovery through Ask on December 23, January 1 and January 2 supplies the respective local date to planning. Each returned row retains the blocked state and planned day, and the facts referenced by the row contain the original condition and no restart. The explicit January 3 resume supplies the actual restart date in the returned evidence. The tests use a fixed capture offset and deterministic replies.
 
 ## Reproduction
 
-Run `cargo test -p pith-core --test personal_eval` for the fixture and scoring checks. Run `cargo test -p pith-core --test personal_eval compare_modes -- --ignored --nocapture` for the comparison. The baseline run produced 481 scored rows and 2,886 unavailable rows. Phase 2, semantic only, fused, fused plus graph, JSON rounds, and summaries were unavailable. Use the printed temporary folder to inspect `queries.jsonl` for individual misses and exposures and `summary.jsonl` for raw counts stratified by language, intent and ambiguity class. Raw results contain synthetic IDs and scores. The baseline run is available locally under the temporary folder `pith-personal-eval-pYfyvu`.
+Run `cargo test -p pith-core --test personal_eval` for the fixture and scoring checks. Run `cargo test -p pith-core --test personal_eval compare_modes -- --ignored --nocapture` for the comparison. The Phase 1 baseline run produced 481 scored rows and 2,886 unavailable rows. On the current product, `phase_2` and `phase_2_format_1` are available, Phase 1 is unavailable unless the product fingerprint matches the frozen control, and semantic only, fused, fused plus graph, JSON rounds, and summaries remain unavailable. A live run produces 962 scored rows and 2,886 unavailable rows. Use the printed temporary folder to inspect `queries.jsonl` for individual misses and exposures and `summary.jsonl` for raw counts stratified by mode, language, intent and ambiguity class. Raw results contain synthetic IDs and scores. The baseline run is available locally under the temporary folder `pith-personal-eval-pYfyvu`.
 
 ### Comparing against frozen Phase 1
 

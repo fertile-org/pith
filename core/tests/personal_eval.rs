@@ -312,7 +312,7 @@ fn item_id(fact: &Fact) -> Option<&EntityId> {
     }
 }
 
-fn phase_one(case: &Case, f: &Fixture) -> Prediction {
+fn lexical_control(case: &Case, f: &Fixture) -> Prediction {
     use pith_core::index::Index;
 
     let snapshot = Memory::load(&f.kb).unwrap();
@@ -501,7 +501,44 @@ fn unavailable_reason(mode: &str, product_revision: &str) -> Option<&'static str
     match mode {
         "phase_1" if product_revision == personal::PHASE_ONE_PRODUCT => None,
         "phase_1" => Some("product_revision_mismatch"),
+        "phase_2" | "phase_2_format_1" => None,
         _ => Some("mode_unimplemented"),
+    }
+}
+
+fn knowledge_format(mode: &str) -> Option<u32> {
+    match mode {
+        "phase_1" | "phase_2_format_1" => Some(1),
+        "phase_2" => Some(2),
+        _ => None,
+    }
+}
+
+type SummaryKey = (String, &'static str, String, String, String);
+
+fn record_summary(
+    totals: &mut BTreeMap<SummaryKey, Counts>,
+    mode: &str,
+    split: &'static str,
+    case: &Case,
+    scores: &Counts,
+) {
+    for (language, ambiguity) in [
+        ("all", "all"),
+        (&case.language, "all"),
+        ("all", &case.ambiguity),
+        (&case.language, &case.ambiguity),
+    ] {
+        totals
+            .entry((
+                mode.to_string(),
+                split,
+                case.intent.clone(),
+                language.into(),
+                ambiguity.into(),
+            ))
+            .or_default()
+            .add(scores);
     }
 }
 
@@ -551,6 +588,108 @@ fn phase_one_rejects_changed_product_and_preserves_harness_independence() {
 }
 
 #[test]
+fn phase_two_is_available_and_summaries_stay_per_mode() {
+    assert_eq!(unavailable_reason("phase_2", "live-product"), None);
+    assert_eq!(unavailable_reason("phase_2_format_1", "live-product"), None);
+    assert_eq!(
+        unavailable_reason("phase_1", "live-product"),
+        Some("product_revision_mismatch")
+    );
+    assert_eq!(
+        unavailable_reason("phase_1", personal::PHASE_ONE_PRODUCT),
+        None
+    );
+    assert_eq!(
+        unavailable_reason("semantic_only", personal::PHASE_ONE_PRODUCT),
+        Some("mode_unimplemented")
+    );
+    assert_eq!(knowledge_format("phase_2"), Some(2));
+    assert_eq!(knowledge_format("phase_2_format_1"), Some(1));
+    assert_eq!(knowledge_format("phase_1"), Some(1));
+
+    let (split, case) = personal::dataset().next().unwrap();
+    let mut totals = BTreeMap::new();
+    record_summary(
+        &mut totals,
+        "phase_2",
+        split,
+        &case,
+        &Counts {
+            queries: 1,
+            recall_hits: 1,
+            recall_gold: 1,
+            ..Counts::default()
+        },
+    );
+    record_summary(
+        &mut totals,
+        "phase_2_format_1",
+        split,
+        &case,
+        &Counts {
+            queries: 1,
+            recall_hits: 0,
+            recall_gold: 1,
+            ..Counts::default()
+        },
+    );
+    assert_eq!(totals.len(), 8);
+    let phase_two = totals
+        .get(&(
+            "phase_2".into(),
+            split,
+            case.intent.clone(),
+            "all".into(),
+            "all".into(),
+        ))
+        .unwrap();
+    let format_one = totals
+        .get(&(
+            "phase_2_format_1".into(),
+            split,
+            case.intent.clone(),
+            "all".into(),
+            "all".into(),
+        ))
+        .unwrap();
+    assert_eq!((phase_two.queries, phase_two.recall_hits), (1, 1));
+    assert_eq!((format_one.queries, format_one.recall_hits), (1, 0));
+}
+
+#[test]
+fn format_two_seed_keeps_the_same_source_identities() {
+    let (_, gapless) = personal::dataset().find(|(_, case)| case.gap == 0).unwrap();
+    for case in [gapless, personal::topup()] {
+        let format_one = Fixture::seed(&case);
+        let format_two = Fixture::seed_with_format(&case, 2);
+        assert!(!format_one.kb.facts_root().join("FORMAT").exists());
+        assert_eq!(
+            std::fs::read_to_string(format_two.kb.facts_root().join("FORMAT")).unwrap(),
+            "2\n"
+        );
+        assert_eq!(format_one.sources, format_two.sources, "{}", case.id);
+        let one = Memory::load(&format_one.kb).unwrap();
+        let two = Memory::load(&format_two.kb).unwrap();
+        assert!(!one.k.scoped_identity, "{}", case.id);
+        assert!(two.k.scoped_identity, "{}", case.id);
+        assert_eq!(one.notes.len(), two.notes.len(), "{}", case.id);
+        for (key, source) in &format_one.sources {
+            assert_eq!(
+                one.st.items[&source.item].project, two.st.items[&source.item].project,
+                "{} {key}",
+                case.id
+            );
+            assert_eq!(
+                one.reg.get(&source.item).unwrap().name,
+                two.reg.get(&source.item).unwrap().name,
+                "{} {key}",
+                case.id
+            );
+        }
+    }
+}
+
+#[test]
 #[ignore = "writes per-query synthetic logs and stratified results to a temporary folder"]
 fn compare_modes() {
     let out = tempfile::Builder::new()
@@ -559,13 +698,14 @@ fn compare_modes() {
         .unwrap();
     let mut raw =
         std::io::BufWriter::new(std::fs::File::create(out.path().join("queries.jsonl")).unwrap());
-    let mut totals = BTreeMap::<(&str, String, String, String), Counts>::new();
+    let mut totals = BTreeMap::<SummaryKey, Counts>::new();
     let revision = personal::dataset_revision();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let product_revision = personal::product_revision(&root).unwrap();
-    const MODES: [&str; 7] = [
+    const MODES: [&str; 8] = [
         "phase_1",
         "phase_2",
+        "phase_2_format_1",
         "semantic_only",
         "fused",
         "fused_graph",
@@ -573,11 +713,14 @@ fn compare_modes() {
         "summaries",
     ];
     for (split, case) in personal::dataset() {
-        let mut fixture = None;
+        let mut format_one = None;
+        let mut format_two = None;
         for mode in MODES {
+            let format = knowledge_format(mode);
             let mut row = json!({"mode":mode, "dataset_revision":revision,
                 "product_revision":product_revision, "split":split, "query":case.id,
-                "intent":case.intent, "language":case.language, "ambiguity":case.ambiguity});
+                "intent":case.intent, "language":case.language, "ambiguity":case.ambiguity,
+                "knowledge_format":format});
             if let Some(reason) = unavailable_reason(mode, &product_revision) {
                 row["available"] = json!(false);
                 row["reason"] = json!(reason);
@@ -585,31 +728,22 @@ fn compare_modes() {
                     row["required_product_revision"] = json!(personal::PHASE_ONE_PRODUCT);
                 }
             } else {
-                let f = fixture.get_or_insert_with(|| {
-                    let f = Fixture::seed(&case);
+                let format = format.expect("available modes have a knowledge format");
+                let slot = if format == 2 {
+                    &mut format_two
+                } else {
+                    &mut format_one
+                };
+                let f = slot.get_or_insert_with(|| {
+                    let f = Fixture::seed_with_format(&case, format);
                     filer::rebuild(&f.kb).unwrap();
                     f
                 });
                 let start = Instant::now();
-                let prediction = phase_one(&case, f);
+                let prediction = lexical_control(&case, f);
                 let latency_us = start.elapsed().as_micros();
                 let scores = score(&case, f, &prediction);
-                for (language, ambiguity) in [
-                    ("all", "all"),
-                    (&case.language, "all"),
-                    ("all", &case.ambiguity),
-                    (&case.language, &case.ambiguity),
-                ] {
-                    totals
-                        .entry((
-                            split,
-                            case.intent.clone(),
-                            language.into(),
-                            ambiguity.into(),
-                        ))
-                        .or_default()
-                        .add(&scores);
-                }
+                record_summary(&mut totals, mode, split, &case, &scores);
                 row.as_object_mut().unwrap().extend(serde_json::from_value::<serde_json::Map<String, Value>>(json!({
                     "available":true, "latency_us":latency_us, "result_ids":prediction.ids,
                     "candidate_source_ids":prediction.sources, "citations":null,
@@ -628,11 +762,11 @@ fn compare_modes() {
     raw.flush().unwrap();
     let mut summary =
         std::io::BufWriter::new(std::fs::File::create(out.path().join("summary.jsonl")).unwrap());
-    for ((split, intent, language, ambiguity), counts) in totals {
+    for ((mode, split, intent, language, ambiguity), counts) in totals {
         writeln!(
             summary,
             "{}",
-            json!({"mode":"phase_1", "dataset_revision":revision, "product_revision":product_revision,
+            json!({"mode":mode, "dataset_revision":revision, "product_revision":product_revision,
                 "split":split, "intent":intent, "language":language, "ambiguity":ambiguity, "counts":counts})
         )
         .unwrap();

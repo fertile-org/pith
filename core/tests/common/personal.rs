@@ -85,8 +85,22 @@ pub struct Fixture {
 
 impl Fixture {
     pub fn seed(case: &Case) -> Self {
+        Self::seed_with_format(case, 1)
+    }
+
+    /// Seed a disposable fixture. Format 2 writes `facts/FORMAT` before any
+    /// history so scoped identity and the event-clause gate apply from the
+    /// first batch. Format 1 leaves the default unmarked knowledge base.
+    pub fn seed_with_format(case: &Case, format: u32) -> Self {
+        assert!(
+            format == 1 || format == 2,
+            "unsupported knowledge format {format}"
+        );
         pith_core::ids::with_seed(427, || {
             let (dir, kb) = setup();
+            if format == 2 {
+                std::fs::write(kb.facts_root().join("FORMAT"), "2\n").unwrap();
+            }
             let history_at = t0()
                 .naive_local()
                 .and_local_timezone(*case.at.offset())
