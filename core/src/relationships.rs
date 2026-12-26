@@ -8,7 +8,7 @@ use crate::conflicts::contradictory_actions;
 use crate::entities::Registry;
 use crate::ids::{AssertionId, EntityId, FactId, NoteId};
 use crate::records::{effective_corrections, Correction, CorrectionOp, Record, Status};
-use crate::state::{item_project, State};
+use crate::state::{item_project, FactIndex, State};
 use crate::store::Knowledge;
 use chrono::NaiveDate;
 use std::collections::{BTreeMap, BTreeSet};
@@ -255,40 +255,6 @@ pub(crate) fn assertion_subjects(a: &Assertion) -> Vec<EntityId> {
     }
 }
 
-fn effective_fact(k: &Knowledge, id: &FactId) -> Option<crate::records::Fact> {
-    let mut fact = k.records.iter().find_map(|record| match record {
-        Record::Fact(fact) if fact.id == *id => Some(fact.clone()),
-        _ => None,
-    })?;
-    let corrections: Vec<Correction> = k.records.iter().filter_map(|record| match record {
-        Record::Correction(correction) => Some(correction.clone()),
-        _ => None,
-    }).collect();
-    for correction in effective_corrections(&corrections) {
-        match correction.op {
-            CorrectionOp::Retract { fact: retracted } if retracted == *id => return None,
-            CorrectionOp::Replace { fact: target, with, when } if target == *id => {
-                fact.body = with;
-                if when.is_some() {
-                    fact.when = when;
-                }
-            }
-            _ => {}
-        }
-    }
-    Some(fact)
-}
-
-fn fact_was_replaced(k: &Knowledge, id: &FactId) -> bool {
-    let corrections: Vec<Correction> = k.records.iter().filter_map(|record| match record {
-        Record::Correction(correction) => Some(correction.clone()),
-        _ => None,
-    }).collect();
-    effective_corrections(&corrections).into_iter().any(|correction| {
-        matches!(correction.op, CorrectionOp::Replace { fact, .. } if fact == *id)
-    })
-}
-
 fn fact_involves(fact: &crate::records::Fact, reg: Option<&Registry>, id: &EntityId) -> bool {
     let id = reg.map(|reg| reg.canon(id)).unwrap_or_else(|| id.clone());
     fact.body.entities().iter().chain(fact.speaker.as_ref()).any(|entity| {
@@ -296,7 +262,7 @@ fn fact_involves(fact: &crate::records::Fact, reg: Option<&Registry>, id: &Entit
     })
 }
 
-/// False when the cited fact is retracted, or a Replace dropped an entity the row is about.
+/// False when the cited fact is retracted, or a Replace dropped a subject the original fact named.
 pub(crate) fn fact_still_supports(
     k: &Knowledge,
     st: Option<&State>,
@@ -304,15 +270,34 @@ pub(crate) fn fact_still_supports(
     fact_id: &FactId,
     about: &[EntityId],
 ) -> bool {
-    if retracted_fact_ids(&k.records).contains(fact_id) {
+    if let Some(state) = st.filter(|state| {
+        !state.facts_index.originals.is_empty()
+            || !k.records.iter().any(|record| matches!(record, Record::Fact(_)))
+    }) {
+        return fact_still_supports_in(&state.facts_index, reg, fact_id, about);
+    }
+    fact_still_supports_in(&crate::state::fact_index(k), reg, fact_id, about)
+}
+
+pub(crate) fn fact_still_supports_in(
+    index: &FactIndex,
+    reg: Option<&Registry>,
+    fact_id: &FactId,
+    about: &[EntityId],
+) -> bool {
+    if index.retracted.contains(fact_id) {
         return false;
     }
-    let fact = st.and_then(|state| state.facts.get(fact_id).cloned()).or_else(|| effective_fact(k, fact_id));
-    let Some(fact) = fact else { return false };
-    if !fact_was_replaced(k, fact_id) {
+    let Some(effective) = index.effective.get(fact_id) else {
+        return false;
+    };
+    if !index.replaced.contains(fact_id) {
         return true;
     }
-    about.is_empty() || about.iter().all(|id| fact_involves(&fact, reg, id))
+    let Some(original) = index.originals.get(fact_id) else {
+        return false;
+    };
+    about.iter().all(|id| !fact_involves(original, reg, id) || fact_involves(effective, reg, id))
 }
 
 fn decision_parts(a: &Assertion) -> (DecisionAction, &[AssertionId], &[AssertionId]) {
@@ -884,25 +869,89 @@ fn exclusion_invalidates_quotes(
     any && !supported_now && supported_without_exclusions
 }
 
-fn fact_speakers(k: &Knowledge) -> BTreeMap<FactId, EntityId> {
-    let mut facts: BTreeMap<FactId, crate::records::Fact> = BTreeMap::new();
-    let mut corrections = Vec::new();
-    for record in &k.records {
-        match record {
-            Record::Fact(fact) => {
-                facts.insert(fact.id.clone(), fact.clone());
-            }
-            Record::Correction(correction) => corrections.push(correction.clone()),
-        }
-    }
-    for correction in effective_corrections(&corrections) {
-        if let CorrectionOp::Retract { fact } = correction.op {
-            facts.remove(&fact);
-        }
-    }
-    facts.into_iter().filter_map(|(id, fact)| fact.speaker.map(|speaker| (id, speaker))).collect()
+fn fact_speakers(index: &FactIndex) -> BTreeMap<FactId, EntityId> {
+    index
+        .effective
+        .iter()
+        .filter_map(|(id, fact)| fact.speaker.clone().map(|speaker| (id.clone(), speaker)))
+        .collect()
 }
 
+struct EdgeProjection {
+    kind: EdgeKind,
+    from: EntityId,
+    to: Option<EntityId>,
+    reason: Option<String>,
+    project: Option<EntityId>,
+    suppression: Option<&'static str>,
+}
+
+/// Effective endpoints, project and suppression for one relationship edge.
+fn edge_projection(
+    a: &Assertion,
+    replay: &DecisionReplay,
+    reg: &Registry,
+    state: Option<&State>,
+    inferred: Option<&BTreeMap<EntityId, EntityId>>,
+) -> Option<EdgeProjection> {
+    let (kind, from, to, reason) = match &a.body {
+        AssertionBody::PartOf { from, to } => (EdgeKind::PartOf, from, Some(to), None),
+        AssertionBody::RelatedTo { from, to } => (EdgeKind::RelatedTo, from, Some(to), None),
+        AssertionBody::DependsOn { from, to } => (EdgeKind::DependsOn, from, Some(to), None),
+        AssertionBody::BlockedBy { from, to, reason } => {
+            (EdgeKind::BlockedBy, from, to.as_ref(), reason.clone())
+        }
+        _ => return None,
+    };
+    let (mut from, mut to) = (reg.canon(from), to.map(|id| reg.canon(id)));
+    if kind == EdgeKind::RelatedTo {
+        if let Some(to) = to.as_mut().filter(|to| **to < from) {
+            std::mem::swap(&mut from, to);
+        }
+    }
+    let lookup = |id: &EntityId| {
+        state
+            .and_then(|state| item_project(state, id, reg))
+            .or_else(|| inferred.and_then(|projects| projects.get(id).cloned()))
+    };
+    let scopes: BTreeSet<_> = std::iter::once(&from)
+        .chain(to.as_ref())
+        .filter_map(lookup)
+        .collect();
+    let mut project = a.project.as_ref().map(|id| reg.canon(id));
+    let mut suppression = None;
+    if reg.is_retracted(&from)
+        || to.as_ref().is_some_and(|id| reg.is_retracted(id))
+        || (kind == EdgeKind::PartOf
+            && (scopes.len() > 1
+                || project
+                    .as_ref()
+                    .is_some_and(|p| scopes.iter().any(|scope| scope != p))))
+    {
+        suppression = Some("scope");
+    }
+    if project.is_none() && scopes.len() == 1 {
+        project = Some(scopes.into_iter().next().expect("one project"));
+    }
+    if suppression.is_none()
+        && (project.as_ref().is_some_and(|id| reg.is_retracted(id))
+            || is_excluded(&replay.exclusions, reg, project.as_ref(), kind, &from, to.as_ref())
+            || replay
+                .belief_exclusions
+                .iter()
+                .any(|scope| scope.matches(&a.body, project.as_ref(), Some(reg))))
+    {
+        suppression = Some("scope");
+    }
+    Some(EdgeProjection {
+        kind,
+        from,
+        to,
+        reason,
+        project,
+        suppression,
+    })
+}
 
 fn relationship_excluded_from_graph(
     a: &Assertion,
@@ -912,39 +961,8 @@ fn relationship_excluded_from_graph(
     inferred: Option<&BTreeMap<EntityId, EntityId>>,
 ) -> bool {
     let Some(reg) = reg else { return false };
-    let (kind, from, to) = match &a.body {
-        AssertionBody::PartOf { from, to } => (EdgeKind::PartOf, from, Some(to)),
-        AssertionBody::RelatedTo { from, to } => (EdgeKind::RelatedTo, from, Some(to)),
-        AssertionBody::DependsOn { from, to } => (EdgeKind::DependsOn, from, Some(to)),
-        AssertionBody::BlockedBy { from, to, .. } => (EdgeKind::BlockedBy, from, to.as_ref()),
-        _ => return false,
-    };
-    let from = reg.canon(from);
-    let to = to.map(|id| reg.canon(id));
-    if reg.is_retracted(&from) || to.as_ref().is_some_and(|id| reg.is_retracted(id)) {
-        return true;
-    }
-    let lookup = |id: &EntityId| {
-        state.and_then(|state| item_project(state, id, reg))
-            .or_else(|| inferred.and_then(|projects| projects.get(id).cloned()))
-    };
-    let scopes: BTreeSet<_> = std::iter::once(&from)
-        .chain(to.as_ref())
-        .filter_map(lookup)
-        .collect();
-    let mut project = a.project.as_ref().map(|id| reg.canon(id));
-    if kind == EdgeKind::PartOf
-        && (scopes.len() > 1
-            || project.as_ref().is_some_and(|p| scopes.iter().any(|scope| scope != p)))
-    {
-        return true;
-    }
-    if project.is_none() && scopes.len() == 1 {
-        project = Some(scopes.into_iter().next().expect("one project"));
-    }
-    project.as_ref().is_some_and(|id| reg.is_retracted(id))
-        || is_excluded(&replay.exclusions, reg, project.as_ref(), kind, &from, to.as_ref())
-        || replay.belief_exclusions.iter().any(|scope| scope.matches(&a.body, project.as_ref(), Some(reg)))
+    edge_projection(a, replay, reg, state, inferred)
+        .is_some_and(|edge| edge.suppression.is_some())
 }
 
 struct LivenessInput<'a> {
@@ -956,6 +974,7 @@ struct LivenessInput<'a> {
     speakers: &'a BTreeMap<FactId, EntityId>,
     suppressed: &'a BTreeSet<AssertionId>,
     knowledge: Option<&'a Knowledge>,
+    facts: Option<&'a FactIndex>,
 }
 
 fn active_assertions_inner<'a, 'b>(
@@ -972,6 +991,7 @@ fn active_assertions_inner<'a, 'b>(
         speakers,
         suppressed,
         knowledge,
+        facts,
     } = input;
     let mut replay = decision_replay(assertions, day);
     let by_id: BTreeMap<&AssertionId, &Assertion> =
@@ -1068,10 +1088,14 @@ fn active_assertions_inner<'a, 'b>(
 
     // A cited fact backs a source only while the shared support predicate holds.
     let source_live = |a: &Assertion, fact: &FactId| {
-        knowledge.map_or_else(
-            || !retracted_facts.contains(fact),
-            |k| fact_still_supports(k, state, reg, fact, &assertion_subjects(a)),
-        )
+        if let Some(index) = facts {
+            fact_still_supports_in(index, reg, fact, &assertion_subjects(a))
+        } else {
+            knowledge.map_or_else(
+                || !retracted_facts.contains(fact),
+                |k| fact_still_supports(k, state, reg, fact, &assertion_subjects(a)),
+            )
+        }
     };
     let live_sources = |a: &'a Assertion| -> Vec<&'a crate::assertions::AssertionSource> {
         a.sources
@@ -1137,12 +1161,46 @@ fn active_assertions_inner<'a, 'b>(
         }
         supported
     };
+    let confirmed_before_forget = |a: &Assertion| {
+        a.status == Status::Confirmed
+            || assertions.iter().any(|decision| {
+                replay.applied.contains(&decision.id)
+                    && matches!(
+                        &decision.body,
+                        AssertionBody::Decision {
+                            action: DecisionAction::Confirm,
+                            targets,
+                            ..
+                        } if targets.contains(&a.id)
+                    )
+            })
+    };
+    // Exclusion, unlike Forget without exclude or Reject, keeps a supported
+    // successor replacing its predecessors so an older belief does not revive.
+    let excluded_replacements: Vec<&Assertion> = assertions
+        .iter()
+        .filter(|a| {
+            !a.replaces.is_empty()
+                && confirmed_before_forget(a)
+                && matches!(
+                    replay.actions.get(&a.id),
+                    Some(DecisionAction::Forget | DecisionAction::Reject)
+                )
+                && relationship_excluded_from_graph(a, &replay, reg, state, inferred)
+                && source_ok(a)
+        })
+        .collect();
     let replacement_chain = |live: &BTreeSet<AssertionId>| {
         let mut replaced = BTreeSet::new();
         let mut stack: Vec<AssertionId> = cands
             .iter()
             .filter(|(id, (_, confirmed))| *confirmed && live.contains(*id))
             .flat_map(|(_, (a, _))| a.replaces.iter().cloned())
+            .chain(
+                excluded_replacements
+                    .iter()
+                    .flat_map(|a| a.replaces.iter().cloned()),
+            )
             .collect();
         while let Some(id) = stack.pop() {
             if replaced.insert(id.clone()) {
@@ -1219,9 +1277,19 @@ pub(crate) fn resolve<'a>(
     state: Option<&State>,
     day: NaiveDate,
 ) -> (Vec<(&'a Assertion, bool)>, Graph, DecisionReplay) {
-    let inferred = crate::state::item_projects(k, reg);
-    let speakers = fact_speakers(k);
-    let retracted = retracted_fact_ids(&k.records);
+    let owned_index;
+    let index = if let Some(state) = state.filter(|state| {
+        !state.facts_index.originals.is_empty()
+            || !k.records.iter().any(|record| matches!(record, Record::Fact(_)))
+    }) {
+        &state.facts_index
+    } else {
+        owned_index = crate::state::fact_index(k);
+        &owned_index
+    };
+    let inferred = crate::state::item_projects_from_index(k, reg, index);
+    let speakers = fact_speakers(index);
+    let retracted = index.retracted.clone();
     let exclusions = registry_alias_exclusions(&k.records);
     let mut suppressed = BTreeSet::new();
     loop {
@@ -1237,23 +1305,32 @@ pub(crate) fn resolve<'a>(
                 speakers: &speakers,
                 suppressed: &suppressed,
                 knowledge: Some(k),
+                facts: Some(index),
             },
         );
         let mut graph = project_graph(k, reg, state, &live, &replay, Some(&inferred));
-        let projected: BTreeSet<_> = graph.edges.keys().cloned().collect();
-        graph.quarantine_cycles();
+        // Scope, retraction and exclusion are settled before cycle detection so a
+        // dead edge cannot quarantine a live one.
         let mut grew = false;
         for (a, _) in &live {
             if !is_relationship(a) || graph.supersessions.contains_key(&a.id) {
                 continue;
             }
-            if graph.edges.contains_key(&a.id) {
-                continue;
+            if !graph.edges.contains_key(&a.id) {
+                graph.suppressed.insert(a.id.clone(), "scope".into());
+                if suppressed.insert(a.id.clone()) {
+                    grew = true;
+                }
             }
-            let reason = if projected.contains(&a.id) { "cycle" } else { "scope" };
-            graph.suppressed.insert(a.id.clone(), reason.into());
-            if suppressed.insert(a.id.clone()) {
-                grew = true;
+        }
+        let projected: BTreeSet<_> = graph.edges.keys().cloned().collect();
+        graph.quarantine_cycles();
+        for id in &projected {
+            if !graph.edges.contains_key(id) {
+                graph.suppressed.insert(id.clone(), "cycle".into());
+                if suppressed.insert(id.clone()) {
+                    grew = true;
+                }
             }
         }
         if !grew {
@@ -1298,21 +1375,12 @@ fn project_graph(
     let mut graph = Graph::default();
     let assertions: BTreeSet<_> = k.assertions.iter().map(|a| &a.id).collect();
     for (a, confirmed) in live {
-        use AssertionBody::*;
-        let project = a.project.as_ref().map(|id| reg.canon(id));
-        if project.as_ref().is_some_and(|id| reg.is_retracted(id)) {
-            continue;
-        }
-        let (kind, from, to, reason) = match &a.body {
-            PartOf { from, to } => (EdgeKind::PartOf, from, Some(to), None),
-            RelatedTo { from, to } => (EdgeKind::RelatedTo, from, Some(to), None),
-            DependsOn { from, to } => (EdgeKind::DependsOn, from, Some(to), None),
-            BlockedBy { from, to, reason } => {
-                (EdgeKind::BlockedBy, from, to.as_ref(), reason.clone())
+        if let AssertionBody::Supersedes { from, to } = &a.body {
+            let project = a.project.as_ref().map(|id| reg.canon(id));
+            if project.as_ref().is_some_and(|id| reg.is_retracted(id)) {
+                continue;
             }
-            Supersedes { from, to }
-                if from != to && assertions.contains(from) && assertions.contains(to) =>
-            {
+            if from != to && assertions.contains(from) && assertions.contains(to) {
                 graph.supersessions.insert(
                     a.id.clone(),
                     Supersession {
@@ -1323,53 +1391,24 @@ fn project_graph(
                         confirmed: *confirmed,
                     },
                 );
-                continue;
             }
-            _ => continue,
-        };
-        let (mut from, mut to) = (reg.canon(from), to.map(|id| reg.canon(id)));
-        if reg.is_retracted(&from) || to.as_ref().is_some_and(|id| reg.is_retracted(id)) {
             continue;
         }
-        if kind == EdgeKind::RelatedTo {
-            if let Some(to) = to.as_mut().filter(|to| **to < from) {
-                std::mem::swap(&mut from, to);
-            }
-        }
-        let lookup = |id: &EntityId| {
-            state.and_then(|state| item_project(state, id, reg))
-                .or_else(|| inferred.and_then(|projects| projects.get(id).cloned()))
-        };
-        let scopes: BTreeSet<_> = std::iter::once(&from)
-            .chain(to.as_ref())
-            .filter_map(lookup)
-            .collect();
-        if kind == EdgeKind::PartOf
-            && (scopes.len() > 1
-                || project
-                    .as_ref()
-                    .is_some_and(|p| scopes.iter().any(|s| s != p)))
-        {
+        let Some(edge) = edge_projection(a, replay, reg, state, inferred) else {
             continue;
-        }
-        let project = project.or_else(|| {
-            (scopes.len() == 1).then(|| scopes.first().expect("one project").clone())
-        });
-        if project.as_ref().is_some_and(|id| reg.is_retracted(id))
-            || is_excluded(&replay.exclusions, reg, project.as_ref(), kind, &from, to.as_ref())
-            || replay.belief_exclusions.iter().any(|scope| scope.matches(&a.body, project.as_ref(), Some(reg)))
-        {
+        };
+        if edge.suppression.is_some() {
             continue;
         }
         graph.edges.insert(
             a.id.clone(),
             Relationship {
                 assertion_id: a.id.clone(),
-                from,
-                to,
-                kind,
-                reason,
-                project,
+                from: edge.from,
+                to: edge.to,
+                kind: edge.kind,
+                reason: edge.reason,
+                project: edge.project,
                 confirmed: *confirmed,
                 valid_from: a.valid_from,
                 valid_until: a.valid_until,
@@ -1396,6 +1435,7 @@ pub fn active_assertions(
         speakers: &speakers,
         suppressed: &suppressed,
         knowledge: None,
+        facts: None,
     }).0
 }
 
@@ -1421,6 +1461,7 @@ pub fn unresolved_successors(
         speakers: &speakers,
         suppressed: &suppressed,
         knowledge: None,
+        facts: None,
     }).1.unresolved
 }
 

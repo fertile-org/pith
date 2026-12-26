@@ -490,7 +490,7 @@ struct Events<'a> {
 }
 
 impl<'a> Events<'a> {
-    fn new(k: &'a Knowledge, state: &State, _plan: &QueryPlan) -> Self {
+    fn new(k: &'a Knowledge, state: &State) -> Self {
         let known = k.assertions.iter().filter_map(|assertion| match &assertion.body {
             AssertionBody::Event { fact, .. } => Some(fact),
             _ => None,
@@ -601,7 +601,7 @@ pub(crate) fn try_retrieve_temporal(
     idx: &Index, state: &State, reg: &Registry, plan: &QueryPlan, unfiled: &[Note], budget: usize,
     knowledge: &Knowledge,
 ) -> Result<Bundle> {
-    try_retrieve_inner(idx, state, reg, plan, unfiled, budget, Some(Events::new(knowledge, state, plan)))
+    try_retrieve_inner(idx, state, reg, plan, unfiled, budget, Some(Events::new(knowledge, state)))
 }
 
 fn try_retrieve_inner(

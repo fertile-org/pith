@@ -8,8 +8,87 @@ use crate::inbox::Note;
 use crate::records::*;
 use crate::store::Knowledge;
 use crate::text::fold;
-use chrono::NaiveDate;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use chrono::{DateTime, FixedOffset, NaiveDate};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+/// Original and effective facts for one knowledge snapshot.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct FactIndex {
+    pub originals: BTreeMap<FactId, Fact>,
+    pub effective: BTreeMap<FactId, Fact>,
+    pub replaced: BTreeSet<FactId>,
+    pub retracted: BTreeSet<FactId>,
+}
+
+/// Build the original/effective fact index once for a snapshot.
+pub(crate) fn fact_index(k: &Knowledge) -> FactIndex {
+    let originals: BTreeMap<_, _> = k
+        .records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Fact(fact) => Some((fact.id.clone(), fact.clone())),
+            _ => None,
+        })
+        .collect();
+    let (effective, _, _) = effective_facts(k);
+    let corrections: Vec<_> = k
+        .records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Correction(correction) => Some(correction.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut replaced = BTreeSet::new();
+    let mut retracted = BTreeSet::new();
+    for correction in effective_corrections(&corrections) {
+        match correction.op {
+            CorrectionOp::Replace { fact, .. } => {
+                replaced.insert(fact);
+            }
+            CorrectionOp::Retract { fact } => {
+                retracted.insert(fact);
+            }
+            _ => {}
+        }
+    }
+    for id in originals.keys() {
+        if !effective.contains_key(id) {
+            retracted.insert(id.clone());
+        }
+    }
+    FactIndex {
+        originals,
+        effective,
+        replaced,
+        retracted,
+    }
+}
+
+/// Shared fold order: event date, capture time, then fact id.
+pub(crate) fn effective_fact_order(
+    fact: &Fact,
+    captured: Option<DateTime<FixedOffset>>,
+) -> (NaiveDate, DateTime<FixedOffset>, &FactId) {
+    let cap = captured.unwrap_or(fact.at);
+    let date = fact
+        .when
+        .as_ref()
+        .map(start_of)
+        .unwrap_or_else(|| cap.date_naive());
+    (date, cap, &fact.id)
+}
+
+/// True when this item fact assigns the item's project.
+pub(crate) fn item_sets_project(
+    op: ItemOp,
+    project: Option<&EntityId>,
+    original_project: Option<&EntityId>,
+) -> bool {
+    project.is_some()
+        && (matches!(op, ItemOp::Create | ItemOp::Assign | ItemOp::LinkProject)
+            || project != original_project)
+}
 
 /// Effective project of an item, including project context on status/due facts.
 pub(crate) fn item_project(st: &State, id: &EntityId, reg: &Registry) -> Option<EntityId> {
@@ -27,25 +106,21 @@ pub(crate) fn item_project(st: &State, id: &EntityId, reg: &Registry) -> Option<
 }
 
 /// Item projects derived from effective facts, used before State exists.
-pub(crate) fn item_projects(k: &Knowledge, reg: &Registry) -> BTreeMap<EntityId, EntityId> {
-    let (facts, _, _) = effective_facts(k);
-    let originals: HashMap<_, _> = k.records.iter().filter_map(|record| match record {
-        Record::Fact(f) => Some((&f.id, &f.body)),
-        _ => None,
-    }).collect();
+pub(crate) fn item_projects_from_index(
+    k: &Knowledge,
+    reg: &Registry,
+    index: &FactIndex,
+) -> BTreeMap<EntityId, EntityId> {
     let planned: HashSet<_> = k.assertions.iter().filter_map(|assertion| match &assertion.body {
         AssertionBody::Event { fact, role: EventRole::Planned, .. } => Some(fact),
         _ => None,
     }).collect();
-    let mut ordered: Vec<_> = facts.values().filter(|fact| {
+    let mut ordered: Vec<_> = index.effective.values().filter(|fact| {
         !planned.contains(&fact.id) && !matches!(fact.body, FactBody::Item { op: ItemOp::Plan, .. })
     }).collect();
     ordered.sort_by(|a, b| {
-        let a_cap = k.captured.get(&a.note).copied().unwrap_or(a.at);
-        let b_cap = k.captured.get(&b.note).copied().unwrap_or(b.at);
-        let a_date = a.when.as_ref().map(start_of).unwrap_or_else(|| a_cap.date_naive());
-        let b_date = b.when.as_ref().map(start_of).unwrap_or_else(|| b_cap.date_naive());
-        (a_date, a_cap, &a.id).cmp(&(b_date, b_cap, &b.id))
+        effective_fact_order(a, k.captured.get(&a.note).copied())
+            .cmp(&effective_fact_order(b, k.captured.get(&b.note).copied()))
     });
     let mut assigned: BTreeMap<EntityId, EntityId> = BTreeMap::new();
     let mut latest: BTreeMap<EntityId, EntityId> = BTreeMap::new();
@@ -54,12 +129,11 @@ pub(crate) fn item_projects(k: &Knowledge, reg: &Registry) -> BTreeMap<EntityId,
         let Some(project) = project else { continue };
         let id = reg.canon(item);
         latest.insert(id.clone(), reg.canon(project));
-        let original_project = originals.get(&fact.id).and_then(|original| match original {
+        let original_project = index.originals.get(&fact.id).and_then(|original| match &original.body {
             FactBody::Item { project, .. } => project.as_ref(),
             _ => None,
         });
-        let assignment = matches!(op, ItemOp::Create | ItemOp::Assign);
-        if assignment || matches!(op, ItemOp::LinkProject) || original_project != Some(project) {
+        if item_sets_project(*op, Some(project), original_project) {
             assigned.insert(id, reg.canon(project));
         }
     }
@@ -134,7 +208,7 @@ pub struct WorkMerge {
     pub batch: BatchId,
 }
 
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct State {
     pub items: BTreeMap<EntityId, ItemState>,
     pub decisions: Vec<DecisionRow>,
@@ -147,6 +221,22 @@ pub struct State {
     /// Live owner pairs indexed by either source. Both facts remain independent.
     pub work_merges: BTreeMap<FactId, WorkMerge>,
     pub graph: crate::relationships::Graph,
+    /// Original and effective facts for this snapshot.
+    pub(crate) facts_index: FactIndex,
+}
+
+impl PartialEq for State {
+    fn eq(&self, other: &Self) -> bool {
+        self.items == other.items
+            && self.decisions == other.decisions
+            && self.shipped == other.shipped
+            && self.metrics == other.metrics
+            && self.meetings == other.meetings
+            && self.ideas == other.ideas
+            && self.facts == other.facts
+            && self.work_merges == other.work_merges
+            && self.graph == other.graph
+    }
 }
 
 /// Drop the doubts an owner correction settles; model corrections settle none.
@@ -598,16 +688,12 @@ fn fold_effective(
         _ => None,
     }).collect();
 
-    let mut ordered: Vec<(NaiveDate, chrono::DateTime<chrono::FixedOffset>, &Fact)> = facts
+    let mut ordered: Vec<(NaiveDate, DateTime<FixedOffset>, &Fact)> = facts
         .values()
         .chain(retracted.iter())
         .map(|f| {
-            let cap = captured.get(&f.note).copied();
-            let date = match &f.when {
-                Some(w) => start_of(w),
-                None => cap.unwrap_or(f.at).date_naive(),
-            };
-            (date, cap.unwrap_or(f.at), f)
+            let (date, cap, _) = effective_fact_order(f, captured.get(&f.note).copied());
+            (date, cap, f)
         })
         .collect();
     ordered.sort_by(|a, b| (a.0, a.1, &a.2.id).cmp(&(b.0, b.1, &b.2.id)));
@@ -667,7 +753,7 @@ fn fold_effective(
                 if due != old_due || *op == ItemOp::Due {
                     st.due = due.clone();
                 }
-                if project.is_some() && (assignment || *op == ItemOp::LinkProject || project != old_project) {
+                if item_sets_project(*op, project.as_ref(), old_project.as_ref()) {
                     st.project = ctx.map_opt(project);
                 }
             }
@@ -850,6 +936,7 @@ fn fold_effective(
         facts,
         work_merges,
         graph: Default::default(),
+        facts_index: fact_index(k),
     }
 }
 

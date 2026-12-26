@@ -5,40 +5,36 @@ use crate::extract::appears;
 use crate::ids::EntityId;
 use crate::text::{fold, quote_in};
 
-fn abbreviation_period(before: &str) -> bool {
-    let word = before
+fn last_word(before: &str) -> &str {
+    before
         .rsplit(|c: char| !c.is_alphanumeric() && c != '.')
         .next()
-        .unwrap_or("");
-    matches!(
+        .unwrap_or("")
+}
+
+fn next_token(after: &str) -> &str {
+    after.split_whitespace().next().unwrap_or("")
+}
+
+fn abbreviation_period(before: &str, after: &str) -> bool {
+    let word = last_word(before);
+    if matches!(
         word,
-        "dr" | "mr"
-            | "mrs"
-            | "ms"
-            | "prof"
-            | "st"
-            | "jr"
-            | "sr"
-            | "vs"
-            | "etc"
-            | "mt"
-            | "ft"
-            | "e.g"
-            | "i.e"
-            | "jan"
-            | "feb"
-            | "mar"
-            | "apr"
-            | "may"
-            | "jun"
-            | "jul"
-            | "aug"
-            | "sep"
-            | "sept"
-            | "oct"
-            | "nov"
-            | "dec"
-    ) || word.chars().count() == 1
+        "dr" | "mr" | "mrs" | "ms" | "prof" | "st" | "jr" | "sr" | "vs" | "etc" | "mt" | "ft" | "e.g" | "i.e"
+    ) {
+        return true;
+    }
+    let next = next_token(after);
+    if matches!(
+        word,
+        "jan" | "feb" | "mar" | "apr" | "jun" | "jul" | "aug" | "sep" | "sept" | "oct" | "nov" | "dec"
+    ) {
+        return next.chars().next().is_some_and(|c| c.is_ascii_digit());
+    }
+    if word.chars().count() == 1 && word.chars().all(char::is_alphabetic) {
+        return !next.ends_with(':');
+    }
+    false
 }
 
 fn split_clauses(line: &str) -> Vec<String> {
@@ -49,7 +45,7 @@ fn split_clauses(line: &str) -> Vec<String> {
         let boundary = match ch {
             ';' | '!' | '?' | '\n' => true,
             '.' => {
-                if abbreviation_period(&line[start..*idx]) {
+                if abbreviation_period(&line[start..*idx], &line[idx + ch.len_utf8()..]) {
                     false
                 } else {
                     chars

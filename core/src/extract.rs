@@ -169,10 +169,6 @@ pub(crate) fn appears(hay: &str, needle: &str) -> bool {
     false
 }
 
-pub(crate) fn named_projects(reg: &Registry, text: &str) -> Vec<EntityId> {
-    evidence::named_projects(reg, text)
-}
-
 fn scoped_alias_hit(reg: &Registry, entity: &crate::entities::Entity, text: &str, projects: &[EntityId]) -> bool {
     let mut aliases: Vec<&str> = reg.scoped_aliases(None, &entity.id).collect();
     for project in projects {
@@ -323,7 +319,7 @@ fn expand_topic_candidates(
             });
             remaining -= candidates.len();
             for e in candidates {
-                remember(matched, e, reg, &named_projects(reg, &clause));
+                remember(matched, e, reg, &evidence::named_projects(reg, &clause));
             }
         }
     }
@@ -339,7 +335,7 @@ pub fn gather(
 ) -> BatchContext {
     let notes: Vec<Prepared> = batch.iter().map(|n| prepare(n, cfg.day_first)).collect();
     let batch_projects: Vec<EntityId> = notes.iter()
-        .flat_map(|p| named_projects(reg, &fold(&p.note.text)))
+        .flat_map(|p| evidence::named_projects(reg, &fold(&p.note.text)))
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
@@ -347,7 +343,7 @@ pub fn gather(
     let mut matched: BTreeMap<EntityId, EntitySummary> = BTreeMap::new();
     for p in &notes {
         for clause in evidence::clauses_or_whole(&p.note.text) {
-            let projects = named_projects(reg, &clause);
+            let projects = evidence::named_projects(reg, &clause);
             for e in reg.all() {
                 let hit = appears(&clause, &fold(&e.name))
                     || usable_aliases(reg, e, &projects).iter().any(|alias| appears(&clause, &fold(alias)))
@@ -380,7 +376,7 @@ pub fn gather(
     for p in &notes {
         for m in &p.mentions {
             for clause in evidence::clauses_containing(&p.note.text, m) {
-                let projects = named_projects(reg, &clause);
+                let projects = evidence::named_projects(reg, &clause);
                 match resolve_mention(reg, m, &projects, &state.items) {
                     Resolution::Known(id) => {
                         if let Some(e) = reg.get(&id) {
@@ -402,7 +398,7 @@ pub fn gather(
             let id = entity_id(EntityKind::Item, key);
             if let Some(e) = reg.get(&id) {
                 for clause in evidence::clauses_containing(&p.note.text, key) {
-                    remember(&mut matched, e, reg, &named_projects(reg, &clause));
+                    remember(&mut matched, e, reg, &evidence::named_projects(reg, &clause));
                 }
                 key_items.insert(e.id.clone());
             }

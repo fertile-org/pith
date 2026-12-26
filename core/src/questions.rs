@@ -1271,7 +1271,7 @@ struct UndoContext {
 }
 
 impl UndoContext {
-    fn new(k: &Knowledge, _reg: &Registry, state: &State) -> Self {
+    fn new(k: &Knowledge, state: &State) -> Self {
         let day = relationships::projection_day(k);
         let active_ids = state.graph.supported.keys().cloned().collect();
         let live_relationships = state.graph.edges.keys().cloned()
@@ -1386,7 +1386,7 @@ pub fn list_batches(k: &Knowledge, notes: &[Note], reg: &Registry, state: &State
         _ => None,
     }).collect();
     let target = |id: &FactId| originals.get(id).map_or_else(|| format!("change {id}"), |f| describe(f, reg));
-    let undo_ctx = UndoContext::new(k, reg, state);
+    let undo_ctx = UndoContext::new(k, state);
     let assertion_by_id: BTreeMap<&AssertionId, &Assertion> =
         k.assertions.iter().map(|a| (&a.id, a)).collect();
 
@@ -1527,7 +1527,7 @@ fn describe_assertion_batch(
 pub fn undo_batch(kb: &Kb, batch: &BatchId, now: DateTime<FixedOffset>) -> Result<BatchId> {
     let _lease = filer::write_lock(kb)?;
     let w = Memory::load(kb)?;
-    let ctx = UndoContext::new(&w.k, &w.reg, &w.st);
+    let ctx = UndoContext::new(&w.k, &w.st);
 
     let batch_id = new_batch_id();
     let mut b = Batch { id: batch_id.clone(), now, records: Vec::new(), entities: Vec::new() };

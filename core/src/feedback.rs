@@ -1524,14 +1524,15 @@ fn push_batch_provenance(
                 }
             }
             CorrectionOp::Replace { fact, with, .. } => {
-                if let Some(mut historical) = original_fact(k, fact).cloned() {
+                if let Some(before) = historical_fact(k, fact, Some(&correction)) {
+                    let mut historical = before.clone();
                     historical.body = with.clone();
                     if fact_involves(reg, &historical, subject) {
                         push_excerpt(provenance, fact_excerpt_with(
                             &historical,
                             !crate::relationships::fact_still_supports(k, Some(st), Some(reg), fact, std::slice::from_ref(subject)),
                         ));
-                    } else {
+                    } else if fact_involves(reg, &before, subject) {
                         push_excerpt(provenance, fact_excerpt_with(&historical, true));
                     }
                 }
@@ -2007,8 +2008,18 @@ fn build_entries_with_changes(
     let day = projection_day(k);
     let active = st.graph.supported.clone();
     let replay = decision_replay(&k.assertions, day);
-    let changed = last_changes(k, &replay);
-    let registry_changed = registry_last_changes(k, notes, reg);
+    // Prefix replay only compares display views, which ignore `at`.
+    let stamp_changes = displayed.is_some();
+    let changed = if stamp_changes {
+        last_changes(k, &replay)
+    } else {
+        BTreeMap::new()
+    };
+    let registry_changed = if stamp_changes {
+        registry_last_changes(k, notes, reg)
+    } else {
+        BTreeMap::new()
+    };
     let stamp = |key: &str, base: DateTime<FixedOffset>| {
         displayed.and_then(|map| map.get(key).copied()).unwrap_or(base).max(base)
     };

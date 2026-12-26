@@ -1,18 +1,25 @@
 mod common;
 
-use pith_core::assertions::{Assertion, AssertionBody, AssertionOrigin, AssertionSource, VERSION};
+use pith_core::ask::{Mode, QueryPlan};
+use pith_core::assertions::{
+    Assertion, AssertionBody, AssertionOrigin, AssertionSource, DecisionAction, EventBasis,
+    EventRole, VERSION,
+};
 use pith_core::config::Config;
 use pith_core::entities::{EntityKind, EntityOp, EntityRecord};
 use pith_core::extract::{self, ExtractOutput};
 use pith_core::feedback::{self, DecisionRequest, MemoryEntry, MemoryFilter};
-use pith_core::ids::{new_assertion_id, new_batch_id, new_fact_id, AssertionId, BatchId, EntityId};
+use pith_core::ids::{
+    new_assertion_id, new_batch_id, new_fact_id, AssertionId, BatchId, EntityId, FactId,
+};
 use pith_core::inbox::Note;
+use pith_core::index::{self, Index};
 use pith_core::kb::Kb;
 use pith_core::memory;
 use pith_core::questions;
 use pith_core::records::{
     Correction, CorrectionOp, CorrectionSource, Fact, FactBody, FiledLine, ItemOp, Outcome, Record,
-    Status,
+    Status, When,
 };
 use pith_core::relationships;
 use pith_core::store;
@@ -185,12 +192,7 @@ fn stored_fact(out: &pith_core::validate::Validated) -> Option<&Fact> {
     })
 }
 
-fn clause_text(
-    project: &str,
-    body: &str,
-    sep: &str,
-    order_gift_first: bool,
-) -> (String, String, String) {
+fn clause_text(body: &str, sep: &str, order_gift_first: bool) -> (String, String) {
     let gift = format!("Gift: {body}");
     let topup = "Topup: cards shipped".to_string();
     let note = if order_gift_first {
@@ -203,8 +205,7 @@ fn clause_text(
     } else {
         gift
     };
-    let _ = project;
-    (note, gift_clause, topup)
+    (note, gift_clause)
 }
 
 #[test]
@@ -218,7 +219,7 @@ fn clause_and_scope_matrix() {
 
     for format in formats {
         let (_dir, kb) = common::setup();
-        let (topup, gift, person) = seed_projects_and_lan(&kb, format);
+        let (_topup, gift, person) = seed_projects_and_lan(&kb, format);
         for sep in separators {
             for quote_kind in quotes {
                 for fact_type in facts {
@@ -231,7 +232,7 @@ fn clause_and_scope_matrix() {
                             "speaker" => "cards shipped",
                             _ => unreachable!(),
                         };
-                        let (plain, gift_clause, _) = clause_text("Gift", body, sep, gift_first);
+                        let (plain, gift_clause) = clause_text(body, sep, gift_first);
                         let note_text = if fact_type == "speaker" {
                             format!("[12/12/2026 10:00:00] Lan: {plain}")
                         } else {
@@ -362,7 +363,6 @@ fn clause_and_scope_matrix() {
                             }
                             _ => {}
                         }
-                        let _ = topup;
                     }
                 }
             }
@@ -416,11 +416,169 @@ fn clause_and_scope_matrix() {
                 }
             }
         }
+
+        // Full quote whose naming clause excludes the alias. Format 2 rejects
+        // multi-clause quotes at the event gate, so person resolution is unreachable
+        // there. Format 1 has no scoped identity, so a Topup exclusion cannot apply.
+        let excluded_note = common::add(
+            &kb,
+            "Topup: I met Lan\nGift: cards shipped",
+            common::t0() + common::secs(9),
+        );
+        let excluded_out = validate_one(
+            &kb,
+            &excluded_note,
+            json!({
+                "type":"meeting","meeting_kind":"chat","attendees":["Lan"],
+                "quote":"Topup: I met Lan\nGift: cards shipped"
+            }),
+        );
+        let excluded_reject = excluded_out
+            .rejected
+            .iter()
+            .any(|(_, why)| why.contains("quote spans more than one event clause"));
+        if format == 2 {
+            if !excluded_reject {
+                failures.push(format!(
+                    "format=2 excluded-alias full quote must be rejected by the event gate, got {excluded_out:?}"
+                ));
+            }
+        } else if excluded_reject {
+            failures.push("format=1 excluded-alias full quote must not hit the format 2 event gate".into());
+        } else {
+            match stored_fact(&excluded_out).map(|f| &f.body) {
+                Some(FactBody::Meeting { attendees, .. }) if attendees.contains(&person) => {}
+                other => failures.push(format!(
+                    "format=1 excluded-alias full quote still resolves Lan because format 1 has no scoped exclusion, got {other:?}"
+                )),
+            }
+        }
     }
 
     assert!(
         failures.is_empty(),
         "clause/scope failures:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn separator_month_and_initial_rows() {
+    let separators = [
+        "Gift: fix shipped in May. Topup: meeting notes",
+        "Gift: fix shipped in Dec. Topup: meeting notes",
+        "Gift: we picked plan B. Topup: meeting notes",
+    ];
+    let facts = ["item", "decision", "shipped", "meeting", "speaker"];
+    let formats = [1u32, 2];
+    let mut failures = Vec::new();
+    for format in formats {
+        let (_dir, kb) = common::setup();
+        let (topup, gift, _person) = seed_projects_and_lan(&kb, format);
+        for note_text in separators {
+            for fact_type in facts {
+                let note = common::add(&kb, note_text, common::t0() + common::secs(5));
+                let payload = match fact_type {
+                    "item" => json!({
+                        "type": "item", "op": "create", "item": "cards",
+                        "project": "Topup", "quote": note_text
+                    }),
+                    "decision" => json!({
+                        "type": "decision", "op": "make", "text": "meeting notes",
+                        "project": "Topup", "quote": note_text
+                    }),
+                    "shipped" => json!({
+                        "type": "shipped", "what": "cards",
+                        "project": "Topup", "quote": note_text
+                    }),
+                    "meeting" => json!({
+                        "type": "meeting", "meeting_kind": "chat", "attendees": ["Lan"],
+                        "quote": note_text
+                    }),
+                    "speaker" => json!({
+                        "type": "note", "tags": [], "quote": note_text
+                    }),
+                    _ => unreachable!(),
+                };
+                let out = validate_one(&kb, &note, payload);
+                let cell = format!("format={format} fact={fact_type} quote={note_text:?}");
+                let event_reject = out
+                    .rejected
+                    .iter()
+                    .any(|(_, why)| why.contains("quote spans more than one event clause"));
+                if format == 2 {
+                    if !event_reject {
+                        failures.push(format!(
+                            "{cell}: format 2 must reject the split full quote, got {out:?}"
+                        ));
+                    }
+                    continue;
+                }
+                if event_reject {
+                    failures.push(format!("{cell}: unexpected event-gate rejection"));
+                    continue;
+                }
+                let Some(stored) = stored_fact(&out) else {
+                    failures.push(format!("{cell}: fact was not kept: {:?}", out.rejected));
+                    continue;
+                };
+                let stored_project = match &stored.body {
+                    FactBody::Item { project, .. }
+                    | FactBody::Decision { project, .. }
+                    | FactBody::Shipped { project, .. } => project.clone(),
+                    _ => None,
+                };
+                if stored_project.as_ref() == Some(&topup) {
+                    failures.push(format!(
+                        "{cell}: split sentences must not store Topup, got {stored_project:?}"
+                    ));
+                }
+            }
+        }
+        let dated = common::add(
+            &kb,
+            "Gift: due Dec. 5 for the cards",
+            common::t0() + common::secs(6),
+        );
+        let out = validate_one(
+            &kb,
+            &dated,
+            json!({
+                "type": "item", "op": "create", "item": "cards",
+                "project": "Gift", "quote": "Gift: due Dec. 5 for the cards"
+            }),
+        );
+        match stored_fact(&out).map(|f| &f.body) {
+            Some(FactBody::Item { project, .. }) if project.as_ref() == Some(&gift) => {}
+            other => failures.push(format!(
+                "format={format} Dec. 5 must stay one clause and keep Gift, got {other:?} rejected={:?}",
+                out.rejected
+            )),
+        }
+        let initial = common::add(
+            &kb,
+            "Gift: I met J. Smith",
+            common::t0() + common::secs(7),
+        );
+        let out = validate_one(
+            &kb,
+            &initial,
+            json!({
+                "type": "item", "op": "create", "item": "cards",
+                "project": "Gift", "quote": "Gift: I met J. Smith"
+            }),
+        );
+        match stored_fact(&out).map(|f| &f.body) {
+            Some(FactBody::Item { project, .. }) if project.as_ref() == Some(&gift) => {}
+            other => failures.push(format!(
+                "format={format} J. Smith must stay one clause and keep Gift, got {other:?} rejected={:?}",
+                out.rejected
+            )),
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "separator failures:\n{}",
         failures.join("\n")
     );
 }
@@ -602,20 +760,9 @@ fn simulate_synced_end_marker(kb: &Kb, batch: &BatchId) {
 }
 
 fn live_ids(m: &memory::Memory) -> BTreeSet<AssertionId> {
-    let day = relationships::projection_day(&m.k);
     let mut ids: BTreeSet<_> = m.st.graph.edges.keys().cloned().collect();
     ids.extend(m.st.graph.supersessions.keys().cloned());
-    for (a, _) in relationships::active_assertions(&m.k.assertions, day) {
-        if matches!(
-            a.body,
-            AssertionBody::Alias { .. }
-                | AssertionBody::Subtype { .. }
-                | AssertionBody::Preference { .. }
-                | AssertionBody::Event { .. }
-        ) {
-            ids.insert(a.id.clone());
-        }
-    }
+    ids.extend(memory_live(m));
     ids
 }
 
@@ -643,7 +790,14 @@ fn registry_live_aliases(m: &memory::Memory) -> BTreeSet<(Option<EntityId>, Enti
     out
 }
 
-fn assert_consumers_agree(m: &memory::Memory, label: &str) {
+fn memory_rows(m: &memory::Memory) -> BTreeMap<String, (String, bool, bool, Option<EntityId>)> {
+    m.memory_entries(&MemoryFilter::default())
+        .into_iter()
+        .map(|e| (e.key, (e.belief, e.active, e.confirmed, e.project)))
+        .collect()
+}
+
+fn assert_consumers_agree(kb: &Kb, m: &memory::Memory, label: &str) {
     let day = relationships::projection_day(&m.k);
     let prefs: BTreeSet<_> = feedback::approved_preferences(&m.k, day)
         .into_iter()
@@ -662,6 +816,32 @@ fn assert_consumers_agree(m: &memory::Memory, label: &str) {
         prefs, memory_prefs,
         "{label}: preferences disagree with Memory"
     );
+
+    let live = live_ids(m);
+    let memory_active = memory_live(m);
+    for id in &live {
+        let Some(assertion) = m.k.assertions.iter().find(|a| a.id == *id) else {
+            continue;
+        };
+        if matches!(
+            assertion.body,
+            AssertionBody::Decision { .. } | AssertionBody::Event { .. }
+        ) {
+            continue;
+        }
+        assert!(
+            memory_active.contains(id)
+                || m.st.graph.edges.contains_key(id)
+                || m.st.graph.supersessions.contains_key(id),
+            "{label}: live assertion {id} missing from Memory"
+        );
+    }
+    for id in &memory_active {
+        assert!(
+            live.contains(id),
+            "{label}: Memory live {id} missing from shared liveness"
+        );
+    }
 
     for entry in m.memory_entries(&MemoryFilter::default()) {
         let Some(id) = &entry.assertion else { continue };
@@ -695,11 +875,114 @@ fn assert_consumers_agree(m: &memory::Memory, label: &str) {
         }
     }
 
-    let questions = questions::list_batches(&m.k, &m.notes, &m.reg, &m.st);
-    let _ = questions;
-    let _ = live_ids(m);
-    let _ = memory_live(m);
-    let _ = registry_live_aliases(m);
+    let aliases = registry_live_aliases(m);
+    for (project, subject, alias) in &aliases {
+        if m.reg.scoped_aliases(project.as_ref(), subject).any(|value| value == alias) {
+            continue;
+        }
+        panic!("{label}: registry alias {alias} for {subject} disappeared");
+    }
+
+    let open_links: BTreeSet<_> = questions::derive(&m.k, &m.reg, &m.st)
+        .into_iter()
+        .filter_map(|q| q.link)
+        .flat_map(|link| link.candidate_ids)
+        .collect();
+    for id in &open_links {
+        assert!(
+            m.st.graph.edges.contains_key(id) && !m.st.graph.edges[id].confirmed,
+            "{label}: Questions link candidate {id} is not an unconfirmed live edge"
+        );
+    }
+    for (id, edge) in &m.st.graph.edges {
+        if edge.kind == pith_core::assertions::EdgeKind::PartOf && !edge.confirmed {
+            assert!(
+                open_links.contains(id),
+                "{label}: unconfirmed live PartOf {id} missing from Questions"
+            );
+        }
+    }
+
+    let batches = questions::list_batches(&m.k, &m.notes, &m.reg, &m.st);
+    for batch in &batches {
+        let live_assertion = m.k.assertions.iter().any(|a| {
+            a.batch == batch.batch
+                && match &a.body {
+                    AssertionBody::Decision { .. } => false,
+                    AssertionBody::PartOf { .. }
+                    | AssertionBody::RelatedTo { .. }
+                    | AssertionBody::DependsOn { .. }
+                    | AssertionBody::BlockedBy { .. }
+                    | AssertionBody::Supersedes { .. } => m.st.graph.edges.contains_key(&a.id)
+                        || m.st.graph.supersessions.contains_key(&a.id),
+                    _ => live.contains(&a.id),
+                }
+        });
+        let live_fact = m
+            .k
+            .records
+            .iter()
+            .any(|r| matches!(r, Record::Fact(f) if f.batch == batch.batch && m.st.facts.contains_key(&f.id)));
+        if !batch.can_undo {
+            assert!(
+                !live_assertion && !live_fact,
+                "{label}: batch {} cannot be undone but still has live rows",
+                batch.batch
+            );
+        }
+        if live_assertion || live_fact {
+            assert!(
+                batch.can_undo,
+                "{label}: batch {} still has live rows but Questions says it cannot be undone",
+                batch.batch
+            );
+        }
+    }
+
+    index::rebuild(kb, &m.k, &m.notes, &m.st).unwrap();
+    let idx = Index::open(kb).unwrap();
+    let plan = QueryPlan {
+        entities: vec![],
+        types: vec!["item".into(), "meeting".into(), "note".into()],
+        from: None,
+        to: None,
+        known_at: None,
+        effective_on: None,
+        mode: Mode::History,
+        terms: vec![],
+    };
+    let bundle = m.retrieve(&idx, &plan, 20_000).unwrap();
+    let retrieved: BTreeSet<_> = bundle.items.iter().map(|item| item.id.clone()).collect();
+    for assertion in &m.k.assertions {
+        let AssertionBody::Event { fact, .. } = &assertion.body else {
+            continue;
+        };
+        let rejected = m.k.assertions.iter().any(|decision| {
+            matches!(
+                &decision.body,
+                AssertionBody::Decision { action, targets, .. }
+                    if matches!(
+                        action,
+                        pith_core::assertions::DecisionAction::Reject
+                            | pith_core::assertions::DecisionAction::Forget
+                            | pith_core::assertions::DecisionAction::Dismiss
+                    ) && targets.contains(&assertion.id)
+            )
+        });
+        let event_live = m.st.facts.contains_key(fact) && !rejected;
+        let present = retrieved.contains(fact.as_str());
+        if event_live {
+            assert!(
+                present,
+                "{label}: Ask dropped live event fact {fact}"
+            );
+        } else {
+            assert!(
+                !present,
+                "{label}: Ask retrieved event fact {fact} after its assertion or source died"
+            );
+        }
+    }
 }
 
 fn seed_graph_kb() -> (tempfile::TempDir, Kb, EntityId, EntityId, EntityId) {
@@ -796,7 +1079,16 @@ fn run_liveness_sequence(sequence: &str) {
     let at = common::t0();
     let support_note = common::add(&kb, "UI is part of Voucher", at + common::secs(1));
     let support_batch = new_batch_id();
-    let support_fact = fact(&support_batch, &support_note);
+    let mut support_fact = fact(&support_batch, &support_note);
+    support_fact.body = FactBody::Item {
+        op: ItemOp::Create,
+        item: child.clone(),
+        to: None,
+        to_status: None,
+        due: None,
+        project: Some(topup.clone()),
+        text: None,
+    };
     store::append_batch(
         &kb,
         &support_batch,
@@ -804,6 +1096,35 @@ fn run_liveness_sequence(sequence: &str) {
         &[],
         &[filing(&support_batch, &support_note, Outcome::Filed)],
         support_note.captured_at,
+    )
+    .unwrap();
+    let mut event = owner(
+        &kb,
+        AssertionBody::Event {
+            fact: support_fact.id.clone(),
+            role: EventRole::Observed,
+            basis: EventBasis::Explicit,
+            when: None,
+            condition: None,
+            reason: None,
+        },
+        Some(topup.clone()),
+    );
+    event.origin = AssertionOrigin::Owner;
+    event.status = Status::Confirmed;
+    event.sources = vec![AssertionSource {
+        note: support_note.id.clone(),
+        fact: Some(support_fact.id.clone()),
+        quote: support_note.text.clone(),
+    }];
+    store::append_batch_with_assertions(
+        &kb,
+        &event.batch,
+        &[],
+        &[],
+        &[],
+        std::slice::from_ref(&event),
+        at + common::secs(2),
     )
     .unwrap();
     let mut link = owner(
@@ -903,6 +1224,26 @@ fn run_liveness_sequence(sequence: &str) {
             );
         }
         "replace_source" => {
+            let other = item_id("board");
+            let create = new_batch_id();
+            store::append_batch(
+                &kb,
+                &create,
+                &[],
+                &[EntityRecord {
+                    batch: create.clone(),
+                    op: EntityOp::Create {
+                        id: other.clone(),
+                        kind: EntityKind::Item,
+                        name: "Board".into(),
+                    },
+                    status: Status::Confirmed,
+                    at: at + common::secs(6),
+                }],
+                &[],
+                at + common::secs(6),
+            )
+            .unwrap();
             let batch = new_batch_id();
             store::append_batch(
                 &kb,
@@ -912,21 +1253,38 @@ fn run_liveness_sequence(sequence: &str) {
                     batch: batch.clone(),
                     op: CorrectionOp::Replace {
                         fact: support_fact.id.clone(),
-                        with: FactBody::Note {
-                            tags: vec!["unrelated".into()],
+                        with: FactBody::Item {
+                            op: ItemOp::Create,
+                            item: other,
+                            to: None,
+                            to_status: None,
+                            due: None,
+                            project: Some(topup.clone()),
+                            text: None,
                         },
                         when: None,
                     },
                     source: CorrectionSource::Owner,
                     status: Status::Confirmed,
                     resolves: None,
-                    at: at + common::secs(6),
+                    at: at + common::secs(7),
                 })],
                 &[],
                 &[],
-                at + common::secs(6),
+                at + common::secs(7),
             )
             .unwrap();
+            let m = memory::Memory::load(&kb).unwrap();
+            assert!(
+                !m.st.graph.edges.contains_key(&link.id),
+                "Replace that drops UI must drop the link"
+            );
+            questions::undo_batch(&kb, &batch, at + common::secs(8)).unwrap();
+            let m = memory::Memory::load(&kb).unwrap();
+            assert!(
+                m.st.graph.edges.contains_key(&link.id),
+                "undo of the Replace restores the link"
+            );
         }
         "exclude" => {
             let m = memory::Memory::load(&kb).unwrap();
@@ -962,6 +1320,26 @@ fn run_liveness_sequence(sequence: &str) {
                     ..Default::default()
                 },
                 at + common::secs(6),
+            )
+            .unwrap();
+            let reject_event = owner(
+                &kb,
+                AssertionBody::Decision {
+                    action: DecisionAction::Reject,
+                    targets: vec![event.id.clone()],
+                    predecessor_heads: vec![],
+                    exclusion: None,
+                },
+                Some(topup.clone()),
+            );
+            store::append_batch_with_assertions(
+                &kb,
+                &reject_event.batch,
+                &[],
+                &[],
+                &[],
+                std::slice::from_ref(&reject_event),
+                at + common::secs(7),
             )
             .unwrap();
         }
@@ -1315,13 +1693,23 @@ fn run_liveness_sequence(sequence: &str) {
     }
 
     let m = memory::Memory::load(&kb).unwrap();
-    assert_consumers_agree(&m, sequence);
+    assert_consumers_agree(&kb, &m, sequence);
 
     let notes = pith_core::inbox::read_all(&kb).unwrap();
     let mut k = store::load(&kb).unwrap();
     k.assertions.reverse();
     k.records.reverse();
     let shuffled = memory::Memory::from_parts(notes, k);
+    assert_eq!(
+        live_ids(&shuffled),
+        live_ids(&m),
+        "{sequence}: shuffled logs must keep the same live set"
+    );
+    assert_eq!(
+        memory_rows(&shuffled),
+        memory_rows(&m),
+        "{sequence}: shuffled logs must keep the same Memory rows"
+    );
     assert_eq!(
         shuffled.st.graph.edges.keys().collect::<Vec<_>>(),
         m.st.graph.edges.keys().collect::<Vec<_>>(),
@@ -1349,7 +1737,16 @@ fn excerpts_and_last_change_follow_displayed_rows() {
     let at = common::t0();
     let support_note = common::add(&kb, "UI is part of Voucher", at + common::secs(1));
     let support_batch = new_batch_id();
-    let support_fact = fact(&support_batch, &support_note);
+    let mut support_fact = fact(&support_batch, &support_note);
+    support_fact.body = FactBody::Item {
+        op: ItemOp::Create,
+        item: child.clone(),
+        to: None,
+        to_status: None,
+        due: None,
+        project: Some(topup.clone()),
+        text: None,
+    };
     store::append_batch(
         &kb,
         &support_batch,
@@ -1441,6 +1838,27 @@ fn excerpts_and_last_change_follow_displayed_rows() {
     .unwrap();
     check(&kb, &mut previous, false, "unrelated");
 
+    let other = item_id("board");
+    let create = new_batch_id();
+    store::append_batch(
+        &kb,
+        &create,
+        &[],
+        &[EntityRecord {
+            batch: create.clone(),
+            op: EntityOp::Create {
+                id: other.clone(),
+                kind: EntityKind::Item,
+                name: "Board".into(),
+            },
+            status: Status::Confirmed,
+            at: at + common::secs(5),
+        }],
+        &[],
+        at + common::secs(5),
+    )
+    .unwrap();
+    check(&kb, &mut previous, true, "create-board");
     let batch = new_batch_id();
     store::append_batch(
         &kb,
@@ -1450,19 +1868,25 @@ fn excerpts_and_last_change_follow_displayed_rows() {
             batch: batch.clone(),
             op: CorrectionOp::Replace {
                 fact: support_fact.id.clone(),
-                with: FactBody::Note {
-                    tags: vec!["unrelated".into()],
+                with: FactBody::Item {
+                    op: ItemOp::Create,
+                    item: other,
+                    to: None,
+                    to_status: None,
+                    due: None,
+                    project: Some(topup.clone()),
+                    text: None,
                 },
                 when: None,
             },
             source: CorrectionSource::Owner,
             status: Status::Confirmed,
             resolves: None,
-            at: at + common::secs(5),
+            at: at + common::secs(6),
         })],
         &[],
         &[],
-        at + common::secs(5),
+        at + common::secs(6),
     )
     .unwrap();
     let after = memory::Memory::load(&kb).unwrap();
@@ -1493,8 +1917,463 @@ fn excerpts_and_last_change_follow_displayed_rows() {
     }
     check(&kb, &mut previous, true, "replace");
 
-    questions::retract(&kb, &support_fact.id, at + common::secs(6)).ok();
+    questions::retract(&kb, &support_fact.id, at + common::secs(7)).ok();
     check(&kb, &mut previous, true, "retract");
+}
+
+fn seed_supported_link() -> (tempfile::TempDir, Kb, EntityId, EntityId, EntityId, Fact, Assertion) {
+    let (dir, kb, topup, child, parent) = seed_graph_kb();
+    let at = common::t0();
+    let support_note = common::add(&kb, "UI is part of Voucher", at + common::secs(1));
+    let support_batch = new_batch_id();
+    let mut support_fact = fact(&support_batch, &support_note);
+    support_fact.body = FactBody::Item {
+        op: ItemOp::Create,
+        item: child.clone(),
+        to: None,
+        to_status: None,
+        due: None,
+        project: Some(topup.clone()),
+        text: None,
+    };
+    store::append_batch(
+        &kb,
+        &support_batch,
+        &[Record::Fact(support_fact.clone())],
+        &[],
+        &[filing(&support_batch, &support_note, Outcome::Filed)],
+        support_note.captured_at,
+    )
+    .unwrap();
+    let mut link = owner(
+        &kb,
+        AssertionBody::PartOf {
+            from: child.clone(),
+            to: parent.clone(),
+        },
+        Some(topup.clone()),
+    );
+    link.origin = AssertionOrigin::Inference;
+    link.status = Status::Unconfirmed;
+    link.sources = vec![AssertionSource {
+        note: support_note.id.clone(),
+        fact: Some(support_fact.id.clone()),
+        quote: support_note.text.clone(),
+    }];
+    store::append_batch_with_assertions(
+        &kb,
+        &link.batch,
+        &[],
+        &[],
+        &[],
+        std::slice::from_ref(&link),
+        at + common::secs(2),
+    )
+    .unwrap();
+    let pending = memory::Memory::load(&kb).unwrap();
+    feedback::decide(
+        &kb,
+        &DecisionRequest {
+            expected_revision: pending.decision_revision(),
+            candidate_ids: vec![link.id.clone()],
+            confirm: vec![link.id.clone()],
+            ..Default::default()
+        },
+        at + common::secs(3),
+    )
+    .unwrap();
+    (dir, kb, topup, child, parent, support_fact, link)
+}
+
+fn replace_body(kb: &Kb, fact: &FactId, with: FactBody, at: chrono::DateTime<chrono::FixedOffset>) -> BatchId {
+    let batch = new_batch_id();
+    store::append_batch(
+        kb,
+        &batch,
+        &[Record::Correction(Correction {
+            id: new_fact_id(),
+            batch: batch.clone(),
+            op: CorrectionOp::Replace {
+                fact: fact.clone(),
+                with,
+                when: None,
+            },
+            source: CorrectionSource::Owner,
+            status: Status::Confirmed,
+            resolves: None,
+            at,
+        })],
+        &[],
+        &[],
+        at,
+    )
+    .unwrap();
+    batch
+}
+
+#[test]
+fn replace_due_date_and_tags_keep_support() {
+    let (_dir, kb, topup, child, _parent, support_fact, link) = seed_supported_link();
+    let at = common::t0();
+    let due_batch = replace_body(
+        &kb,
+        &support_fact.id,
+        FactBody::Item {
+            op: ItemOp::Create,
+            item: child.clone(),
+            to: None,
+            to_status: None,
+            due: Some(When::Day(chrono::NaiveDate::from_ymd_opt(2026, 12, 20).unwrap())),
+            project: Some(topup.clone()),
+            text: None,
+        },
+        at + common::secs(4),
+    );
+    let m = memory::Memory::load(&kb).unwrap();
+    assert!(
+        m.st.graph.edges.contains_key(&link.id),
+        "adding a due date must keep the link live"
+    );
+    let row = m
+        .memory_entries(&MemoryFilter::default())
+        .into_iter()
+        .find(|e| e.assertion.as_ref() == Some(&link.id))
+        .expect("link row");
+    assert!(
+        row.excerpts.iter().any(|e| !e.historical),
+        "due-date Replace must keep the excerpt current: {:?}",
+        row.excerpts
+    );
+    questions::undo_batch(&kb, &due_batch, at + common::secs(5)).unwrap();
+    let m = memory::Memory::load(&kb).unwrap();
+    assert!(m.st.graph.edges.contains_key(&link.id));
+
+    let note = common::add(&kb, "A tagged note", at + common::secs(6));
+    let batch = new_batch_id();
+    let mut note_fact = fact(&batch, &note);
+    note_fact.body = FactBody::Note {
+        tags: vec!["keep".into()],
+    };
+    store::append_batch(
+        &kb,
+        &batch,
+        &[Record::Fact(note_fact.clone())],
+        &[],
+        &[filing(&batch, &note, Outcome::Filed)],
+        note.captured_at,
+    )
+    .unwrap();
+    let mut tagged = owner(
+        &kb,
+        AssertionBody::PartOf {
+            from: child.clone(),
+            to: item_id("voucher"),
+        },
+        Some(topup.clone()),
+    );
+    tagged.origin = AssertionOrigin::Owner;
+    tagged.status = Status::Confirmed;
+    tagged.sources = vec![AssertionSource {
+        note: note.id.clone(),
+        fact: Some(note_fact.id.clone()),
+        quote: note.text.clone(),
+    }];
+    store::append_batch_with_assertions(
+        &kb,
+        &tagged.batch,
+        &[],
+        &[],
+        &[],
+        std::slice::from_ref(&tagged),
+        at + common::secs(7),
+    )
+    .unwrap();
+    let tag_batch = replace_body(
+        &kb,
+        &note_fact.id,
+        FactBody::Note {
+            tags: vec!["edited".into()],
+        },
+        at + common::secs(8),
+    );
+    let m = memory::Memory::load(&kb).unwrap();
+    let row = m
+        .memory_entries(&MemoryFilter::default())
+        .into_iter()
+        .find(|e| e.assertion.as_ref() == Some(&tagged.id))
+        .expect("tagged row");
+    assert!(
+        row.excerpts.iter().any(|e| !e.historical),
+        "tag edit must keep the excerpt current: {:?}",
+        row.excerpts
+    );
+    questions::undo_batch(&kb, &tag_batch, at + common::secs(9)).unwrap();
+    let m = memory::Memory::load(&kb).unwrap();
+    let row = m
+        .memory_entries(&MemoryFilter::default())
+        .into_iter()
+        .find(|e| e.assertion.as_ref() == Some(&tagged.id))
+        .expect("tagged row after undo");
+    assert!(row.excerpts.iter().any(|e| !e.historical));
+    assert_consumers_agree(&kb, &m, "due-and-tags");
+}
+
+#[test]
+fn unrelated_replace_does_not_source_alias() {
+    let (_dir, kb, topup, child, parent) = seed_graph_kb();
+    let at = common::t0();
+    let voucher_note = common::add(&kb, "Voucher colour is blue", at + common::secs(1));
+    let voucher_batch = new_batch_id();
+    let mut voucher_fact = fact(&voucher_batch, &voucher_note);
+    voucher_fact.body = FactBody::Item {
+        op: ItemOp::Create,
+        item: parent.clone(),
+        to: None,
+        to_status: None,
+        due: None,
+        project: Some(topup.clone()),
+        text: None,
+    };
+    store::append_batch(
+        &kb,
+        &voucher_batch,
+        &[Record::Fact(voucher_fact.clone())],
+        &[],
+        &[filing(&voucher_batch, &voucher_note, Outcome::Filed)],
+        voucher_note.captured_at,
+    )
+    .unwrap();
+    let alias_batch = new_batch_id();
+    store::append_batch(
+        &kb,
+        &alias_batch,
+        &[
+            Record::Correction(Correction {
+                id: new_fact_id(),
+                batch: alias_batch.clone(),
+                op: CorrectionOp::Replace {
+                    fact: voucher_fact.id.clone(),
+                    with: FactBody::Item {
+                        op: ItemOp::Create,
+                        item: parent.clone(),
+                        to: None,
+                        to_status: None,
+                        due: Some(When::Day(
+                            chrono::NaiveDate::from_ymd_opt(2026, 12, 21).unwrap(),
+                        )),
+                        project: Some(topup.clone()),
+                        text: None,
+                    },
+                    when: None,
+                },
+                source: CorrectionSource::Owner,
+                status: Status::Confirmed,
+                resolves: None,
+                at: at + common::secs(2),
+            }),
+        ],
+        &[EntityRecord {
+            batch: alias_batch.clone(),
+            op: EntityOp::Alias {
+                id: child.clone(),
+                alias: "tile".into(),
+            },
+            status: Status::Confirmed,
+            at: at + common::secs(2),
+        }],
+        &[],
+        at + common::secs(2),
+    )
+    .unwrap();
+    let m = memory::Memory::load(&kb).unwrap();
+    let row = m
+        .memory_entries(&MemoryFilter::default())
+        .into_iter()
+        .find(|e| e.kind == "alias" && e.belief.contains("tile"))
+        .expect("alias row");
+    assert!(
+        row.excerpts
+            .iter()
+            .all(|e| e.quote != "Voucher colour is blue"),
+        "unrelated Voucher replace must not source the UI alias: {:?}",
+        row.excerpts
+    );
+}
+
+#[test]
+fn exclusion_does_not_revive_predecessor() {
+    let (_dir, kb, topup, child, _parent, _fact, link) = seed_supported_link();
+    let at = common::t0();
+    let board = item_id("board");
+    let create = new_batch_id();
+    store::append_batch(
+        &kb,
+        &create,
+        &[],
+        &[EntityRecord {
+            batch: create.clone(),
+            op: EntityOp::Create {
+                id: board.clone(),
+                kind: EntityKind::Item,
+                name: "Board".into(),
+            },
+            status: Status::Confirmed,
+            at: at + common::secs(4),
+        }],
+        &[],
+        at + common::secs(4),
+    )
+    .unwrap();
+    let mut successor = owner(
+        &kb,
+        AssertionBody::PartOf {
+            from: child.clone(),
+            to: board.clone(),
+        },
+        Some(topup.clone()),
+    );
+    successor.replaces = vec![link.id.clone()];
+    feedback::save_assertion(&kb, &successor).unwrap();
+    let m = memory::Memory::load(&kb).unwrap();
+    assert!(!m.st.graph.edges.contains_key(&link.id));
+    assert!(m.st.graph.edges.contains_key(&successor.id));
+
+    let forget = {
+        let m = memory::Memory::load(&kb).unwrap();
+        feedback::decide(
+            &kb,
+            &DecisionRequest {
+                expected_revision: m.decision_revision(),
+                candidate_ids: vec![successor.id.clone()],
+                forget: vec![successor.id.clone()],
+                exclude: true,
+                ..Default::default()
+            },
+            at + common::secs(5),
+        )
+        .unwrap()
+    };
+    let m = memory::Memory::load(&kb).unwrap();
+    assert!(
+        !m.st.graph.edges.contains_key(&link.id),
+        "excluding the successor must not revive the predecessor"
+    );
+    assert!(!m.st.graph.edges.contains_key(&successor.id));
+    questions::undo_batch(&kb, &forget, at + common::secs(6)).unwrap();
+    let m = memory::Memory::load(&kb).unwrap();
+    assert!(
+        m.st.graph.edges.contains_key(&successor.id),
+        "undoing the exclusion restores the new link"
+    );
+    assert!(!m.st.graph.edges.contains_key(&link.id));
+
+    let m = memory::Memory::load(&kb).unwrap();
+    feedback::decide(
+        &kb,
+        &DecisionRequest {
+            expected_revision: m.decision_revision(),
+            candidate_ids: vec![successor.id.clone()],
+            forget: vec![successor.id.clone()],
+            exclude: false,
+            ..Default::default()
+        },
+        at + common::secs(7),
+    )
+    .unwrap();
+    let m = memory::Memory::load(&kb).unwrap();
+    assert!(
+        m.st.graph.edges.contains_key(&link.id),
+        "Forget without exclude restores the predecessor"
+    );
+
+    // Rebuild the replacement, then reject and undo the replacement itself.
+    let (_dir2, kb2, topup2, child2, _parent2, _fact2, link2) = seed_supported_link();
+    let board2 = item_id("board");
+    let create2 = new_batch_id();
+    store::append_batch(
+        &kb2,
+        &create2,
+        &[],
+        &[EntityRecord {
+            batch: create2.clone(),
+            op: EntityOp::Create {
+                id: board2.clone(),
+                kind: EntityKind::Item,
+                name: "Board".into(),
+            },
+            status: Status::Confirmed,
+            at: at + common::secs(4),
+        }],
+        &[],
+        at + common::secs(4),
+    )
+    .unwrap();
+    let mut successor2 = owner(
+        &kb2,
+        AssertionBody::PartOf {
+            from: child2.clone(),
+            to: board2,
+        },
+        Some(topup2.clone()),
+    );
+    successor2.replaces = vec![link2.id.clone()];
+    feedback::save_assertion(&kb2, &successor2).unwrap();
+    let m = memory::Memory::load(&kb2).unwrap();
+    feedback::decide(
+        &kb2,
+        &DecisionRequest {
+            expected_revision: m.decision_revision(),
+            candidate_ids: vec![successor2.id.clone()],
+            reject: vec![successor2.id.clone()],
+            ..Default::default()
+        },
+        at + common::secs(5),
+    )
+    .unwrap();
+    let m = memory::Memory::load(&kb2).unwrap();
+    assert!(
+        m.st.graph.edges.contains_key(&link2.id),
+        "reject restores the predecessor"
+    );
+
+    let (_dir3, kb3, topup3, child3, _parent3, _fact3, link3) = seed_supported_link();
+    let board3 = item_id("board");
+    let create3 = new_batch_id();
+    store::append_batch(
+        &kb3,
+        &create3,
+        &[],
+        &[EntityRecord {
+            batch: create3.clone(),
+            op: EntityOp::Create {
+                id: board3.clone(),
+                kind: EntityKind::Item,
+                name: "Board".into(),
+            },
+            status: Status::Confirmed,
+            at: at + common::secs(4),
+        }],
+        &[],
+        at + common::secs(4),
+    )
+    .unwrap();
+    let mut successor3 = owner(
+        &kb3,
+        AssertionBody::PartOf {
+            from: child3.clone(),
+            to: board3,
+        },
+        Some(topup3),
+    );
+    successor3.replaces = vec![link3.id.clone()];
+    let saved = successor3.batch.clone();
+    feedback::save_assertion(&kb3, &successor3).unwrap();
+    questions::undo_batch(&kb3, &saved, at + common::secs(5)).unwrap();
+    let m = memory::Memory::load(&kb3).unwrap();
+    assert!(
+        m.st.graph.edges.contains_key(&link3.id),
+        "undo of the replacement restores the predecessor"
+    );
 }
 
 fn thousand_batch_kb() -> (tempfile::TempDir, Kb) {
@@ -1571,4 +2450,177 @@ fn entries_timing_on_thousand_batches() {
         rows.len()
     );
     assert!(!rows.is_empty());
+}
+
+fn correction_kb(links: usize, replaces: usize, merges: usize) -> (tempfile::TempDir, Kb) {
+    let (dir, kb) = common::setup();
+    format_two(&kb);
+    let at = common::t0();
+    let topup = EntityId::new("project/topup");
+    let seed = new_batch_id();
+    let mut entities = vec![EntityRecord {
+        batch: seed.clone(),
+        op: EntityOp::Create {
+            id: topup.clone(),
+            kind: EntityKind::Project,
+            name: "Topup".into(),
+        },
+        status: Status::Confirmed,
+        at,
+    }];
+    let mut facts = Vec::new();
+    let mut links_out = Vec::new();
+    let seed_note = common::add(&kb, "Seed items for timing.", at);
+    for i in 0..links {
+        let child = item_id(&format!("c{i}"));
+        let parent = item_id(&format!("p{i}"));
+        for (id, name) in [(&child, format!("C{i}")), (&parent, format!("P{i}"))] {
+            entities.push(EntityRecord {
+                batch: seed.clone(),
+                op: EntityOp::Create {
+                    id: id.clone(),
+                    kind: EntityKind::Item,
+                    name,
+                },
+                status: Status::Confirmed,
+                at,
+            });
+        }
+        let mut child_fact = fact(&seed, &seed_note);
+        child_fact.body = FactBody::Item {
+            op: ItemOp::Create,
+            item: child.clone(),
+            to: None,
+            to_status: None,
+            due: None,
+            project: Some(topup.clone()),
+            text: None,
+        };
+        facts.push(Record::Fact(child_fact.clone()));
+        let mut parent_fact = fact(&seed, &seed_note);
+        parent_fact.body = FactBody::Item {
+            op: ItemOp::Create,
+            item: parent.clone(),
+            to: None,
+            to_status: None,
+            due: None,
+            project: Some(topup.clone()),
+            text: None,
+        };
+        facts.push(Record::Fact(parent_fact));
+        let mut link = owner(
+            &kb,
+            AssertionBody::PartOf {
+                from: child,
+                to: parent,
+            },
+            Some(topup.clone()),
+        );
+        link.sources = vec![AssertionSource {
+            note: seed_note.id.clone(),
+            fact: Some(child_fact.id.clone()),
+            quote: seed_note.text.clone(),
+        }];
+        links_out.push(link);
+    }
+    store::append_batch(
+        &kb,
+        &seed,
+        &facts,
+        &entities,
+        &[filing(&seed, &seed_note, Outcome::Filed)],
+        at,
+    )
+    .unwrap();
+    for link in &links_out {
+        store::append_batch_with_assertions(
+            &kb,
+            &link.batch,
+            &[],
+            &[],
+            &[],
+            std::slice::from_ref(link),
+            at,
+        )
+        .unwrap();
+    }
+    let support_ids: Vec<_> = facts
+        .iter()
+        .filter_map(|r| match r {
+            Record::Fact(f) => Some(f.id.clone()),
+            _ => None,
+        })
+        .collect();
+    for i in 0..replaces {
+        let batch = new_batch_id();
+        let target = support_ids[i % support_ids.len()].clone();
+        store::append_batch(
+            &kb,
+            &batch,
+            &[Record::Correction(Correction {
+                id: new_fact_id(),
+                batch: batch.clone(),
+                op: CorrectionOp::Replace {
+                    fact: target,
+                    with: FactBody::Item {
+                        op: ItemOp::Create,
+                        item: item_id(&format!("c{}", i % links)),
+                        to: None,
+                        to_status: None,
+                        due: Some(When::Day(
+                            chrono::NaiveDate::from_ymd_opt(2026, 12, 20).unwrap(),
+                        )),
+                        project: Some(topup.clone()),
+                        text: None,
+                    },
+                    when: None,
+                },
+                source: CorrectionSource::Owner,
+                status: Status::Confirmed,
+                resolves: None,
+                at: at + common::secs(i as i64 + 1),
+            })],
+            &[],
+            &[],
+            at + common::secs(i as i64 + 1),
+        )
+        .unwrap();
+    }
+    for i in 0..merges {
+        let from = item_id(&format!("p{i}"));
+        let into = item_id(&format!("p{}", (i + 1) % links.max(1)));
+        if from == into {
+            continue;
+        }
+        let m = memory::Memory::load(&kb).unwrap();
+        if let Ok(impact) = m.identity_impact(&from, &into) {
+            let _ = feedback::apply_identity_merge(
+                &kb,
+                &from,
+                &into,
+                &impact.revision,
+                at + common::secs(100 + i as i64),
+            );
+        }
+    }
+    (dir, kb)
+}
+
+#[test]
+#[ignore]
+fn entries_timing_on_correction_shapes() {
+    for (links, replaces, merges) in [(200, 40, 0), (50, 40, 0), (50, 40, 10)] {
+        let (_dir, kb) = correction_kb(links, replaces, merges);
+        let start = Instant::now();
+        let m = memory::Memory::load(&kb).unwrap();
+        let load = start.elapsed();
+        let start = Instant::now();
+        let rows = feedback::entries(&m.k, &m.notes, &m.reg, &m.st, &MemoryFilter::default());
+        let entries = start.elapsed();
+        eprintln!(
+            "shape links={links} replaces={replaces} merges={merges}: load={load:?} entries={entries:?} rows={}",
+            rows.len()
+        );
+        assert!(!rows.is_empty());
+    }
 }

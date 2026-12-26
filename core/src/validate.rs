@@ -206,7 +206,7 @@ fn project_supported_by_allowed_evidence(reg: &Registry, note: &str, written: &s
     if allowed {
         return true;
     }
-    let named = crate::extract::named_projects(reg, note);
+    let named = evidence::named_projects(reg, note);
     if !named.is_empty() && !named.iter().any(|id| reg.canon(id) == reg.canon(resolved)) {
         return false;
     }
@@ -231,7 +231,7 @@ fn stored_project_from_clause(
         Resolution::Known(id) if project_supported_by_allowed_evidence(reg, &evidence, name, &id) => Some(id),
         Resolution::New(_) | Resolution::Ambiguous { .. }
             if appears(&evidence, &fold(name))
-                || crate::extract::named_projects(reg, &evidence).iter().any(|id| {
+                || evidence::named_projects(reg, &evidence).iter().any(|id| {
                     reg.get(id).is_some_and(|e| fold(&e.name) == fold(name))
                 }) =>
         {
@@ -246,7 +246,7 @@ fn stored_project_from_clause(
 
 fn project_named_in_evidence(reg: &Registry, evidence: &str, name: &str) -> bool {
     appears(evidence, &fold(name))
-        || crate::extract::named_projects(reg, evidence).iter().any(|id| {
+        || evidence::named_projects(reg, evidence).iter().any(|id| {
             reg.canon(id).as_str() == name
                 || reg.get(id).is_some_and(|e| fold(&e.name) == fold(name) || e.id.as_str() == name)
         })
@@ -405,7 +405,7 @@ fn speaker_scopes(
     if let Some(project) = same_note_item_project(reg, raw, ck, &mut Pending::default()) {
         push_scope(reg, &mut scopes, project);
     }
-    for project in crate::extract::named_projects(reg, evidence) {
+    for project in evidence::named_projects(reg, evidence) {
         push_scope(reg, &mut scopes, project);
     }
     scopes
@@ -449,6 +449,22 @@ fn item_person_scopes(
         }
     }
     scopes
+}
+
+/// Projects named in the quote clauses that name this person.
+fn person_clause_scopes(
+    reg: &Registry,
+    ck: &Checks,
+    name: &str,
+    fallback: &[EntityId],
+) -> Vec<EntityId> {
+    let evidence = evidence::person_evidence(ck.quote_raw, name);
+    let named = evidence::named_projects(reg, &evidence);
+    if named.is_empty() {
+        fallback.to_vec()
+    } else {
+        named
+    }
 }
 
 fn resolve_person(
@@ -648,7 +664,10 @@ fn convert(reg: &Registry, raw: &RawFact, ck: &Checks, p: &mut Pending) -> FactB
                     push_scope(reg, &mut scopes, project);
                 }
             }
-            let to = to.as_ref().map(|n| resolve_person(reg, n, &scopes, ck, p));
+            let to = to.as_ref().map(|n| {
+                let person_scopes = person_clause_scopes(reg, ck, n, &scopes);
+                resolve_person(reg, n, &person_scopes, ck, p)
+            });
             FactBody::Item { op: *op, item, to, to_status: *to_status, due: due.clone(), project: stored_project, text: text.clone() }
         }
         RawBody::Decision { op, project, text, target } => {
@@ -673,10 +692,16 @@ fn convert(reg: &Registry, raw: &RawFact, ck: &Checks, p: &mut Pending) -> FactB
             FactBody::Metric { name: name.clone(), value: *value, unit: unit.clone() }
         }
         RawBody::Meeting { meeting_kind, attendees } => {
-            let scopes = quote_projects(reg, ck, ck.quote_raw);
+            let fallback = quote_projects(reg, ck, ck.quote_raw);
             FactBody::Meeting {
                 meeting_kind: meeting_kind.clone(),
-                attendees: attendees.iter().map(|n| resolve_person(reg, n, &scopes, ck, p)).collect(),
+                attendees: attendees
+                    .iter()
+                    .map(|n| {
+                        let scopes = person_clause_scopes(reg, ck, n, &fallback);
+                        resolve_person(reg, n, &scopes, ck, p)
+                    })
+                    .collect(),
             }
         }
         RawBody::Idea { op, text, to_status } => {
