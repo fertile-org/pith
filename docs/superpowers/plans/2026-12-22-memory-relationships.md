@@ -279,6 +279,6 @@ Added 2026-12-26. Fourteen follow-up commits fixed reported quotes one at a time
 
 **Result, 2026-12-26** Implemented in `deae3fa` through `c6e4821`. Two review rounds found regressions, fixed in `88ebb25` and `c6e4821`. The final review found no remaining invariant violation. `pith-core` and `pith` tests passed three times in a row (464 passed, 6 ignored). The last-change replay stayed under the 2x limit on every synthetic shape timed: the worst was 168 ms against 105 ms, with 200 links and 40 replacements. The random replay check covers Graph, Memory and last change. Merges, Questions and Ask are covered by the matrix tests only.
 
-**Stop rule** A new finding blocks 2.6 only if it breaks one of the five invariants on a current client. Fix it in the shared code and add a table row, not a one-off test. Anything else goes to the backlog. The older-client guard, native Topup walkthrough and format 2 activation stay later gates.
+**Stop rule** A new finding blocks 2.6 only if it breaks one of the five invariants on a current client. Fix it in the shared code and add a table row, not a one-off test. Anything else goes to the backlog in `TODO.md`. The older-client guard, native Topup walkthrough and format 2 activation stay later gates.
 
 **Rollback** Disable new proposals and writes to the extension. Preserve v2 reading, owner decisions and exclusions. Rebuild local projections using a compatible binary. Never rewrite old events or reinterpret historical due dates automatically.
