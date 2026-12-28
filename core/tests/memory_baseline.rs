@@ -2,18 +2,28 @@ mod common;
 use common::{add, secs, setup, t0};
 use pith_core::{
     ask::{self, Mode, QueryPlan},
+    assertions::{
+        Assertion, AssertionBody, AssertionOrigin, AssertionSource, DecisionAction, VERSION,
+    },
     config::Config,
     entities::{entity_id, EntityKind, EntityOp, EntityRecord, Registry},
     extract,
-    ids::{BatchId, FactId, NoteId},
-    inbox::Note,
+    feedback::MemoryFilter,
+    filer,
+    ids::{new_assertion_id, BatchId, FactId, NoteId},
+    inbox::{self, Note},
     index::{self, Index},
+    kb::Kb,
+    memory::{self, Memory},
     records::*,
     state,
-    store::Knowledge,
+    store::{self, Knowledge},
 };
 use serde_json::json;
-use std::{collections::BTreeSet, time::Instant};
+use std::{
+    collections::BTreeSet,
+    time::{Duration, Instant},
+};
 
 #[test]
 fn score_distinct_five() {
@@ -530,4 +540,726 @@ fn disk_cost() {
         json!({"disk_notes":notes.len(),"disk_us":disk_us,
                "first_us":first_us,"warm_us":warm_us})
     );
+}
+
+fn p50(samples: Vec<u128>) -> u128 {
+    percentile(samples, 50)
+}
+
+fn percentile(mut samples: Vec<u128>, pct: usize) -> u128 {
+    samples.sort_unstable();
+    samples[(samples.len() * pct).div_ceil(100) - 1]
+}
+
+fn rss_bytes() -> u64 {
+    let pid = std::process::id();
+    let out = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u64>()
+        .unwrap_or(0)
+        * 1024
+}
+
+fn note_rss(peak: &mut u64) {
+    *peak = (*peak).max(rss_bytes());
+}
+
+fn index_file_bytes(kb: &Kb) -> (u64, u64) {
+    let dir = kb.pith_dir();
+    let main = std::fs::metadata(dir.join("index.sqlite"))
+        .map(|meta| meta.len())
+        .unwrap_or(0);
+    let sidecar = ["index.sqlite-wal", "index.sqlite-shm"]
+        .into_iter()
+        .map(|name| {
+            std::fs::metadata(dir.join(name))
+                .map(|meta| meta.len())
+                .unwrap_or(0)
+        })
+        .sum();
+    (main, sidecar)
+}
+
+/// Prepared disposable stores for the Phase 2 release probe. Histories are
+/// written through the real inbox and completed device batches. This does not
+/// measure model quality.
+#[test]
+#[ignore = "phase 2 release speed probe"]
+fn phase2_speed() {
+    let format = std::env::var("PITH_SPEED_FORMAT")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(2);
+    let sizes: Vec<usize> = std::env::var("PITH_SPEED_SIZES")
+        .unwrap_or_else(|_| "1000,10000,100000".into())
+        .split(',')
+        .map(|part| part.parse().unwrap())
+        .collect();
+    let prep_limit = Duration::from_secs(
+        std::env::var("PITH_SPEED_PREP_LIMIT_SECS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(3600),
+    );
+    println!(
+        "{}",
+        json!({
+            "probe":"phase2_speed",
+            "format":format,
+            "shape":{
+                "notes_per_completed_batch":50,
+                "projects":["Topup","Gift","Travel","Ops"],
+                "feature_parents":4,
+                "alias_every":50,
+                "link_every":20,
+                "confirmed_share_of_links":"half, even indices",
+                "unconfirmed_share_of_links":"half, odd indices, kept for preview",
+                "correction_every":50,
+                "corrections_per_batch":50,
+                "link_kind":"part_of",
+                "correction":"owner replace create fact with blocked status",
+                "warm_retrieve":"Memory::shared + memory::consistent + Memory::retrieve Search inventory"
+            }
+        })
+    );
+    for size in sizes {
+        measure_phase2(size, format, prep_limit);
+    }
+}
+
+fn measure_phase2(size: usize, format: u32, prep_limit: Duration) {
+    let (_dir, kb) = setup();
+    if format == 2 {
+        std::fs::write(kb.facts_root().join("FORMAT"), "2\n").unwrap();
+    }
+    let mut peak_rss = rss_bytes();
+    let prep_start = Instant::now();
+    let prepared = prepare_store(&kb, size, format, prep_start, prep_limit);
+    let prep_ms = prep_start.elapsed().as_millis();
+    note_rss(&mut peak_rss);
+    let Some(prepared) = prepared else {
+        println!(
+            "{}",
+            json!({
+                "notes":size,
+                "format":format,
+                "prep_incomplete":true,
+                "prep_ms":prep_ms
+            })
+        );
+        return;
+    };
+    let start = Instant::now();
+    filer::rebuild(&kb).unwrap();
+    let prep_rebuild_us = start.elapsed().as_micros();
+    note_rss(&mut peak_rss);
+
+    let start = Instant::now();
+    let cold = Memory::load(&kb).unwrap();
+    let cold_load_us = start.elapsed().as_micros();
+    drop(cold);
+    note_rss(&mut peak_rss);
+
+    let capture = (0..100)
+        .map(|i| {
+            let at = t0() + secs(200_000 + i);
+            let start = Instant::now();
+            inbox::append(&kb, "Synthetic capture", at).unwrap();
+            start.elapsed().as_micros()
+        })
+        .collect::<Vec<_>>();
+    note_rss(&mut peak_rss);
+
+    // Captures change the inbox, so the next consistent read refreshes the index.
+    let start = Instant::now();
+    drop(memory::consistent(&kb).unwrap());
+    let capture_catchup_us = start.elapsed().as_micros();
+    note_rss(&mut peak_rss);
+
+    let retrieve_plan = QueryPlan {
+        entities: vec![],
+        types: vec![],
+        from: None,
+        to: None,
+        known_at: None,
+        effective_on: None,
+        mode: Mode::Search,
+        terms: vec!["inventory".into()],
+    };
+    let budget = Config::default().bundle_budget_tokens;
+    let mut retrieve = Vec::new();
+    let mut retrieve_load = Vec::new();
+    let mut retrieve_fresh = Vec::new();
+    let mut retrieve_bundle = Vec::new();
+    for _ in 0..100 {
+        let start = Instant::now();
+        let loaded = Memory::shared(&kb).unwrap();
+        retrieve_load.push(start.elapsed().as_micros());
+        let start_fresh = Instant::now();
+        let (current, idx) = memory::consistent(&kb).unwrap();
+        retrieve_fresh.push(start_fresh.elapsed().as_micros());
+        let start_bundle = Instant::now();
+        let bundle = current.retrieve(&idx, &retrieve_plan, budget).unwrap();
+        retrieve_bundle.push(start_bundle.elapsed().as_micros());
+        retrieve.push(start.elapsed().as_micros());
+        std::hint::black_box((loaded.notes.len(), bundle.items.len()));
+        drop(idx);
+        drop(current);
+        drop(loaded);
+    }
+    note_rss(&mut peak_rss);
+
+    let filing_note = Note {
+        id: NoteId::new("n_20261212_speedfiling1"),
+        device: kb.device.clone(),
+        captured_at: t0() + secs(300_000),
+        text: "Topup voucher feature stopped by compliance".into(),
+    };
+    let start = Instant::now();
+    let filing_mem = Memory::shared(&kb).unwrap();
+    let filing_ctx = filing_mem.filing(std::slice::from_ref(&filing_note), &Config::default());
+    let filing_us = start.elapsed().as_micros();
+    std::hint::black_box(filing_ctx.entities.len());
+    drop(filing_mem);
+    note_rss(&mut peak_rss);
+
+    let new_note = inbox::append(
+        &kb,
+        "Ops: Inventory audit extra (done)",
+        t0() + secs(400_000),
+    )
+    .unwrap();
+    let batch = BatchId::new("b_speed_incremental");
+    let item = entity_id(EntityKind::Item, "Inventory audit extra");
+    let at = new_note.captured_at;
+    let start = Instant::now();
+    store::append_batch(
+        &kb,
+        &batch,
+        &[Record::Fact(Fact {
+            id: FactId::new("f_speed_incremental"),
+            note: new_note.id.clone(),
+            batch: batch.clone(),
+            body: FactBody::Item {
+                op: ItemOp::Create,
+                item: item.clone(),
+                project: Some(entity_id(EntityKind::Project, "Ops")),
+                to_status: Some(ItemStatus::Done),
+                to: None,
+                due: None,
+                text: None,
+            },
+            when: Some(When::Day(at.date_naive())),
+            when_text: None,
+            quote: new_note.text.clone(),
+            speaker: None,
+            status: Status::Confirmed,
+            doubts: vec![],
+            by: "speed probe".into(),
+            at,
+        })],
+        &[EntityRecord {
+            batch: batch.clone(),
+            op: EntityOp::Create {
+                id: item,
+                kind: EntityKind::Item,
+                name: "Inventory audit extra".into(),
+            },
+            status: Status::Confirmed,
+            at,
+        }],
+        &[FiledLine {
+            note: new_note.id,
+            batch: batch.clone(),
+            outcome: Outcome::Filed,
+            at,
+        }],
+        at,
+    )
+    .unwrap();
+    let incremental_write_us = start.elapsed().as_micros();
+    let start = Instant::now();
+    let after = Memory::shared(&kb).unwrap();
+    let incremental_load_us = start.elapsed().as_micros();
+    let start = Instant::now();
+    let refreshed = index::refresh_locked(&kb, &after.k, &after.notes, &after.st).unwrap();
+    let incremental_index_us = start.elapsed().as_micros();
+    std::hint::black_box((after.notes.len(), refreshed));
+    drop(after);
+    note_rss(&mut peak_rss);
+
+    let start = Instant::now();
+    filer::rebuild(&kb).unwrap();
+    let rebuild_us = start.elapsed().as_micros();
+    note_rss(&mut peak_rss);
+
+    let start = Instant::now();
+    let listed = Memory::shared(&kb).unwrap();
+    let rows = listed.memory_entries(&MemoryFilter::default());
+    let memory_list_us = start.elapsed().as_micros();
+    let preview_ids = prepared.preview_ids;
+    let start_preview = Instant::now();
+    let preview = if preview_ids.is_empty() {
+        None
+    } else {
+        Some(listed.decision_preview(&preview_ids).unwrap())
+    };
+    let memory_preview_us = start_preview.elapsed().as_micros();
+    std::hint::black_box((rows.len(), preview.as_ref().map(|p| p.candidate_ids.len())));
+    drop(listed);
+    note_rss(&mut peak_rss);
+
+    let (index_bytes, index_sidecar_bytes) = index_file_bytes(&kb);
+    println!(
+        "{}",
+        json!({
+            "notes": size,
+            "format": format,
+            "prep_ms": prep_ms,
+            "prep_rebuild_us": prep_rebuild_us,
+            "batches": prepared.batches,
+            "aliases": prepared.aliases,
+            "links": prepared.links,
+            "confirmed_links": prepared.confirmed_links,
+            "corrections": prepared.corrections,
+            "cold_load_us": cold_load_us,
+            "capture_p50_us": p50(capture.clone()),
+            "capture_p95_us": p95(capture),
+            "capture_catchup_us": capture_catchup_us,
+            "retrieve_p50_us": p50(retrieve.clone()),
+            "retrieve_p95_us": p95(retrieve),
+            "retrieve_load_p50_us": p50(retrieve_load.clone()),
+            "retrieve_load_p95_us": p95(retrieve_load),
+            "retrieve_consistent_p50_us": p50(retrieve_fresh.clone()),
+            "retrieve_consistent_p95_us": p95(retrieve_fresh),
+            "retrieve_bundle_p50_us": p50(retrieve_bundle.clone()),
+            "retrieve_bundle_p95_us": p95(retrieve_bundle),
+            "filing_us": filing_us,
+            "incremental_write_us": incremental_write_us,
+            "incremental_load_us": incremental_load_us,
+            "incremental_index_us": incremental_index_us,
+            "rebuild_us": rebuild_us,
+            "memory_list_us": memory_list_us,
+            "memory_list_rows": rows.len(),
+            "memory_preview_us": memory_preview_us,
+            "index_bytes": index_bytes,
+            "index_sidecar_bytes": index_sidecar_bytes,
+            "rss_bytes": rss_bytes(),
+            "peak_rss_bytes": peak_rss,
+        })
+    );
+}
+
+struct Prepared {
+    batches: usize,
+    aliases: usize,
+    links: usize,
+    confirmed_links: usize,
+    corrections: usize,
+    preview_ids: Vec<pith_core::ids::AssertionId>,
+}
+
+fn prepare_store(
+    kb: &Kb,
+    size: usize,
+    format: u32,
+    started: Instant,
+    limit: Duration,
+) -> Option<Prepared> {
+    const BATCH: usize = 50;
+    let projects = ["Topup", "Gift", "Travel", "Ops"];
+    let mut aliases = 0;
+    let mut links = 0;
+    let mut confirmed_links = 0;
+    let mut corrections = 0;
+    let mut batches = 0;
+    let mut preview_ids = Vec::new();
+    let mut correction_targets = Vec::new();
+
+    let seed_at = t0();
+    let seed_batch = BatchId::new("b_speed_seed");
+    let mut seed_entities = Vec::new();
+    for project in projects {
+        seed_entities.push(EntityRecord {
+            batch: seed_batch.clone(),
+            op: EntityOp::Create {
+                id: entity_id(EntityKind::Project, project),
+                kind: EntityKind::Project,
+                name: project.into(),
+            },
+            status: Status::Confirmed,
+            at: seed_at,
+        });
+        seed_entities.push(EntityRecord {
+            batch: seed_batch.clone(),
+            op: EntityOp::Create {
+                id: entity_id(EntityKind::Item, &format!("{project} feature")),
+                kind: EntityKind::Item,
+                name: format!("{project} feature"),
+            },
+            status: Status::Confirmed,
+            at: seed_at,
+        });
+    }
+    store::append_batch(kb, &seed_batch, &[], &seed_entities, &[], seed_at).unwrap();
+    batches += 1;
+
+    let parent_batch = BatchId::new("b_speed_parents");
+    let mut parent_records = Vec::new();
+    let mut parent_filed = Vec::new();
+    for (offset, project) in projects.iter().enumerate() {
+        let at = seed_at + secs(offset as i64 + 1);
+        let title = format!("{project} feature");
+        let note = inbox::append(kb, &format!("{project}: {title} (in progress)"), at).unwrap();
+        parent_records.push(Record::Fact(Fact {
+            id: FactId::new(format!("f_speed_parent_{offset}")),
+            note: note.id.clone(),
+            batch: parent_batch.clone(),
+            body: FactBody::Item {
+                op: ItemOp::Create,
+                item: entity_id(EntityKind::Item, &title),
+                project: Some(entity_id(EntityKind::Project, project)),
+                to_status: Some(ItemStatus::InProgress),
+                to: None,
+                due: None,
+                text: None,
+            },
+            when: Some(When::Day(at.date_naive())),
+            when_text: None,
+            quote: note.text.clone(),
+            speaker: None,
+            status: Status::Confirmed,
+            doubts: vec![],
+            by: "speed probe".into(),
+            at,
+        }));
+        parent_filed.push(FiledLine {
+            note: note.id,
+            batch: parent_batch.clone(),
+            outcome: Outcome::Filed,
+            at,
+        });
+    }
+    store::append_batch(
+        kb,
+        &parent_batch,
+        &parent_records,
+        &[],
+        &parent_filed,
+        seed_at + secs(4),
+    )
+    .unwrap();
+    batches += 1;
+
+    let mut pending_notes = Vec::new();
+    let mut pending_records = Vec::new();
+    let mut pending_entities = Vec::new();
+    let mut pending_filed = Vec::new();
+    let mut pending_assertions = Vec::new();
+    let mut batch_index = 0;
+
+    let flush = |kb: &Kb,
+                 batch_index: &mut usize,
+                 notes: &mut Vec<Note>,
+                 records: &mut Vec<Record>,
+                 entities: &mut Vec<EntityRecord>,
+                 filed: &mut Vec<FiledLine>,
+                 assertions: &mut Vec<Assertion>,
+                 batches: &mut usize,
+                 preview_ids: &mut Vec<pith_core::ids::AssertionId>,
+                 confirmed_links: &mut usize| {
+        if notes.is_empty() {
+            return;
+        }
+        let batch = BatchId::new(format!("b_speed_{batch_index:08}"));
+        *batch_index += 1;
+        let at = notes.last().unwrap().captured_at;
+        for record in records.iter_mut() {
+            if let Record::Fact(fact) = record {
+                fact.batch = batch.clone();
+            }
+        }
+        for entity in entities.iter_mut() {
+            entity.batch = batch.clone();
+        }
+        for line in filed.iter_mut() {
+            line.batch = batch.clone();
+        }
+        for assertion in assertions.iter_mut() {
+            assertion.batch = batch.clone();
+        }
+        store::append_batch_with_assertions(kb, &batch, records, entities, filed, assertions, at)
+            .unwrap();
+        *batches += 1;
+        if format == 2 && !assertions.is_empty() {
+            let decision_batch = BatchId::new(format!("b_speed_dec_{batch_index:08}"));
+            *batch_index += 1;
+            let confirm: Vec<_> = assertions
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| i % 2 == 0)
+                .map(|(_, assertion)| assertion.id.clone())
+                .collect();
+            let keep: Vec<_> = assertions
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| i % 2 == 1)
+                .map(|(_, assertion)| assertion.id.clone())
+                .collect();
+            preview_ids.extend(keep);
+            if !confirm.is_empty() {
+                *confirmed_links += confirm.len();
+                let decision = Assertion {
+                    v: VERSION,
+                    id: new_assertion_id(),
+                    device: kb.device.clone(),
+                    batch: decision_batch.clone(),
+                    at: at + secs(1),
+                    origin: AssertionOrigin::Owner,
+                    status: Status::Confirmed,
+                    project: None,
+                    generated_from: None,
+                    body: AssertionBody::Decision {
+                        action: DecisionAction::Confirm,
+                        targets: confirm,
+                        predecessor_heads: vec![],
+                        exclusion: None,
+                    },
+                    valid_from: None,
+                    valid_until: None,
+                    sources: vec![],
+                    depends_on: vec![],
+                    replaces: vec![],
+                };
+                store::append_batch_with_assertions(
+                    kb,
+                    &decision_batch,
+                    &[],
+                    &[],
+                    &[],
+                    std::slice::from_ref(&decision),
+                    at + secs(1),
+                )
+                .unwrap();
+                *batches += 1;
+            }
+        }
+        notes.clear();
+        records.clear();
+        entities.clear();
+        filed.clear();
+        assertions.clear();
+    };
+
+    for i in 0..size {
+        if started.elapsed() > limit {
+            println!(
+                "{}",
+                json!({
+                    "prep_incomplete": true,
+                    "notes_written": i,
+                    "elapsed_ms": started.elapsed().as_millis(),
+                    "notes_per_sec": (i as f64) / started.elapsed().as_secs_f64().max(0.001)
+                })
+            );
+            return None;
+        }
+        let (project, title) = match i {
+            0 => ("Topup", "Topup voucher UI".to_owned()),
+            1 => ("Topup", "Topup voucher sorting".to_owned()),
+            2 => ("Gift", "Gift voucher UI".to_owned()),
+            3 => ("Topup", "Topup login".to_owned()),
+            4 => ("Travel", "Duyệt chi phí công tác".to_owned()),
+            5 => ("Travel", "Đặt vé máy bay".to_owned()),
+            _ if i % 2 == 0 => ("Ops", format!("Kiểm tra báo cáo {i}")),
+            _ => ("Ops", format!("Review inventory {i}")),
+        };
+        let at = t0() + secs(60 * (i as i64 + 1));
+        let note = inbox::append(kb, &format!("{project}: {title} (done)"), at).unwrap();
+        let item = entity_id(EntityKind::Item, &title);
+        let project_id = entity_id(EntityKind::Project, project);
+        pending_entities.push(EntityRecord {
+            batch: BatchId::new("b_pending"),
+            op: EntityOp::Create {
+                id: item.clone(),
+                kind: EntityKind::Item,
+                name: title.clone(),
+            },
+            status: Status::Confirmed,
+            at,
+        });
+        if i % 50 == 0 {
+            pending_entities.push(EntityRecord {
+                batch: BatchId::new("b_pending"),
+                op: EntityOp::Alias {
+                    id: item.clone(),
+                    alias: format!("alias {i}"),
+                },
+                status: Status::Confirmed,
+                at,
+            });
+            aliases += 1;
+        }
+        let fact_id = FactId::new(format!("f_speed_{i:08}"));
+        pending_records.push(Record::Fact(Fact {
+            id: fact_id.clone(),
+            note: note.id.clone(),
+            batch: BatchId::new("b_pending"),
+            body: FactBody::Item {
+                op: ItemOp::Create,
+                item: item.clone(),
+                project: Some(project_id.clone()),
+                to_status: Some(ItemStatus::Done),
+                to: None,
+                due: None,
+                text: None,
+            },
+            when: Some(When::Day(at.date_naive())),
+            when_text: None,
+            quote: note.text.clone(),
+            speaker: None,
+            status: Status::Confirmed,
+            doubts: vec![],
+            by: "speed probe".into(),
+            at,
+        }));
+        pending_filed.push(FiledLine {
+            note: note.id.clone(),
+            batch: BatchId::new("b_pending"),
+            outcome: Outcome::Filed,
+            at,
+        });
+        if format == 2 && i % 20 == 0 {
+            let parent = entity_id(EntityKind::Item, &format!("{project} feature"));
+            let assertion = Assertion {
+                v: VERSION,
+                id: new_assertion_id(),
+                device: kb.device.clone(),
+                batch: BatchId::new("b_pending"),
+                at,
+                origin: AssertionOrigin::Inference,
+                status: Status::Unconfirmed,
+                project: Some(project_id.clone()),
+                generated_from: Some(note.id.clone()),
+                body: AssertionBody::PartOf {
+                    from: item.clone(),
+                    to: parent,
+                },
+                valid_from: None,
+                valid_until: None,
+                sources: vec![AssertionSource {
+                    note: note.id.clone(),
+                    fact: Some(fact_id.clone()),
+                    quote: note.text.clone(),
+                }],
+                depends_on: vec![],
+                replaces: vec![],
+            };
+            pending_assertions.push(assertion);
+            links += 1;
+        }
+        if i % 50 == 0 {
+            correction_targets.push((fact_id, item.clone(), project_id.clone()));
+        }
+        pending_notes.push(note);
+        if pending_notes.len() == BATCH {
+            flush(
+                kb,
+                &mut batch_index,
+                &mut pending_notes,
+                &mut pending_records,
+                &mut pending_entities,
+                &mut pending_filed,
+                &mut pending_assertions,
+                &mut batches,
+                &mut preview_ids,
+                &mut confirmed_links,
+            );
+            if i % 1000 == 999 {
+                println!(
+                    "{}",
+                    json!({
+                        "prep_progress": i + 1,
+                        "target": size,
+                        "elapsed_ms": started.elapsed().as_millis()
+                    })
+                );
+            }
+        }
+    }
+    flush(
+        kb,
+        &mut batch_index,
+        &mut pending_notes,
+        &mut pending_records,
+        &mut pending_entities,
+        &mut pending_filed,
+        &mut pending_assertions,
+        &mut batches,
+        &mut preview_ids,
+        &mut confirmed_links,
+    );
+
+    for (chunk, group) in correction_targets.chunks(BATCH).enumerate() {
+        if started.elapsed() > limit {
+            println!(
+                "{}",
+                json!({
+                    "prep_incomplete": true,
+                    "notes_written": size,
+                    "corrections_written": corrections,
+                    "elapsed_ms": started.elapsed().as_millis()
+                })
+            );
+            return None;
+        }
+        let batch = BatchId::new(format!("b_speed_corr_{chunk:08}"));
+        let at = t0() + secs(100_000 + chunk as i64);
+        let records: Vec<_> = group
+            .iter()
+            .enumerate()
+            .map(|(offset, (fact, item, project))| {
+                Record::Correction(Correction {
+                    id: FactId::new(format!("c_speed_{chunk:04}_{offset:02}")),
+                    batch: batch.clone(),
+                    op: CorrectionOp::Replace {
+                        fact: fact.clone(),
+                        with: FactBody::Item {
+                            op: ItemOp::Status,
+                            item: item.clone(),
+                            project: Some(project.clone()),
+                            to_status: Some(ItemStatus::Blocked),
+                            to: None,
+                            due: None,
+                            text: None,
+                        },
+                        when: None,
+                    },
+                    source: CorrectionSource::Owner,
+                    status: Status::Confirmed,
+                    resolves: None,
+                    at,
+                })
+            })
+            .collect();
+        store::append_batch(kb, &batch, &records, &[], &[], at).unwrap();
+        corrections += records.len();
+        batches += 1;
+    }
+
+    if preview_ids.len() > 8 {
+        preview_ids.truncate(8);
+    }
+    Some(Prepared {
+        batches,
+        aliases,
+        links,
+        confirmed_links,
+        corrections,
+        preview_ids,
+    })
 }
