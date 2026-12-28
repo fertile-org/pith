@@ -1540,10 +1540,33 @@ fn push_batch_provenance(
             CorrectionOp::MergeEntity { from, into }
                 if reg.canon(into) == reg.canon(subject) || reg.canon(from) == reg.canon(subject) =>
             {
-                for source in k.records.iter().filter_map(|record| match record {
-                    Record::Fact(fact) => historical_fact(k, &fact.id, Some(&correction)),
-                    _ => None,
-                }) {
+                // A merge can only move facts that already name `from`, including
+                // through an earlier Replace. Scanning every fact made each alias
+                // row rebuild historical bodies for the whole log.
+                let mut may_name = BTreeSet::new();
+                for record in &k.records {
+                    match record {
+                        Record::Fact(fact)
+                            if fact.body.entities().iter().chain(fact.speaker.as_ref()).any(|id| id == from) =>
+                        {
+                            may_name.insert(fact.id.clone());
+                        }
+                        Record::Correction(prior) => {
+                            if let CorrectionOp::Replace { fact, with, .. } = &prior.op {
+                                if with.entities().iter().any(|id| id == from) {
+                                    may_name.insert(fact.clone());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for record in &k.records {
+                    let Record::Fact(fact) = record else { continue };
+                    if !may_name.contains(&fact.id) {
+                        continue;
+                    }
+                    let Some(source) = historical_fact(k, &fact.id, Some(&correction)) else { continue };
                     if source.body.entities().iter().chain(source.speaker.as_ref()).any(|id| id == from) {
                         push_excerpt(provenance, fact_excerpt_with(
                             &source,
@@ -1677,7 +1700,7 @@ fn names_moved_by_merge(k: &Knowledge, id: &EntityId) -> Vec<String> {
     names
 }
 
-fn knowledge_before(k: &Knowledge, before: &Correction) -> Knowledge {
+pub(crate) fn knowledge_before(k: &Knowledge, before: &Correction) -> Knowledge {
     let mut prior = k.clone();
     prior.entities.retain(|record| record.at <= before.at);
     prior.records.retain(|record| match record {
@@ -1771,7 +1794,7 @@ fn walk_owner_actions<'a>(
     }
 }
 
-fn snapshot(k: &Knowledge, notes: &[Note]) -> (Registry, State) {
+pub(crate) fn snapshot(k: &Knowledge, notes: &[Note]) -> (Registry, State) {
     let reg = Registry::from_knowledge(k);
     let st = state::compute(k, notes, &reg);
     (reg, st)
@@ -1812,7 +1835,7 @@ pub(crate) fn merge_write_at(
     }
 }
 
-fn knowledge_after_merge(k: &Knowledge, merge: &Correction) -> Knowledge {
+pub(crate) fn knowledge_after_merge(k: &Knowledge, merge: &Correction) -> Knowledge {
     let mut next = knowledge_before(k, merge);
     next.records.push(Record::Correction(merge.clone()));
     next
@@ -1855,6 +1878,7 @@ fn last_changes<'a>(k: &'a Knowledge, replay: &relationships::DecisionReplay) ->
 fn registry_last_changes(k: &Knowledge, notes: &[Note], reg: &Registry) -> BTreeMap<String, DateTime<FixedOffset>> {
     let by_id = owner_corrections(k);
     let mut changed = BTreeMap::new();
+    let merge_scope = k.records.iter().any(|record| matches!(record, Record::Correction(correction) if matches!(correction.op, CorrectionOp::MergeEntity { .. }))).then(|| crate::display_changes::MergeScope::new(k, notes));
     walk_owner_actions(&by_id, |at, _trigger, correction| {
         match &correction.op {
             CorrectionOp::ConfirmEntity { entity } | CorrectionOp::RetractEntity { entity } => {
@@ -1881,10 +1905,13 @@ fn registry_last_changes(k: &Knowledge, notes: &[Note], reg: &Registry) -> BTree
                         changed.entry(format!("exclusion:{}", exclusion.id)).or_insert(at);
                     }
                 }
-                let prior = knowledge_before(k, correction);
-                let after = knowledge_after_merge(k, correction);
-                let (prior_reg, prior_st) = snapshot(&prior, notes);
-                let (after_reg, after_st) = snapshot(&after, notes);
+                // Only items in the merged identities' neighbourhood can change
+                // project here; a full snapshot per merge is otherwise quadratic.
+                let scope = merge_scope.as_ref().expect("merge scope");
+                let (prior, prior_notes) = scope.before(correction, from, into);
+                let (after, after_notes) = scope.after(correction, from, into);
+                let (prior_reg, prior_st) = snapshot(&prior, &prior_notes);
+                let (after_reg, after_st) = snapshot(&after, &after_notes);
                 for id in after_st.items.keys() {
                     let before_project = item_project(&prior_st, &prior_reg.canon(id), &prior_reg)
                         .or_else(|| item_project(&prior_st, id, &prior_reg));
@@ -1904,7 +1931,7 @@ fn registry_last_changes(k: &Knowledge, notes: &[Note], reg: &Registry) -> BTree
     changed
 }
 
-fn knowledge_through(k: &Knowledge, completed: &BTreeSet<BatchId>) -> Knowledge {
+pub(crate) fn knowledge_through(k: &Knowledge, completed: &BTreeSet<BatchId>) -> Knowledge {
     let mut prefix = k.clone();
     prefix.entities.retain(|record| completed.contains(&record.batch));
     prefix.records.retain(|record| match record {
@@ -1917,9 +1944,9 @@ fn knowledge_through(k: &Knowledge, completed: &BTreeSet<BatchId>) -> Knowledge 
     prefix
 }
 
-type DisplayView = (String, String, bool, bool, Option<EntityId>, BTreeSet<(String, bool)>);
+pub(crate) type DisplayView = (String, String, bool, bool, Option<EntityId>, BTreeSet<(String, bool)>);
 
-fn display_view(entry: &MemoryEntry) -> DisplayView {
+pub(crate) fn display_view(entry: &MemoryEntry) -> DisplayView {
     (
         entry.key.clone(),
         entry.belief.clone(),
@@ -1931,6 +1958,10 @@ fn display_view(entry: &MemoryEntry) -> DisplayView {
 }
 
 fn replay_display_changes(k: &Knowledge, notes: &[Note]) -> BTreeMap<String, DateTime<FixedOffset>> {
+    crate::display_changes::replay(k, notes)
+}
+
+fn replay_display_changes_full(k: &Knowledge, notes: &[Note]) -> BTreeMap<String, DateTime<FixedOffset>> {
     let record_batch = |record: &Record| match record {
         Record::Fact(fact) => fact.batch.clone(),
         Record::Correction(correction) => correction.batch.clone(),
@@ -1998,7 +2029,7 @@ fn build_entries(k: &Knowledge, notes: &[Note], reg: &Registry, st: &State) -> V
     build_entries_with_changes(k, notes, reg, st, Some(&displayed))
 }
 
-fn build_entries_with_changes(
+pub(crate) fn build_entries_with_changes(
     k: &Knowledge,
     notes: &[Note],
     reg: &Registry,
@@ -2199,6 +2230,21 @@ fn build_entries_with_changes(
         });
     }
     out
+}
+
+/// Test-only comparison of the neighbourhood replay against the full prefix rebuild.
+#[doc(hidden)]
+pub fn display_change_maps(
+    k: &Knowledge,
+    notes: &[Note],
+) -> (
+    BTreeMap<String, DateTime<FixedOffset>>,
+    BTreeMap<String, DateTime<FixedOffset>>,
+) {
+    (
+        replay_display_changes(k, notes),
+        replay_display_changes_full(k, notes),
+    )
 }
 
 /// List inspectable memory entries with project, type, confirmation and text filters.

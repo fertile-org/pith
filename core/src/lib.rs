@@ -10,6 +10,7 @@ pub mod entities;
 pub mod records;
 pub mod relationships;
 pub mod feedback;
+mod display_changes;
 pub mod assertions;
 pub mod store;
 pub mod dates;
