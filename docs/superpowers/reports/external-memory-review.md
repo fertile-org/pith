@@ -59,3 +59,11 @@ A Topup-only grant on the synthetic Topup/Gift fixture may return confirmed Topu
 - Still withheld: any real client connection, any owner-KB use, and any broadening of fields, projects, or transport
 
 If a later request widens this scope, stop and review again before changing code.
+
+## Phase 6 release
+
+- Date: 2026-12-29
+- Tested build: local `feature/memory-relationships` after `0a3a230`
+- Synthetic checks: default `pith --help` has no external command; default `pith-core` builds do not ship `pith-external-test-stdio`; feature-build stdio stays refused for a real client; a Topup-only grant hid Gift, mixed-scope, unscoped, quoted, and summary rows; audit metadata omitted query strings and content; canonical files stayed unchanged
+- Decision: keep external access default-deny and default-off. Real-client connection, owner-KB use, and any broadening of fields, projects, or transport remain withheld until a separate approval of a tested build and exposure preview
+- Rollback: revoke grants, terminate sessions, clear device-local audit metadata, and disable the `external-memory` feature. Local capture, internal JSON investigation, and Ask stay independent
