@@ -619,7 +619,12 @@ fn nearest_checked_in(
             let current_refs = current
                 .as_ref()
                 .map(|(revision, generation)| (revision.as_str(), generation.as_str()));
-            if jobs::publishable((stored_rev.as_str(), active.as_str()), current_refs) {
+            let summary_ok =
+                crate::semantic::vectors::keep_summary_hit(kb, object_id, stored_rev.as_str());
+            if summary_ok
+                && (crate::summaries::is_summary_id(object_id)
+                    || jobs::publishable((stored_rev.as_str(), active.as_str()), current_refs))
+            {
                 kept.push((passage, score));
             }
             if kept.len() >= limit {

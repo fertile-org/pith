@@ -997,7 +997,9 @@ pub fn retract(kb: &Kb, fact: &FactId, now: DateTime<FixedOffset>) -> Result<Bat
     }
     let mut b = Batch::new(now);
     b.correct(CorrectionOp::Retract { fact: fact.clone() });
-    b.commit(kb, &format!("retract fact {fact}"))
+    let batch = b.commit(kb, &format!("retract fact {fact}"))?;
+    let _ = crate::summaries::after_change(kb);
+    Ok(batch)
 }
 
 pub fn parse_when(s: &str) -> Result<When> {
@@ -1611,5 +1613,6 @@ pub fn undo_batch(kb: &Kb, batch: &BatchId, now: DateTime<FixedOffset>) -> Resul
     }
     store::append_batch_with_assertions(kb, &batch_id, &b.records, &b.entities, &[], &dec_assertions, now)?;
     filer::after_write_locked(kb, &format!("undo batch {batch}"))?;
+    let _ = crate::summaries::after_change(kb);
     Ok(batch_id)
 }

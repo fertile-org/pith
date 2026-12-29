@@ -15,6 +15,14 @@ pub fn sidecar_path(kb: &crate::kb::Kb) -> std::path::PathBuf {
     kb.pith_dir().join("semantic.sqlite")
 }
 
+/// Summary vectors stay hidden unless the stored revision is still current.
+pub fn keep_summary_hit(kb: &crate::kb::Kb, object_id: &str, revision: &str) -> bool {
+    if !crate::summaries::is_summary_id(object_id) {
+        return true;
+    }
+    crate::summaries::semantic_visible(kb, object_id, revision).unwrap_or(false)
+}
+
 #[cfg(feature = "semantic")]
 mod engine {
     use super::{cosine, sidecar_path};

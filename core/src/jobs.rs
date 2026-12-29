@@ -462,6 +462,7 @@ pub fn reconcile(kb: &Kb) -> Result<()> {
         }
     }
     let _ = kind_rank(KIND_MAINTENANCE);
+    let _ = crate::summaries::after_change(kb);
     Ok(())
 }
 

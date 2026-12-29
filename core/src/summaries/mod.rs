@@ -1,5 +1,13 @@
 //! Evidence-backed summaries. Sentences cite active original sources.
-//! Summaries are never sources. Persistence and invalidation are later work.
+//! Summaries are never sources. Persistence lives in the disposable sidecar.
+
+mod store;
+
+pub(crate) use store::{after_change, drop_cached_views};
+pub use store::{
+    current_scope_revision, publish, publish_job, read, rebuild, record_semantic, republish,
+    semantic_hits, semantic_visible, summary_id, RENDERER_VERSION,
+};
 
 use crate::assertions::{Assertion, AssertionBody, AssertionOrigin, EventRole};
 use crate::ids::{EntityId, FactId};

@@ -78,6 +78,7 @@ impl Cache {
         let shared = Arc::new(m);
         self.snapshot = Some((root, Arc::clone(&shared)));
         self.digest = None;
+        crate::summaries::drop_cached_views();
         shared
     }
 
