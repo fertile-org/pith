@@ -981,7 +981,13 @@ fn claim_flag(c: &Claim, bundle: &Bundle) -> Option<Flag> {
     }
     let mut cited = Vec::new();
     for id in &c.cites {
+        if crate::summaries::is_summary_id(id) {
+            return Some(Flag::Unsupported);
+        }
         match bundle.items.iter().find(|i| &i.id == id) {
+            Some(i) if i.kind == "summary" || crate::summaries::is_summary_id(&i.id) => {
+                return Some(Flag::Unsupported);
+            }
             Some(i) => cited.push(i),
             None => return Some(Flag::Unsupported),
         }
@@ -1023,6 +1029,9 @@ fn fact_project_id(memory: &Memory, fact: &Fact) -> Option<String> {
 }
 
 fn citation_active(id: &str, memory: &Memory) -> bool {
+    if crate::summaries::is_summary_id(id) {
+        return false;
+    }
     if id.starts_with("f_") {
         return memory.st.facts.keys().any(|fact| fact.as_str() == id);
     }

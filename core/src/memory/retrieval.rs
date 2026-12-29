@@ -236,6 +236,13 @@ pub(crate) fn search(
         .filter(|candidate| allowed(candidate, request))
         .filter(|candidate| timely(candidate, request))
         .filter(|candidate| revalidate(memory, state, candidate))
+        .filter(|candidate| {
+            !crate::summaries::is_summary_id(&candidate.id)
+                && candidate
+                    .source_ids
+                    .iter()
+                    .all(|id| !crate::summaries::is_summary_id(id))
+        })
         .collect();
 
     ranked.sort_by(|a, b| {

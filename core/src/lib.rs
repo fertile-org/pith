@@ -32,3 +32,4 @@ pub mod memory;
 pub mod semantic;
 pub mod jobs;
 pub mod investigation;
+pub mod summaries;

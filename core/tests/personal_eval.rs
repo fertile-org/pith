@@ -1212,6 +1212,10 @@ fn phase_two_is_available_and_summaries_stay_per_mode() {
         unavailable_reason("semantic_only", personal::PHASE_ONE_PRODUCT),
         Some("mode_unimplemented")
     );
+    assert_eq!(
+        unavailable_reason("summaries", "live-product"),
+        Some("mode_unimplemented")
+    );
     assert_eq!(knowledge_format("phase_2"), Some(2));
     assert_eq!(knowledge_format("phase_2_format_1"), Some(1));
     assert_eq!(knowledge_format("phase_1"), Some(1));
