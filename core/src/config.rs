@@ -53,6 +53,22 @@ fn default_capture_hotkey() -> String {
     if cfg!(target_os = "macos") { "Ctrl+Alt+P" } else { "Ctrl+Alt+Space" }.into()
 }
 
+fn default_timezone() -> String {
+    "UTC".into()
+}
+
+fn default_quiet_start() -> u16 {
+    22 * 60
+}
+
+fn default_quiet_end() -> u16 {
+    8 * 60
+}
+
+fn default_discovery_minute() -> u16 {
+    9 * 60
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -64,6 +80,14 @@ pub struct Config {
     pub bundle_budget_tokens: usize,
     #[serde(default = "default_capture_hotkey")]
     pub capture_hotkey: String,
+    #[serde(default = "default_timezone")]
+    pub timezone: String,
+    #[serde(default = "default_quiet_start")]
+    pub quiet_start: u16,
+    #[serde(default = "default_quiet_end")]
+    pub quiet_end: u16,
+    #[serde(default = "default_discovery_minute")]
+    pub discovery_minute: u16,
 }
 
 impl Default for Config {
@@ -76,6 +100,10 @@ impl Default for Config {
             day_first: true,
             bundle_budget_tokens: 30_000,
             capture_hotkey: default_capture_hotkey(),
+            timezone: default_timezone(),
+            quiet_start: default_quiet_start(),
+            quiet_end: default_quiet_end(),
+            discovery_minute: default_discovery_minute(),
         }
     }
 }
@@ -111,6 +139,18 @@ impl Config {
         let Provider::Connector { id, .. } = &self.provider;
         if coppice_connectors::get(id).is_none() {
             bail!("unknown connector `{id}`");
+        }
+        if self.quiet_start >= 24 * 60 {
+            bail!("invalid minute {}", self.quiet_start);
+        }
+        if self.quiet_end >= 24 * 60 {
+            bail!("invalid minute {}", self.quiet_end);
+        }
+        if self.discovery_minute >= 24 * 60 {
+            bail!("invalid minute {}", self.discovery_minute);
+        }
+        if self.timezone.parse::<chrono_tz::Tz>().is_err() {
+            bail!("unknown zone {}", self.timezone);
         }
         Ok(())
     }

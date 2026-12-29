@@ -1,8 +1,17 @@
 //! Opt-in follow-ups derived from active evidence.
 //!
 //! Discoveries, deadlines and conditional reviews stay separate. The setting is
-//! disabled per knowledge base and per device by default. This module never
-//! schedules delivery, requests notification permission, or opens a real client.
+//! disabled per knowledge base and per device by default. Scheduling persists
+//! local pending rows only. This module never shows a card, requests
+//! notification permission, or opens a real client.
+
+mod schedule;
+
+pub use schedule::{
+    dismiss, drain, mark_shown, recompute_timezone, reschedule, schedule, scheduled_rows, shown_on,
+    sidecar_path, snooze, transition, Clock, FakeClock, ScheduleKey, SchedulePolicy,
+    ScheduleReport, ScheduleState, ScheduledRow, SystemClock,
+};
 
 use crate::assertions::{Assertion, AssertionBody, DecisionAction};
 use crate::entities::Registry;
@@ -71,6 +80,16 @@ struct Control {
     follow: Vec<String>,
     #[serde(default)]
     checkins: Vec<String>,
+    #[serde(default)]
+    timezone: Option<String>,
+    #[serde(default)]
+    quiet_start: Option<u16>,
+    #[serde(default)]
+    quiet_end: Option<u16>,
+    #[serde(default)]
+    deliver_minute: Option<u16>,
+    #[serde(default)]
+    day_first: Option<bool>,
 }
 
 fn control_path(kb: &Kb) -> PathBuf {
@@ -139,6 +158,63 @@ pub fn request_checkin(kb: &Kb, target: &str) -> Result<()> {
 
 pub fn selected_projects(kb: &Kb) -> Vec<String> {
     load_control(kb).projects
+}
+
+/// Per-KB schedule policy. Missing fields fall back to machine config, then UTC defaults.
+pub fn schedule_policy(kb: &Kb) -> Result<schedule::SchedulePolicy> {
+    let control = load_control(kb);
+    let cfg = crate::config::Config::load_from(&crate::config::Config::path()).unwrap_or_default();
+    let mut policy = schedule::SchedulePolicy {
+        zone: cfg.timezone,
+        quiet_start: cfg.quiet_start,
+        quiet_end: cfg.quiet_end,
+        deliver_minute: cfg.discovery_minute,
+        day_first: cfg.day_first,
+    };
+    if let Some(zone) = control.timezone {
+        policy.zone = zone;
+    }
+    if let Some(start) = control.quiet_start {
+        policy.quiet_start = start;
+    }
+    if let Some(end) = control.quiet_end {
+        policy.quiet_end = end;
+    }
+    if let Some(minute) = control.deliver_minute {
+        policy.deliver_minute = minute;
+    }
+    if let Some(day_first) = control.day_first {
+        policy.day_first = day_first;
+    }
+    policy.validate()?;
+    Ok(policy)
+}
+
+pub fn set_timezone(kb: &Kb, zone: &str) -> Result<()> {
+    schedule::SchedulePolicy {
+        zone: zone.to_string(),
+        ..schedule::SchedulePolicy::default()
+    }
+    .validate()?;
+    let mut control = load_control(kb);
+    control.timezone = Some(zone.to_string());
+    save_control(kb, &control)
+}
+
+pub fn set_quiet_hours(kb: &Kb, start: u16, end: u16) -> Result<()> {
+    if start >= 24 * 60 || end >= 24 * 60 {
+        anyhow::bail!("invalid minute");
+    }
+    let mut control = load_control(kb);
+    control.quiet_start = Some(start);
+    control.quiet_end = Some(end);
+    save_control(kb, &control)
+}
+
+pub fn set_day_first(kb: &Kb, day_first: bool) -> Result<()> {
+    let mut control = load_control(kb);
+    control.day_first = Some(day_first);
+    save_control(kb, &control)
 }
 
 /// Derive opt-in follow-ups from the current snapshot. Read-only.

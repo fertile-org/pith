@@ -24,6 +24,7 @@ pub const KIND_STATE: &str = "state";
 pub const KIND_EMBED: &str = "embed";
 pub const KIND_SUMMARY: &str = "summary";
 pub const KIND_MAINTENANCE: &str = "maintenance";
+pub const KIND_DISCOVERY: &str = "discovery";
 
 const LEASE_SECS: i64 = 30;
 const BACKOFF_CAP_SECS: i64 = 300;
@@ -84,7 +85,8 @@ fn kind_rank(kind: &str) -> i64 {
         KIND_FILING | KIND_STATE => 0,
         KIND_EMBED => 1,
         KIND_SUMMARY => 2,
-        _ => 3,
+        KIND_DISCOVERY => 3,
+        _ => 4,
     }
 }
 
@@ -221,7 +223,8 @@ impl Jobs {
                WHEN 'state' THEN 0
                WHEN 'embed' THEN 1
                WHEN 'summary' THEN 2
-               ELSE 3 END,
+               WHEN 'discovery' THEN 3
+               ELSE 4 END,
                next_run, kind, object_id, revision, generation
              LIMIT 1"
         );
@@ -492,6 +495,20 @@ pub fn reconcile(kb: &Kb) -> Result<()> {
     }
     let _ = kind_rank(KIND_MAINTENANCE);
     let _ = crate::summaries::after_change(kb);
+    if crate::discovery::enabled(kb) {
+        let revision = crate::memory::Memory::load(kb)
+            .ok()
+            .map(|memory| crate::feedback::revision(&memory.k, &memory.reg))
+            .unwrap_or_else(|| "unknown".into());
+        jobs.enqueue(KIND_DISCOVERY, "kb", &revision, "local", now)?;
+    } else {
+        let _ = jobs.mark_kind_done(KIND_DISCOVERY);
+        let _ = crate::discovery::schedule(
+            kb,
+            &crate::discovery::SystemClock,
+            &crate::discovery::SchedulePolicy::default(),
+        );
+    }
     Ok(())
 }
 
@@ -515,7 +532,21 @@ pub fn drain(kb: &Kb, limit: usize) -> Result<usize> {
         }
     }
     let extra = crate::summaries::drain(kb, 1).unwrap_or(0);
-    Ok(ran + extra)
+    let discoveries = if Jobs::open(kb)
+        .ok()
+        .and_then(|jobs| jobs.pending_count(KIND_FILING).ok())
+        .unwrap_or(1)
+        == 0
+    {
+        let n = crate::discovery::drain(kb).unwrap_or(0);
+        if let Ok(jobs) = Jobs::open(kb) {
+            let _ = jobs.mark_kind_done(KIND_DISCOVERY);
+        }
+        n
+    } else {
+        0
+    };
+    Ok(ran + extra + discoveries)
 }
 
 /// Mark derived-state jobs done after the filer has refreshed views and index.
