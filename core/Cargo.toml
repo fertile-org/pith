@@ -13,6 +13,9 @@ mock = ["coppice-connectors/mock"]
 # Local ONNX encoder and sqlite-vec sidecar. Off by default so capture and lexical
 # search build without models or the vector engine.
 semantic = ["dep:ort", "dep:tokenizers", "dep:sqlite-vec"]
+# Optional external read policy. Off by default. Transport stays disabled until a
+# later approved task; policy tests run without this feature.
+external-memory = []
 
 [dependencies]
 anyhow = "1"

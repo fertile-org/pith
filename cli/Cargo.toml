@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [features]
 semantic = ["pith-core/semantic"]
+external-memory = ["pith-core/external-memory"]
 
 [dependencies]
 anyhow = "1"

@@ -543,6 +543,36 @@ export function summariesRegenerate(scope: string, from: string, to: string): Pr
   return invoke("summaries_regenerate", { scope, from, to });
 }
 
+export type ExternalSession = {
+  recipient: string;
+  kb: string;
+  projects: string[];
+  operations: string[];
+  fields: string[];
+  expires: number;
+  revision: string;
+};
+
+export type ExternalStatus = {
+  available: boolean;
+  transport_enabled: boolean;
+  binding_available: boolean;
+  feature_enabled: boolean;
+  sessions: ExternalSession[];
+  approved_fields: string[];
+  recipient: string | null;
+};
+
+export function externalStatus(): Promise<ExternalStatus> {
+  return invoke("external_status");
+}
+export function externalRevoke(): Promise<ExternalStatus> {
+  return invoke("external_revoke");
+}
+export function externalLock(): Promise<ExternalStatus> {
+  return invoke("external_lock");
+}
+
 export type WorkMerge = { primary: string; secondary: string; batch: string };
 
 export type EditTarget = {

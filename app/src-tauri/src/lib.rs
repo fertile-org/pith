@@ -44,6 +44,14 @@ struct Inner {
     /// Another kick arrived while a probe was running; run again when it finishes.
     probe_queued: bool,
     last: StatusPayload,
+    external: pith_core::external::Runtime,
+}
+
+fn load_external_runtime() -> pith_core::external::Runtime {
+    pith_core::external::Runtime::open_default().unwrap_or_else(|_| {
+        pith_core::external::Runtime::open(std::env::temp_dir().join("pith-external-unavailable"))
+            .expect("external runtime")
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
@@ -321,6 +329,7 @@ impl AppState {
                 probe_inflight: false,
                 probe_queued: false,
                 last,
+                external: load_external_runtime(),
             })),
         }
     }
@@ -604,11 +613,14 @@ async fn opened(state: &AppState, app: &AppHandle, kb: Kb) -> Result<KbInfo, Str
     block(move || save_kb_path(&root)).await?;
     {
         let mut guard = state.inner.lock().map_err(|_| "state lock poisoned".to_string())?;
-        if let Some(previous) = guard.kb.as_ref() {
+        let previous = guard.kb.clone();
+        if let Some(previous) = previous {
             if previous.root != kb.root {
-                let _ = pith_core::jobs::close(previous);
+                let _ = pith_core::jobs::close(&previous);
+                guard.external.revoke();
             }
         }
+        guard.external.bind_owner_kb(&kb);
         guard.kb = Some(kb.clone());
     }
     let inner = Arc::clone(&state.inner);
@@ -1137,6 +1149,9 @@ async fn config_get() -> Result<Config, String> {
 #[tauri::command]
 async fn config_save(app: AppHandle, state: State<'_, AppState>, config: Config) -> Result<(), String> {
     hotkey::save(&app, config, false)?;
+    if let Ok(mut guard) = state.inner.lock() {
+        guard.external.revoke();
+    }
     // The probe finishes, then emits (do not emit stale pre-probe status).
     kick_probe(app.clone(), Arc::clone(&state.inner));
     Ok(())
@@ -1146,7 +1161,13 @@ async fn config_save(app: AppHandle, state: State<'_, AppState>, config: Config)
 async fn set_capture_hotkey(app: AppHandle, shortcut: String) -> Result<(), String> {
     let mut config = Config::load_from(&Config::path()).map_err(|e| e.to_string())?;
     config.capture_hotkey = shortcut;
-    hotkey::save(&app, config, true)
+    hotkey::save(&app, config, true)?;
+    if let Some(state) = app.try_state::<AppState>() {
+        if let Ok(mut guard) = state.inner.lock() {
+            guard.external.revoke();
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1334,6 +1355,38 @@ async fn summaries_regenerate(
 }
 
 #[tauri::command]
+async fn external_status(state: State<'_, AppState>) -> Result<pith_core::external::ExternalStatus, String> {
+    let inner = Arc::clone(&state.inner);
+    block(move || {
+        let guard = inner.lock().map_err(|_| anyhow::anyhow!("state lock poisoned"))?;
+        Ok(guard.external.status(pith_core::external::unix_now()))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn external_revoke(state: State<'_, AppState>) -> Result<pith_core::external::ExternalStatus, String> {
+    let inner = Arc::clone(&state.inner);
+    block(move || {
+        let mut guard = inner.lock().map_err(|_| anyhow::anyhow!("state lock poisoned"))?;
+        guard.external.revoke();
+        Ok(guard.external.status(pith_core::external::unix_now()))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn external_lock(state: State<'_, AppState>) -> Result<pith_core::external::ExternalStatus, String> {
+    let inner = Arc::clone(&state.inner);
+    block(move || {
+        let mut guard = inner.lock().map_err(|_| anyhow::anyhow!("state lock poisoned"))?;
+        guard.external.lock();
+        Ok(guard.external.status(pith_core::external::unix_now()))
+    })
+    .await
+}
+
+#[tauri::command]
 async fn capture_show(app: AppHandle) -> Result<(), String> {
     show_capture(&app);
     Ok(())
@@ -1446,9 +1499,21 @@ pub fn run() {
             summaries_clear_cache,
             summaries_list,
             summaries_regenerate,
+            external_status,
+            external_revoke,
+            external_lock,
             capture_show,
             capture_hide,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running pith");
+        .build(tauri::generate_context!())
+        .expect("error while running pith")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                if let Some(state) = app.try_state::<AppState>() {
+                    if let Ok(mut guard) = state.inner.lock() {
+                        guard.external.shutdown();
+                    }
+                }
+            }
+        });
 }

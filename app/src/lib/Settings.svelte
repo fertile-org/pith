@@ -19,6 +19,8 @@
     semanticRetry,
     semanticStatus,
     splitAliases,
+    externalRevoke,
+    externalStatus,
     summariesClearCache,
     summariesDisable,
     summariesEnable,
@@ -32,6 +34,7 @@
     type Provider,
     type SemanticStatus,
     type SummaryControl,
+    type ExternalStatus,
   } from "./commands";
   import Appearance from "./Appearance.svelte";
   import Hotkey from "./Hotkey.svelte";
@@ -50,13 +53,14 @@
   };
   let { onKbPath }: Props = $props();
 
-  type Tab = "connectors" | "kb" | "filing" | "embeddings" | "summaries" | "you" | "appearance";
+  type Tab = "connectors" | "kb" | "filing" | "embeddings" | "summaries" | "external" | "you" | "appearance";
   const TABS: [Tab, string][] = [
     ["connectors", "Connectors"],
     ["kb", "Knowledge base"],
     ["filing", "Filing"],
     ["embeddings", "Embeddings"],
     ["summaries", "Summaries"],
+    ["external", "External access"],
     ["you", "You & hotkey"],
     ["appearance", "Appearance"],
   ];
@@ -119,6 +123,8 @@
   let semanticBusy = $state(false);
   let summaries = $state<SummaryControl | null>(null);
   let summariesBusy = $state(false);
+  let external = $state<ExternalStatus | null>(null);
+  let externalBusy = $state(false);
 
   function formatBytes(n: number): string {
     if (n < 1024) return `${n} B`;
@@ -132,6 +138,22 @@
 
   async function refreshSummaries() {
     summaries = await summariesStatus();
+  }
+
+  async function refreshExternal() {
+    external = await externalStatus();
+  }
+
+  async function revokeExternal() {
+    externalBusy = true;
+    error = "";
+    try {
+      external = await externalRevoke();
+    } catch (err) {
+      error = message(err);
+    } finally {
+      externalBusy = false;
+    }
   }
 
   async function runSummaries(action: () => Promise<SummaryControl>) {
@@ -225,6 +247,19 @@
         await refreshSummaries();
       } catch {
         summaries = { enabled: false, paused: false, generation: false, pending: 0 };
+      }
+      try {
+        await refreshExternal();
+      } catch {
+        external = {
+          available: false,
+          transport_enabled: false,
+          binding_available: false,
+          feature_enabled: false,
+          sessions: [],
+          approved_fields: [],
+          recipient: null,
+        };
       }
     } catch (err) {
       error = message(err);
@@ -603,6 +638,53 @@
           </div>
         {:else}
           <p class="muted">Loading summary status…</p>
+        {/if}
+      </section>
+    {:else if tab === "external"}
+      <section id="external" class="settings-section">
+        <h2>External access</h2>
+        <p class="muted">
+          External reads stay off unless a device-local grant exists. Transport is disabled.
+          A client display name is not identity.
+        </p>
+        {#if !external || !external.available}
+          <p class="muted">Unavailable. No grant is active.</p>
+        {:else}
+          <div class="card settings-card">
+            <div>
+              <b>Recipient</b>
+              <div class="muted">{external.recipient || "—"}</div>
+            </div>
+          </div>
+          <div class="card settings-card">
+            <div>
+              <b>Approved fields</b>
+              <div class="muted">
+                {external.approved_fields.length ? external.approved_fields.join(", ") : "—"}
+              </div>
+            </div>
+          </div>
+          <div class="card settings-card">
+            <div>
+              <b>Active sessions</b>
+              {#if external.sessions.length === 0}
+                <div class="muted">None</div>
+              {:else}
+                {#each external.sessions as session (session.recipient + session.expires)}
+                  <div class="muted">
+                    {session.recipient}
+                    · fields {session.fields.join(", ")}
+                    · expires {session.expires}
+                  </div>
+                {/each}
+              {/if}
+            </div>
+          </div>
+          <div class="row">
+            <button class="btn" type="button" disabled={externalBusy} onclick={() => void revokeExternal()}>
+              Revoke
+            </button>
+          </div>
         {/if}
       </section>
     {:else if tab === "filing"}
