@@ -20,7 +20,7 @@ use std::{
 
 mod cache;
 pub mod retrieval;
-pub use retrieval::{Evidence, Intent, SearchPage, SearchRequest};
+pub use retrieval::{snapshot_revision, Evidence, Intent, SearchPage, SearchRequest};
 
 pub(crate) fn verified_digest(snapshot: &Arc<Memory>) -> Option<Vec<u8>> {
     cache::verified_digest(snapshot)

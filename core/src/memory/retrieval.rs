@@ -34,7 +34,8 @@ fn rrf(lexical: Option<usize>, semantic: Option<usize>) -> f64 {
         .sum()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Intent {
     Filing,
     Current,
@@ -56,7 +57,7 @@ pub struct SearchRequest {
     pub remaining_tokens: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Evidence {
     pub id: String,
     pub canonical_id: String,
@@ -69,7 +70,7 @@ pub struct Evidence {
     pub reasons: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct SearchPage {
     pub rows: Vec<Evidence>,
     pub source_revision: String,
@@ -113,6 +114,16 @@ impl Memory {
         let idx = Index::open(kb).ok();
         search(self, Some(kb), idx.as_ref(), &request)
     }
+
+    /// Same scoped search, using a checked reader pinned to this snapshot.
+    pub fn search_checked(&self, kb: &Kb, idx: &Index, request: SearchRequest) -> Result<SearchPage> {
+        search(self, Some(kb), Some(idx), &request)
+    }
+}
+
+/// Hex digest of the knowledge and notes that make up this snapshot.
+pub fn snapshot_revision(memory: &Memory) -> String {
+    source_revision(memory)
 }
 
 pub(crate) fn filing_request(
