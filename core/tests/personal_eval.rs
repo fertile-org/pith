@@ -813,6 +813,113 @@ fn item_id(fact: &Fact) -> Option<&EntityId> {
     }
 }
 
+#[derive(Default)]
+struct StageTimes {
+    inbox_us: Vec<u128>,
+    store_us: Vec<u128>,
+    snapshot_build_us: Vec<u128>,
+    snapshot_compare_us: Vec<u128>,
+    checked_us: Vec<u128>,
+    query_us: Vec<u128>,
+    scope_us: Vec<u128>,
+    bundle_us: Vec<u128>,
+}
+
+fn percentile_us(samples: &[u128], pct: usize) -> u128 {
+    if samples.is_empty() {
+        return 0;
+    }
+    let mut ordered = samples.to_vec();
+    ordered.sort_unstable();
+    ordered[(ordered.len() * pct).div_ceil(100) - 1]
+}
+
+fn stage_fields(name: &str, samples: &[u128]) -> Value {
+    json!({
+        format!("{name}_samples"): samples.len(),
+        format!("{name}_p50_us"): percentile_us(samples, 50),
+        format!("{name}_p95_us"): percentile_us(samples, 95),
+    })
+}
+
+fn print_stage_summary(label: &str, stages: &StageTimes) {
+    let mut row = json!({
+        "stage_timings": label,
+        "measures": {
+            "inbox": "inbox::read_all",
+            "store": "store::load_with_notes",
+            "snapshot_build": "Memory::from_parts, the cache-miss constructor",
+            "snapshot_compare": "warm Memory::observe after the snapshot is cached",
+            "checked": "public Index::checked",
+            "query": "idx.search inside ask::try_retrieve_inner; filing cases have no query stage",
+            "scope": "ask cases: hit filtering and conversion after search, including events.item and unfiled matching; filing cases: Memory::filing",
+            "bundle": "ask cases: bundle assembly and budget trimming in try_retrieve_inner; filing cases: extract::request",
+        },
+    });
+    let object = row.as_object_mut().unwrap();
+    for (name, samples) in [
+        ("inbox", stages.inbox_us.as_slice()),
+        ("store", stages.store_us.as_slice()),
+        ("snapshot_build", stages.snapshot_build_us.as_slice()),
+        ("snapshot_compare", stages.snapshot_compare_us.as_slice()),
+        ("checked", stages.checked_us.as_slice()),
+        ("query", stages.query_us.as_slice()),
+        ("scope", stages.scope_us.as_slice()),
+        ("bundle", stages.bundle_us.as_slice()),
+    ] {
+        object.extend(stage_fields(name, samples).as_object().unwrap().clone());
+    }
+    println!("{row}");
+}
+
+fn measure_stages(case: &Case, f: &Fixture, stages: &mut StageTimes) {
+    use pith_core::index::Index;
+
+    let (snapshot, inbox_us, store_us, snapshot_build_us, snapshot_compare_us) =
+        Memory::shared_load_stages(&f.kb).unwrap();
+    stages.inbox_us.push(inbox_us);
+    stages.store_us.push(store_us);
+    stages.snapshot_build_us.push(snapshot_build_us);
+    stages.snapshot_compare_us.push(snapshot_compare_us);
+    let start = Instant::now();
+    let _checked = Index::checked(&f.kb, &snapshot.k, &snapshot.notes).unwrap();
+    stages.checked_us.push(start.elapsed().as_micros());
+    if case.intent == "ask" {
+        let plan = QueryPlan {
+            entities: vec![],
+            types: vec![],
+            from: None,
+            to: None,
+            known_at: None,
+            effective_on: None,
+            mode: Mode::Search,
+            terms: vec![case.text.clone()],
+        };
+        let idx = Index::open(&f.kb).unwrap();
+        ask::begin_retrieve_stages();
+        let bundle = snapshot.retrieve(&idx, &plan, 6000).unwrap();
+        let retrieve = ask::take_retrieve_stages().expect("retrieve stages");
+        stages.query_us.push(retrieve.query_us);
+        stages.scope_us.push(retrieve.scope_us);
+        stages.bundle_us.push(retrieve.bundle_us);
+        std::hint::black_box(bundle.items.len());
+    } else {
+        let input = Note {
+            id: NoteId::new("n_evaluation_input"),
+            device: "synthetic".into(),
+            captured_at: case.at,
+            text: case.text.clone(),
+        };
+        let start = Instant::now();
+        let context = snapshot.filing(&[input], &Config::default());
+        stages.scope_us.push(start.elapsed().as_micros());
+        let start = Instant::now();
+        let prompt = extract::request(&context);
+        stages.bundle_us.push(start.elapsed().as_micros());
+        std::hint::black_box(prompt.user.len());
+    }
+}
+
 fn lexical_control(case: &Case, f: &Fixture) -> Prediction {
     use pith_core::index::Index;
 
@@ -1200,6 +1307,10 @@ fn compare_modes() {
     let mut raw =
         std::io::BufWriter::new(std::fs::File::create(out.path().join("queries.jsonl")).unwrap());
     let mut totals = BTreeMap::<SummaryKey, Counts>::new();
+    let mut stages = StageTimes::default();
+    let compare_start = Instant::now();
+    let mut lexical_control_us = 0u128;
+    let mut stage_pass_us = 0u128;
     let revision = personal::dataset_revision();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let product_revision = personal::product_revision(&root).unwrap();
@@ -1243,6 +1354,10 @@ fn compare_modes() {
                 let start = Instant::now();
                 let prediction = lexical_control(&case, f);
                 let latency_us = start.elapsed().as_micros();
+                lexical_control_us += latency_us;
+                let stage_start = Instant::now();
+                measure_stages(&case, f, &mut stages);
+                stage_pass_us += stage_start.elapsed().as_micros();
                 let scores = score(&case, f, &prediction);
                 record_summary(&mut totals, mode, split, &case, &scores);
                 row.as_object_mut().unwrap().extend(serde_json::from_value::<serde_json::Map<String, Value>>(json!({
@@ -1273,5 +1388,16 @@ fn compare_modes() {
         .unwrap();
     }
     summary.flush().unwrap();
+    print_stage_summary("compare_modes", &stages);
+    println!(
+        "{}",
+        json!({
+            "lexical_control_ms": lexical_control_us / 1000,
+            "lexical_control_includes_stage_pass": false,
+            "stage_pass_ms": stage_pass_us / 1000,
+            "compare_modes_ms": compare_start.elapsed().as_millis(),
+            "compare_modes_includes_stage_pass": true,
+        })
+    );
     println!("Synthetic evaluation logs: {}", out.keep().display());
 }

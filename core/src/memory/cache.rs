@@ -1,11 +1,23 @@
 use super::*;
 use std::{
     path::PathBuf,
-    sync::{Mutex, OnceLock},
+    sync::{Mutex, OnceLock, Weak},
 };
 
 #[derive(Default)]
-struct Cache(Option<(PathBuf, Arc<Memory>)>);
+struct Cache {
+    snapshot: Option<(PathBuf, Arc<Memory>)>,
+    digest: Option<(Weak<Memory>, Vec<u8>)>,
+}
+
+fn cached_digest<T>(
+    old: &std::sync::Weak<T>,
+    now: &std::sync::Arc<T>,
+    digest: &[u8],
+) -> Option<Vec<u8>> {
+    let prev = old.upgrade()?;
+    std::sync::Arc::ptr_eq(&prev, now).then(|| digest.to_vec())
+}
 
 // Chrono equality ignores offsets. Local dates and the serialized index stamp depend on them.
 fn same_inputs(old: &Memory, notes: &[Note], k: &Knowledge) -> bool {
@@ -50,7 +62,7 @@ fn same_inputs(old: &Memory, notes: &[Note], k: &Knowledge) -> bool {
 
 impl Cache {
     fn observe(&mut self, root: PathBuf, notes: Vec<Note>, k: Knowledge) -> Arc<Memory> {
-        let m = match self.0.as_ref().filter(|(path, _)| path == &root) {
+        let m = match self.snapshot.as_ref().filter(|(path, _)| path == &root) {
             Some((_, old)) if same_inputs(old, &notes, &k) => return Arc::clone(old),
             Some((_, old)) => {
                 let mut k = k;
@@ -64,26 +76,60 @@ impl Cache {
             None => Memory::from_parts(notes, k),
         };
         let shared = Arc::new(m);
-        self.0 = Some((root, Arc::clone(&shared)));
+        self.snapshot = Some((root, Arc::clone(&shared)));
+        self.digest = None;
         shared
+    }
+
+    fn verified_digest(&self, now: &Arc<Memory>) -> Option<Vec<u8>> {
+        let (old, digest) = self.digest.as_ref()?;
+        cached_digest(old, now, digest)
+    }
+
+    fn remember_digest(&mut self, now: &Arc<Memory>, digest: Vec<u8>) {
+        self.digest = Some((Arc::downgrade(now), digest));
     }
 }
 
-pub(super) fn observe(kb: &Kb, notes: Vec<Note>, k: Knowledge) -> Result<Arc<Memory>> {
+fn with_cache<R>(f: impl FnOnce(&mut Cache) -> R) -> R {
     static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
-    let root = kb.root.canonicalize()?;
     let cache = CACHE.get_or_init(Default::default);
     let mut c = cache.lock().unwrap_or_else(|mut e| {
         **e.get_mut() = Cache::default();
         cache.clear_poison();
         e.into_inner()
     });
-    Ok(c.observe(root, notes, k))
+    f(&mut c)
+}
+
+pub(super) fn observe(kb: &Kb, notes: Vec<Note>, k: Knowledge) -> Result<Arc<Memory>> {
+    let root = kb.root.canonicalize()?;
+    Ok(with_cache(|c| c.observe(root, notes, k)))
+}
+
+pub(super) fn verified_digest(snapshot: &Arc<Memory>) -> Option<Vec<u8>> {
+    with_cache(|c| c.verified_digest(snapshot))
+}
+
+pub(super) fn remember_digest(snapshot: &Arc<Memory>, digest: Vec<u8>) {
+    with_cache(|c| c.remember_digest(snapshot, digest));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn digest_is_snapshot_bound() {
+        use std::sync::Arc;
+        let a = Arc::new(1);
+        let b = Arc::new(1);
+        let key = Arc::downgrade(&a);
+        assert_eq!(cached_digest(&key, &a, &[7]), Some(vec![7]));
+        assert_eq!(cached_digest(&key, &b, &[7]), None);
+        drop(a);
+        assert_eq!(cached_digest(&key, &b, &[7]), None);
+    }
+
     #[test]
     fn snapshot_reuse() {
         let mut c = Cache::default();

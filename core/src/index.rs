@@ -163,11 +163,45 @@ pub(crate) enum NeedsRefresh {
 impl Index {
     /// Pin the verified snapshot until this reader drops. Keep it local to retrieval.
     pub fn checked(kb: &Kb, k: &Knowledge, notes: &[Note]) -> Result<Self> {
+        Ok(Self::checked_open(kb, k, notes, None)?.0)
+    }
+
+    /// Use a digest remembered for this exact snapshot Arc after a fresh observation.
+    /// A mismatch falls back to hashing the supplied knowledge and notes.
+    pub(crate) fn checked_snapshot(
+        kb: &Kb,
+        snapshot: &std::sync::Arc<crate::memory::Memory>,
+    ) -> Result<Self> {
+        let cached = crate::memory::verified_digest(snapshot);
+        let used_cache = cached.is_some();
+        match Self::checked_open(kb, &snapshot.k, &snapshot.notes, cached) {
+            Ok((idx, digest)) => {
+                crate::memory::remember_digest(snapshot, digest);
+                Ok(idx)
+            }
+            Err(error) if used_cache && error.is::<NeedsRefresh>() => {
+                let (idx, digest) = Self::checked_open(kb, &snapshot.k, &snapshot.notes, None)?;
+                crate::memory::remember_digest(snapshot, digest);
+                Ok(idx)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn checked_open(
+        kb: &Kb,
+        k: &Knowledge,
+        notes: &[Note],
+        cached: Option<Vec<u8>>,
+    ) -> Result<(Self, Vec<u8>)> {
         use rusqlite::OptionalExtension;
         if !path(kb).try_exists()? {
             return Err(NeedsRefresh::Missing.into());
         }
-        let expected = refresh::source(k, notes)?;
+        let expected = match cached {
+            Some(digest) => digest,
+            None => refresh::source(k, notes)?,
+        };
         let idx = Self::open(kb)?;
         idx.conn.execute_batch("BEGIN DEFERRED")?;
         let version: i64 = match idx.conn.query_row("PRAGMA user_version", [], |r| r.get(0)) {
@@ -186,7 +220,7 @@ impl Index {
         if actual.as_ref() != Some(&expected) {
             return Err(NeedsRefresh::Stale.into());
         }
-        Ok(idx)
+        Ok((idx, expected))
     }
 
     pub fn open(kb: &Kb) -> Result<Index> {

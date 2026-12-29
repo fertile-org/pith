@@ -585,6 +585,51 @@ impl<'a> Events<'a> {
     }
 }
 
+/// Per-thread retrieve stage times. Off unless `begin_retrieve_stages` ran.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RetrieveStages {
+    pub query_us: u128,
+    pub scope_us: u128,
+    pub bundle_us: u128,
+}
+
+thread_local! {
+    static RETRIEVE_STAGES: std::cell::RefCell<Option<RetrieveStages>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[doc(hidden)]
+pub fn begin_retrieve_stages() {
+    RETRIEVE_STAGES.with(|slot| *slot.borrow_mut() = Some(RetrieveStages::default()));
+}
+
+#[doc(hidden)]
+pub fn take_retrieve_stages() -> Option<RetrieveStages> {
+    RETRIEVE_STAGES.with(|slot| slot.borrow_mut().take())
+}
+
+fn retrieve_timing() -> bool {
+    RETRIEVE_STAGES.with(|slot| slot.borrow().is_some())
+}
+
+fn add_retrieve_stage(query: bool, scope: bool, bundle: bool, started: std::time::Instant) {
+    let us = started.elapsed().as_micros();
+    RETRIEVE_STAGES.with(|slot| {
+        if let Some(stages) = slot.borrow_mut().as_mut() {
+            if query {
+                stages.query_us += us;
+            }
+            if scope {
+                stages.scope_us += us;
+            }
+            if bundle {
+                stages.bundle_us += us;
+            }
+        }
+    });
+}
+
 /// Retrieve the bundle; any index failure is an error, never an empty bundle.
 pub fn try_retrieve(
     idx: &Index,
@@ -672,7 +717,13 @@ fn try_retrieve_inner(
             }
             let mut seen = HashSet::new();
             for t in &terms {
-                for hit in idx.search(t, SEARCH_LIMIT)? {
+                let search_started = retrieve_timing().then(std::time::Instant::now);
+                let hits = idx.search(t, SEARCH_LIMIT)?;
+                if let Some(started) = search_started {
+                    add_retrieve_stage(true, false, false, started);
+                }
+                let scope_started = retrieve_timing().then(std::time::Instant::now);
+                for hit in hits {
                     if !seen.insert(hit.id.clone()) {
                         continue;
                     }
@@ -700,11 +751,15 @@ fn try_retrieve_inner(
                         ));
                     }
                 }
+                if let Some(started) = scope_started {
+                    add_retrieve_stage(false, true, false, started);
+                }
             }
         }
     }
 
     // Unfiled notes that mention a planned name or term.
+    let scope_started = retrieve_timing().then(std::time::Instant::now);
     let mut needles: Vec<String> = plan.entities.iter().chain(plan.terms.iter()).map(|s| fold(s)).collect();
     needles.extend(ents.iter().filter_map(|e| reg.get(e)).map(|e| fold(&e.name)));
     needles.retain(|n| !n.is_empty());
@@ -724,7 +779,11 @@ fn try_retrieve_inner(
             });
         }
     }
+    if let Some(started) = scope_started {
+        add_retrieve_stage(false, true, false, started);
+    }
 
+    let bundle_started = retrieve_timing().then(std::time::Instant::now);
     let mut entries: Vec<Entry> = raw
         .into_iter()
         .chain(tail.into_iter().map(|i| (i, None)))
@@ -737,7 +796,11 @@ fn try_retrieve_inner(
     };
     let budget_chars = budget_tokens.saturating_mul(3);
     if size(&build(&entries, None)) <= budget_chars {
-        return Ok(build(&entries, None));
+        let bundle = build(&entries, None);
+        if let Some(started) = bundle_started {
+            add_retrieve_stage(false, false, true, started);
+        }
+        return Ok(bundle);
     }
 
     // Over budget: keep only the latest fact per (entity, type) ...
@@ -768,7 +831,11 @@ fn try_retrieve_inner(
         let total = size(&bundle);
         if total <= budget_chars || entries.is_empty() {
             entries.sort_by_key(|e| e.pos);
-            return Ok(build(&entries, truncation_note(folded, dropped)));
+            let bundle = build(&entries, truncation_note(folded, dropped));
+            if let Some(started) = bundle_started {
+                add_retrieve_stage(false, false, true, started);
+            }
+            return Ok(bundle);
         }
         let avg = (total / entries.len()).max(1);
         let k = ((total - budget_chars) / (2 * avg)).clamp(1, entries.len());

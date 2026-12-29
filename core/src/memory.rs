@@ -20,6 +20,14 @@ use std::{
 
 mod cache;
 
+pub(crate) fn verified_digest(snapshot: &Arc<Memory>) -> Option<Vec<u8>> {
+    cache::verified_digest(snapshot)
+}
+
+pub(crate) fn remember_digest(snapshot: &Arc<Memory>, digest: Vec<u8>) {
+    cache::remember_digest(snapshot, digest)
+}
+
 #[derive(Clone)]
 pub struct Memory {
     pub notes: Vec<Note>,
@@ -35,7 +43,7 @@ pub fn consistent(kb: &Kb) -> Result<(Arc<Memory>, Index)> {
 
     crate::knowledge_format::check(&kb.root)?;
     let m = Memory::shared(kb)?;
-    match Index::checked(kb, &m.k, &m.notes) {
+    match Index::checked_snapshot(kb, &m) {
         Ok(idx) => return Ok((m, idx)),
         Err(e) if e.is::<crate::index::NeedsRefresh>() => {}
         Err(e) => return Err(e),
@@ -60,7 +68,7 @@ pub fn consistent(kb: &Kb) -> Result<(Arc<Memory>, Index)> {
     // A writer may have published newer records before we acquired the lease.
     let current = Memory::shared(kb)?;
     let idx = crate::index::refresh_locked(kb, &current.k, &current.notes, &current.st)
-        .and_then(|_| Index::checked(kb, &current.k, &current.notes))
+        .and_then(|_| Index::checked_snapshot(kb, &current))
         .context("cannot refresh memory, inspect the error and run pith rebuild if damaged")?;
     // A concurrent fork can briefly keep a duplicate descriptor alive after close.
     // Release explicitly before the caller can start inference.
@@ -77,6 +85,32 @@ impl Memory {
 
     pub(crate) fn observe(kb: &Kb, notes: Vec<Note>, k: Knowledge) -> Result<Arc<Self>> {
         cache::observe(kb, notes, k)
+    }
+
+    /// Time the shared load path: inbox read, `load_with_notes`, snapshot build, then compare.
+    /// Snapshot build times `from_parts`, the constructor used on a cache miss.
+    #[doc(hidden)]
+    pub fn shared_load_stages(kb: &Kb) -> Result<(Arc<Self>, u128, u128, u128, u128)> {
+        let start = std::time::Instant::now();
+        let notes = inbox::read_all(kb)?;
+        let inbox_us = start.elapsed().as_micros();
+        let start = std::time::Instant::now();
+        let knowledge = store::load_with_notes(kb, &notes)?;
+        let store_us = start.elapsed().as_micros();
+        let start = std::time::Instant::now();
+        let _built = Self::from_parts(notes.clone(), knowledge.clone());
+        let snapshot_build_us = start.elapsed().as_micros();
+        let _cached = Self::observe(kb, notes.clone(), knowledge.clone())?;
+        let start = std::time::Instant::now();
+        let snapshot = Self::observe(kb, notes, knowledge)?;
+        let snapshot_compare_us = start.elapsed().as_micros();
+        Ok((
+            snapshot,
+            inbox_us,
+            store_us,
+            snapshot_build_us,
+            snapshot_compare_us,
+        ))
     }
 
     pub fn load(kb: &Kb) -> Result<Self> {
