@@ -1509,6 +1509,38 @@ fn competing_item_facts(left: &Fact, right: &Fact) -> bool {
     }
 }
 
+/// Confirmed structured facts for an external grant, filtered before pagination.
+pub(crate) fn granted_facts<'a>(
+    memory: &'a Memory,
+    fact_type: &str,
+    grants: &BTreeSet<String>,
+) -> Vec<&'a Fact> {
+    crate::external::redact::visible_facts(memory, fact_type, grants)
+}
+
+/// Page a grant-filtered fact list. Hidden rows never affect the count.
+pub(crate) fn page_granted_facts<'a>(
+    facts: &'a [&'a Fact],
+    offset: usize,
+    limit: usize,
+) -> (&'a [&'a Fact], bool) {
+    if offset >= facts.len() {
+        return (&[], false);
+    }
+    let end = offset.saturating_add(limit).min(facts.len());
+    (&facts[offset..end], end < facts.len())
+}
+
+/// Resolve a confirmed in-scope entity for an external read.
+pub(crate) fn granted_entity(
+    memory: &Memory,
+    token: &str,
+    grants: &BTreeSet<String>,
+    handles: &std::collections::BTreeMap<String, String>,
+) -> Option<EntityId> {
+    crate::external::redact::resolve_entity(memory, token, grants, handles)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

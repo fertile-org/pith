@@ -1431,6 +1431,230 @@ fn independent_support(memory: &Memory, state: &State) -> HashMap<String, usize>
         .collect()
 }
 
+/// Projects that support a note. Mixed or unscoped notes yield every source,
+/// including an empty marker when a filed fact has no project.
+pub(crate) fn note_source_projects(memory: &Memory, note_id: &str) -> Vec<String> {
+    let mut projects = BTreeSet::new();
+    let mut filed = false;
+    let mut unscoped = false;
+    for fact in memory
+        .st
+        .facts
+        .values()
+        .filter(|fact| fact.note.as_str() == note_id)
+    {
+        filed = true;
+        match fact_project(memory, fact) {
+            Some(project) => {
+                projects.insert(project);
+            }
+            None => unscoped = true,
+        }
+    }
+    if !filed {
+        return Vec::new();
+    }
+    if unscoped {
+        projects.insert(String::new());
+    }
+    projects.into_iter().collect()
+}
+
+/// Every project that supports a fact, including the other projects on its note.
+pub(crate) fn fact_source_projects(memory: &Memory, fact: &Fact) -> Vec<String> {
+    let mut projects: BTreeSet<String> = note_source_projects(memory, fact.note.as_str())
+        .into_iter()
+        .collect();
+    if let Some(project) = fact_project(memory, fact) {
+        projects.insert(project);
+    } else {
+        projects.insert(String::new());
+    }
+    if projects.iter().any(|project| project.is_empty()) {
+        return Vec::new();
+    }
+    projects.into_iter().collect()
+}
+
+/// Every project that supports an entity through current state and facts.
+pub(crate) fn entity_source_projects(memory: &Memory, id: &EntityId) -> Vec<String> {
+    let Some(entity) = memory.reg.get(id) else {
+        return Vec::new();
+    };
+    if entity.kind == EntityKind::Project {
+        return vec![entity.id.to_string()];
+    }
+    let mut projects = BTreeSet::new();
+    if let Some(project) = memory
+        .st
+        .items
+        .get(&entity.id)
+        .and_then(|state| state.project.as_ref())
+    {
+        projects.insert(project.to_string());
+    }
+    let mut saw_fact = false;
+    for fact in memory.st.facts.values() {
+        if !fact_involves_entity(memory, fact, &entity.id) {
+            continue;
+        }
+        saw_fact = true;
+        let sources = fact_source_projects(memory, fact);
+        if sources.is_empty() {
+            return Vec::new();
+        }
+        projects.extend(sources);
+    }
+    if projects.is_empty() || (!saw_fact && entity.kind != EntityKind::Project) {
+        return Vec::new();
+    }
+    projects.into_iter().collect()
+}
+
+/// Source projects for a retrieval candidate, used before ranking.
+pub(crate) fn candidate_source_projects(
+    memory: &Memory,
+    candidate_id: &str,
+    canonical_id: &str,
+    source_ids: &[String],
+    project: Option<&str>,
+) -> Vec<String> {
+    let mut projects = BTreeSet::new();
+    if let Some(project) = project {
+        projects.insert(project.to_string());
+    }
+    if let Some(note_id) = candidate_id
+        .strip_prefix("note:")
+        .or_else(|| canonical_id.starts_with("n_").then_some(canonical_id))
+    {
+        let sources = note_source_projects(memory, note_id);
+        if sources.is_empty() {
+            return Vec::new();
+        }
+        projects.extend(sources);
+    }
+    if canonical_id.starts_with("item/")
+        || canonical_id.starts_with("project/")
+        || canonical_id.starts_with("person/")
+    {
+        let sources = entity_source_projects(memory, &EntityId::new(canonical_id));
+        if !sources.is_empty() {
+            projects.extend(sources);
+        }
+    }
+    for source in source_ids {
+        if source.starts_with("n_") {
+            let sources = note_source_projects(memory, source);
+            if sources.is_empty() {
+                return Vec::new();
+            }
+            projects.extend(sources);
+        } else if let Some(fact) = memory
+            .st
+            .facts
+            .values()
+            .find(|fact| fact.id.as_str() == source)
+        {
+            let sources = fact_source_projects(memory, fact);
+            if sources.is_empty() {
+                return Vec::new();
+            }
+            projects.extend(sources);
+        }
+    }
+    if projects.iter().any(|project| project.is_empty()) {
+        return Vec::new();
+    }
+    projects.into_iter().collect()
+}
+
+/// Drop mixed, unscoped, unconfirmed, and summary candidates before ranking.
+fn retain_granted_before_ranking(
+    memory: &Memory,
+    candidates: &mut Vec<Candidate>,
+    permitted: impl Fn(&[String]) -> bool,
+) {
+    candidates.retain(|candidate| {
+        if !candidate.confirmed {
+            return false;
+        }
+        if crate::summaries::is_summary_id(&candidate.id)
+            || candidate
+                .source_ids
+                .iter()
+                .any(|id| crate::summaries::is_summary_id(id))
+        {
+            return false;
+        }
+        let sources = candidate_source_projects(
+            memory,
+            &candidate.id,
+            &candidate.canonical_id,
+            &candidate.source_ids,
+            candidate.project.as_deref(),
+        );
+        permitted(&sources)
+    });
+}
+
+/// Rank only after grant filtering. Used by the external evidence boundary.
+fn rank_granted_candidates(
+    memory: &Memory,
+    mut candidates: Vec<Candidate>,
+    permitted: impl Fn(&[String]) -> bool,
+) -> Vec<Candidate> {
+    retain_granted_before_ranking(memory, &mut candidates, permitted);
+    candidates.sort_by(|a, b| a.canonical_id.cmp(&b.canonical_id));
+    candidates
+}
+
+/// Confirmed in-scope entity IDs, filtered before ranking.
+pub(crate) fn granted_entity_ids(
+    memory: &Memory,
+    permitted: impl Fn(&[String]) -> bool,
+) -> Vec<String> {
+    let mut candidates = Vec::new();
+    for entity in memory.reg.all() {
+        if !matches!(entity.kind, EntityKind::Item | EntityKind::Project) {
+            continue;
+        }
+        let sources = entity_source_projects(memory, &entity.id);
+        candidates.push(Candidate {
+            id: entity.id.to_string(),
+            canonical_id: entity.id.to_string(),
+            source_ids: sources.clone(),
+            excerpt: String::new(),
+            effective: None,
+            recorded_at: String::new(),
+            confirmed: entity.confirmed,
+            reasons: BTreeSet::new(),
+            project: sources.first().cloned(),
+            bucket: Bucket::Excerpt,
+            pinned: false,
+            scope_match: true,
+            confirmed_rel: false,
+            independent_support: 1,
+            date_key: String::new(),
+        });
+    }
+    rank_granted_candidates(memory, candidates, permitted)
+        .into_iter()
+        .map(|candidate| candidate.canonical_id)
+        .collect()
+}
+
+fn fact_involves_entity(memory: &Memory, fact: &Fact, entity: &EntityId) -> bool {
+    let canon = memory.reg.canon(entity);
+    fact.speaker
+        .as_ref()
+        .is_some_and(|speaker| memory.reg.canon(speaker) == canon)
+        || fact
+            .body
+            .entities()
+            .iter()
+            .any(|id| memory.reg.canon(id) == canon)
+}
+
 trait CanonId {
     fn canon_id(&self, id: &EntityId) -> EntityId;
 }

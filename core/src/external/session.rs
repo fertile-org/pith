@@ -4,10 +4,16 @@
 //! pairing launch, never from a display name. Sessions stay in memory, last at
 //! most 15 minutes, and die on revoke, expiry, KB change, lock, or shutdown.
 
+use crate::external::redact::{
+    entity_payload, fact_payload, parse_read, QueryCursor, ReadCall, ReadError,
+};
+use crate::investigation::tools::{granted_entity, granted_facts, page_granted_facts};
 use crate::kb::Kb;
+use crate::memory::{snapshot_revision, Memory};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -182,6 +188,10 @@ pub struct Runtime {
     owner_open: bool,
     locked: bool,
     feature_enabled: bool,
+    handles: BTreeMap<String, String>,
+    opaque: BTreeMap<String, String>,
+    cursors: BTreeMap<String, QueryCursor>,
+    next_opaque: u64,
 }
 
 impl Runtime {
@@ -203,6 +213,10 @@ impl Runtime {
             owner_open: false,
             locked: false,
             feature_enabled: feature_compiled(),
+            handles: BTreeMap::new(),
+            opaque: BTreeMap::new(),
+            cursors: BTreeMap::new(),
+            next_opaque: 1,
         };
         runtime.load_grant()?;
         Ok(runtime)
@@ -434,6 +448,142 @@ impl Runtime {
         self.session = None;
         self.purge_pending();
         self.drop_pairing();
+        self.clear_handles();
+    }
+
+    /// Grant-filtered structured read. Unavailable and denied share one error.
+    pub fn read(
+        &mut self,
+        client: &ClientIdentity,
+        kb: &Kb,
+        request: &Value,
+        now: i64,
+    ) -> Result<Value, ReadError> {
+        let kb_id = kb_identity(kb);
+        let op = request
+            .get("op")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let handle = self
+            .begin_query(client, &kb_id, &op, now)
+            .map_err(|_| ReadError::denied())?;
+        let outcome = self.read_authorized(kb, request);
+        if self.finish_query(handle, now).is_err() {
+            return Err(ReadError::denied());
+        }
+        outcome
+    }
+
+    fn read_authorized(&mut self, kb: &Kb, request: &Value) -> Result<Value, ReadError> {
+        let Some(session) = self.session.clone() else {
+            return Err(ReadError::denied());
+        };
+        if kb_identity(kb) != session.kb {
+            return Err(ReadError::denied());
+        }
+        let memory = Memory::load(kb).map_err(|_| ReadError::denied())?;
+        if snapshot_revision(&memory) != session.revision {
+            return Err(ReadError::denied());
+        }
+        let call = parse_read(request)?;
+        if !session.operations.contains(call.op()) {
+            return Err(ReadError::denied());
+        }
+        match call {
+            ReadCall::GetEntity { entity } => {
+                let Some(found) =
+                    granted_entity(&memory, &entity, &session.projects, &self.handles)
+                else {
+                    return Err(ReadError::denied());
+                };
+                let token = self.issue_handle(found.as_str());
+                Ok(entity_payload(&memory, &found, &session.fields, &token))
+            }
+            ReadCall::QueryFacts {
+                fact_type,
+                limit,
+                cursor,
+            } => {
+                let offset = self.cursor_offset(
+                    cursor.as_deref(),
+                    &fact_type,
+                    &session.revision,
+                    &session.projects,
+                )?;
+                let facts = granted_facts(&memory, &fact_type, &session.projects);
+                let (page, more) = page_granted_facts(&facts, offset, limit);
+                let mut rows = Vec::new();
+                for fact in page {
+                    let token = self.issue_handle(fact.id.as_str());
+                    rows.push(fact_payload(&memory, fact, &session.fields, &token));
+                }
+                let next = if more {
+                    Some(self.issue_cursor(QueryCursor {
+                        epoch: session.epoch,
+                        revision: session.revision.clone(),
+                        fact_type,
+                        offset: offset.saturating_add(page.len()),
+                        projects: session.projects.clone(),
+                    }))
+                } else {
+                    None
+                };
+                Ok(json!({
+                    "op": "query_facts",
+                    "facts": rows,
+                    "cursor": next,
+                }))
+            }
+        }
+    }
+
+    fn cursor_offset(
+        &self,
+        cursor: Option<&str>,
+        fact_type: &str,
+        revision: &str,
+        projects: &BTreeSet<String>,
+    ) -> Result<usize, ReadError> {
+        let Some(cursor) = cursor else {
+            return Ok(0);
+        };
+        let Some(state) = self.cursors.get(cursor) else {
+            return Err(ReadError::denied());
+        };
+        if state.epoch != self.epoch
+            || state.revision != revision
+            || state.fact_type != fact_type
+            || &state.projects != projects
+        {
+            return Err(ReadError::denied());
+        }
+        Ok(state.offset)
+    }
+
+    fn issue_handle(&mut self, real: &str) -> String {
+        if let Some(existing) = self.opaque.get(real) {
+            return existing.clone();
+        }
+        let token = format!("h{}", self.next_opaque);
+        self.next_opaque = self.next_opaque.saturating_add(1);
+        self.opaque.insert(real.to_string(), token.clone());
+        self.handles.insert(token.clone(), real.to_string());
+        token
+    }
+
+    fn issue_cursor(&mut self, cursor: QueryCursor) -> String {
+        let token = format!("c{}", self.next_opaque);
+        self.next_opaque = self.next_opaque.saturating_add(1);
+        self.cursors.insert(token.clone(), cursor);
+        token
+    }
+
+    fn clear_handles(&mut self) {
+        self.handles.clear();
+        self.opaque.clear();
+        self.cursors.clear();
+        self.next_opaque = 1;
     }
 
     pub fn lock(&mut self) {
@@ -483,6 +633,7 @@ impl Runtime {
         };
         let view = session.view();
         self.session = Some(session);
+        self.clear_handles();
         Ok(view)
     }
 
