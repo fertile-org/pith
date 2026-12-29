@@ -822,6 +822,7 @@ fn rebuild_locked(kb: &Kb) -> Result<()> {
     views::write_all_from(kb, &st, &reg, &notes, &k)?;
     index::rebuild(kb, &k, &notes, &st)?;
     let _ = crate::jobs::reconcile(kb);
+    let _ = crate::jobs::complete_state(kb);
     Ok(())
 }
 
@@ -837,6 +838,7 @@ pub(crate) fn after_write_locked(kb: &Kb, message: &str) -> Result<CommitOutcome
     index::refresh_locked(kb, &m.k, &m.notes, &m.st)?;
     let commit = write_views_and_commit(kb, &m, message)?;
     let _ = crate::jobs::reconcile(kb);
+    let _ = crate::jobs::complete_state(kb);
     Ok(commit)
 }
 
@@ -847,6 +849,7 @@ fn after_filing_locked(kb: &Kb, before: &crate::memory::Memory, message: &str) -
     }
     let commit = write_views_and_commit(kb, &m, message)?;
     let _ = crate::jobs::reconcile(kb);
+    let _ = crate::jobs::complete_state(kb);
     Ok(commit)
 }
 

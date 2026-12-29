@@ -490,6 +490,59 @@ export function semanticRemove(): Promise<SemanticStatus> {
   return invoke("semantic_remove");
 }
 
+export type SummaryControl = {
+  enabled: boolean;
+  paused: boolean;
+  generation: boolean;
+  pending: number;
+};
+
+export type SummarySentence = {
+  role: string;
+  text: string;
+  cites: string[];
+  notes: string[];
+  uncertain: boolean;
+};
+
+export type InspectSummary = {
+  id: string;
+  scope: string;
+  project: string | null;
+  window: [string, string];
+  updated_at: string;
+  uncertainty: boolean;
+  sentences: SummarySentence[];
+};
+
+export function summariesStatus(): Promise<SummaryControl> {
+  return invoke("summaries_status");
+}
+export function summariesEnable(): Promise<SummaryControl> {
+  return invoke("summaries_enable");
+}
+export function summariesDisable(): Promise<SummaryControl> {
+  return invoke("summaries_disable");
+}
+export function summariesPause(): Promise<SummaryControl> {
+  return invoke("summaries_pause");
+}
+export function summariesResume(): Promise<SummaryControl> {
+  return invoke("summaries_resume");
+}
+export function summariesRebuild(): Promise<SummaryControl> {
+  return invoke("summaries_rebuild");
+}
+export function summariesClearCache(): Promise<SummaryControl> {
+  return invoke("summaries_clear_cache");
+}
+export function summariesList(): Promise<InspectSummary[]> {
+  return invoke("summaries_list");
+}
+export function summariesRegenerate(scope: string, from: string, to: string): Promise<InspectSummary[]> {
+  return invoke("summaries_regenerate", { scope, from, to });
+}
+
 export type WorkMerge = { primary: string; secondary: string; batch: string };
 
 export type EditTarget = {

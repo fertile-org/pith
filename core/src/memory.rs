@@ -280,7 +280,13 @@ impl Memory {
                 budget,
             ),
         )?;
-        Ok(merge_search_evidence(bundle, &page, self, budget, project.as_deref()))
+        let bundle = merge_search_evidence(bundle, &page, self, budget, project.as_deref());
+        Ok(match kb {
+            Some(kb) if plan.known_at.is_none() => {
+                crate::summaries::attach_ask_bundle(kb, self, bundle, budget, project.as_deref())
+            }
+            _ => bundle,
+        })
     }
 }
 

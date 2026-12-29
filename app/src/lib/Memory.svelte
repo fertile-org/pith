@@ -2,8 +2,8 @@
   import { onDestroy, tick } from "svelte";
   import {
     memoryDecide, memoryEdit, memoryIdentityPreview, memoryList, memoryMerge, memoryPreview,
-    memoryRegistryDecide, memoryRegistryPreview, undoBatch,
-    type AssertionBody, type DecisionPreview, type IdentityImpact, type MemoryEntry, type MemoryFilter, type MemoryList,
+    memoryRegistryDecide, memoryRegistryPreview, summariesList, summariesRegenerate, undoBatch,
+    type AssertionBody, type DecisionPreview, type IdentityImpact, type InspectSummary, type MemoryEntry, type MemoryFilter, type MemoryList,
     type RegistryAction, type RegistryPreview,
   } from "./commands";
   import { errorMessage, identityChanges, needsRefresh } from "./memory";
@@ -21,6 +21,7 @@
     | { kind: "undo"; batch: string; label: string };
 
   let result = $state<MemoryList | null>(null);
+  let summaries = $state<InspectSummary[]>([]);
   let project = $state("");
   let kind = $state("");
   let confirmed = $state("");
@@ -76,12 +77,24 @@
     };
   }
 
+  function summariesForProject(rows: InspectSummary[], selected: string) {
+    if (!selected) return rows;
+    return rows.filter(summary => summary.project === selected || (!summary.project && summary.scope === selected));
+  }
+
   async function load(query: MemoryFilter) {
     const version = ++request;
     try {
       const next = await memoryList(query);
+      let nextSummaries: InspectSummary[] = [];
+      try {
+        nextSummaries = summariesForProject(await summariesList(), query.project ?? "");
+      } catch {
+        nextSummaries = [];
+      }
       if (version === request) {
         result = next;
+        summaries = nextSummaries;
         error = "";
       }
     } catch (err) {
@@ -105,6 +118,22 @@
     if (!dialog?.isConnected) return;
     dialog.showModal();
     heading.focus();
+  }
+
+  async function regenerateSummary(summary: InspectSummary) {
+    if (busy) return;
+    busy = true;
+    error = "";
+    try {
+      summaries = summariesForProject(
+        await summariesRegenerate(summary.scope, summary.window[0], summary.window[1]),
+        project,
+      );
+    } catch (err) {
+      error = errorMessage(err);
+    } finally {
+      busy = false;
+    }
   }
 
   async function inspect(entry: MemoryEntry, action: Action) {
@@ -215,6 +244,25 @@
   <p class="muted">Inspect what Pith has learned. Forgetting, excluding, editing and undoing change what Pith uses;
     they do not delete source notes or remove anything from Git history.</p>
   {#if notice}<p class="muted" role="status">{notice}</p>{/if}
+  {#if summaries.length}
+    <section class="card" aria-label="Current summaries">
+      <h2>Current summaries</h2>
+      <p class="muted">These accounts cite original notes. They disappear when their support changes.</p>
+      {#each summaries as summary (summary.id)}
+        <article class="belief">
+          <p class="muted"><strong>Updated:</strong> {Date.parse(summary.updated_at) === 0 ? "Unknown" : new Date(summary.updated_at).toLocaleString()}</p>
+          <p class="muted"><strong>Uncertainty:</strong> {summary.uncertainty ? "Some sentences are inferred or disputed" : "Observed and planned evidence only"}</p>
+          {#each summary.sentences as sentence}
+            <p>{sentence.text}{#if sentence.uncertain} <span class="muted">(uncertain)</span>{/if}</p>
+            {#each sentence.notes as note}
+              <a href={"#library?note=" + encodeURIComponent(note)}>Source note</a>
+            {/each}
+          {/each}
+          <button class="btn btn-sm" type="button" disabled={busy} onclick={() => void regenerateSummary(summary)}>Regenerate</button>
+        </article>
+      {/each}
+    </section>
+  {/if}
   {#if saved}
     <div class="card row">
       <span role="status">Saved: {saved.label}</span>

@@ -86,6 +86,7 @@ enum Bucket {
     Edge,
     History,
     Excerpt,
+    Summary,
 }
 
 #[derive(Clone, Debug)]
@@ -229,6 +230,10 @@ pub(crate) fn search(
     apply_ranked_list(memory, state, &semantic, "semantic", false, &mut candidates);
     expand_graph(memory, state, request, &mut candidates);
     preserve_contradictions(memory, state, &mut candidates);
+    let summaries_on = kb.is_some_and(crate::summaries::enabled);
+    if summaries_on {
+        add_summary_hints(kb, memory, request, &query, &mut candidates);
+    }
 
     let mut ranked: Vec<Candidate> = candidates
         .into_values()
@@ -237,11 +242,17 @@ pub(crate) fn search(
         .filter(|candidate| timely(candidate, request))
         .filter(|candidate| revalidate(memory, state, candidate))
         .filter(|candidate| {
-            !crate::summaries::is_summary_id(&candidate.id)
-                && candidate
-                    .source_ids
-                    .iter()
-                    .all(|id| !crate::summaries::is_summary_id(id))
+            if crate::summaries::is_summary_id(&candidate.id) {
+                return summaries_on
+                    && candidate
+                        .source_ids
+                        .iter()
+                        .all(|id| !crate::summaries::is_summary_id(id));
+            }
+            candidate
+                .source_ids
+                .iter()
+                .all(|id| !crate::summaries::is_summary_id(id))
         })
         .collect();
 
@@ -310,7 +321,85 @@ pub(crate) fn search(
         request,
         source_revision,
         kb.is_some() && semantic.is_empty(),
+        summaries_on,
     )
+}
+
+fn add_summary_hints(
+    kb: Option<&Kb>,
+    memory: &Memory,
+    request: &SearchRequest,
+    query: &str,
+    out: &mut BTreeMap<String, Candidate>,
+) {
+    let Some(kb) = kb else { return };
+    let Ok(hints) = crate::summaries::current_hints(kb, request.project.as_deref()) else {
+        return;
+    };
+    for (index, hint) in hints.into_iter().enumerate() {
+        if hint
+            .cites
+            .iter()
+            .any(|id| crate::summaries::is_summary_id(id))
+        {
+            continue;
+        }
+        let project = hint
+            .project
+            .clone()
+            .or_else(|| crate::summaries::scope_project(memory, &hint.scope));
+        if let Some(wanted) = request.project.as_deref() {
+            if project.as_deref() != Some(wanted) {
+                continue;
+            }
+        }
+        let hay = fold(&hint.text);
+        let cite_hit = hint
+            .cites
+            .iter()
+            .any(|cite| request.anchors.iter().any(|anchor| anchor == cite))
+            || hint
+                .notes
+                .iter()
+                .any(|note| request.anchors.iter().any(|anchor| anchor == note));
+        if !query.is_empty() && !hay.contains(query) && overlap_score(query, &hay) == 0 && !cite_hit
+        {
+            let terms: Vec<&str> = query
+                .split_whitespace()
+                .filter(|term| term.len() > 2)
+                .collect();
+            if !terms.iter().any(|term| hay.contains(term)) {
+                continue;
+            }
+        }
+        let source_ids = if hint.notes.is_empty() {
+            hint.cites.clone()
+        } else {
+            hint.notes.clone()
+        };
+        let candidate = Candidate {
+            id: hint.id.clone(),
+            canonical_id: hint.id.clone(),
+            source_ids,
+            excerpt: hint.text,
+            effective: None,
+            recorded_at: String::new(),
+            confirmed: false,
+            reasons: BTreeSet::from([
+                format!("summary:{}", index + 1),
+                format!("deps:{}", hint.cites.join(",")),
+                format!("rev:{}", hint.revision),
+            ]),
+            project,
+            bucket: Bucket::Summary,
+            pinned: false,
+            scope_match: true,
+            confirmed_rel: false,
+            independent_support: hint.cites.len(),
+            date_key: String::new(),
+        };
+        merge(out, candidate, "summary", index + 1, true);
+    }
 }
 
 fn rank_of(candidate: &Candidate, prefix: &str) -> Option<usize> {
@@ -821,18 +910,30 @@ fn pack(
     request: &SearchRequest,
     source_revision: String,
     lexical_fallback: bool,
+    summaries_on: bool,
 ) -> Result<SearchPage> {
     let total = request.remaining_tokens.min(DEFAULT_TOKENS);
-    let mut remaining = BTreeMap::from([
-        (Bucket::Entity, ENTITY_BUDGET.min(total)),
-        (Bucket::State, STATE_BUDGET.min(total)),
-        (Bucket::Edge, EDGE_BUDGET.min(total)),
-        (Bucket::History, HISTORY_BUDGET.min(total)),
-        (
-            Bucket::Excerpt,
-            EXCERPT_BUDGET.min(total) + SUMMARY_BUDGET.min(total),
-        ),
-    ]);
+    let mut remaining = if summaries_on {
+        BTreeMap::from([
+            (Bucket::Entity, ENTITY_BUDGET.min(total)),
+            (Bucket::State, STATE_BUDGET.min(total)),
+            (Bucket::Edge, EDGE_BUDGET.min(total)),
+            (Bucket::History, HISTORY_BUDGET.min(total)),
+            (Bucket::Excerpt, EXCERPT_BUDGET.min(total)),
+            (Bucket::Summary, SUMMARY_BUDGET.min(total)),
+        ])
+    } else {
+        BTreeMap::from([
+            (Bucket::Entity, ENTITY_BUDGET.min(total)),
+            (Bucket::State, STATE_BUDGET.min(total)),
+            (Bucket::Edge, EDGE_BUDGET.min(total)),
+            (Bucket::History, HISTORY_BUDGET.min(total)),
+            (
+                Bucket::Excerpt,
+                EXCERPT_BUDGET.min(total) + SUMMARY_BUDGET.min(total),
+            ),
+        ])
+    };
     let allocated: usize = remaining.values().sum();
     if allocated > total {
         let scale = |value: usize| value.saturating_mul(total) / allocated.max(1);

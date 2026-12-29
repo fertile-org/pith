@@ -604,6 +604,11 @@ async fn opened(state: &AppState, app: &AppHandle, kb: Kb) -> Result<KbInfo, Str
     block(move || save_kb_path(&root)).await?;
     {
         let mut guard = state.inner.lock().map_err(|_| "state lock poisoned".to_string())?;
+        if let Some(previous) = guard.kb.as_ref() {
+            if previous.root != kb.root {
+                let _ = pith_core::jobs::close(previous);
+            }
+        }
         guard.kb = Some(kb.clone());
     }
     let inner = Arc::clone(&state.inner);
@@ -1265,6 +1270,70 @@ async fn semantic_remove() -> Result<pith_core::semantic::AssetStatus, String> {
 }
 
 #[tauri::command]
+async fn summaries_status(state: State<'_, AppState>) -> Result<pith_core::summaries::ControlStatus, String> {
+    let kb = open_kb(&state)?;
+    block(move || pith_core::summaries::status(&kb).map_err(|err| anyhow::anyhow!(err))).await
+}
+
+#[tauri::command]
+async fn summaries_enable(state: State<'_, AppState>) -> Result<pith_core::summaries::ControlStatus, String> {
+    let kb = open_kb(&state)?;
+    block(move || pith_core::summaries::enable(&kb).map_err(|err| anyhow::anyhow!(err))).await
+}
+
+#[tauri::command]
+async fn summaries_disable(state: State<'_, AppState>) -> Result<pith_core::summaries::ControlStatus, String> {
+    let kb = open_kb(&state)?;
+    block(move || pith_core::summaries::disable(&kb).map_err(|err| anyhow::anyhow!(err))).await
+}
+
+#[tauri::command]
+async fn summaries_pause(state: State<'_, AppState>) -> Result<pith_core::summaries::ControlStatus, String> {
+    let kb = open_kb(&state)?;
+    block(move || pith_core::summaries::pause(&kb).map_err(|err| anyhow::anyhow!(err))).await
+}
+
+#[tauri::command]
+async fn summaries_resume(state: State<'_, AppState>) -> Result<pith_core::summaries::ControlStatus, String> {
+    let kb = open_kb(&state)?;
+    block(move || pith_core::summaries::resume(&kb).map_err(|err| anyhow::anyhow!(err))).await
+}
+
+#[tauri::command]
+async fn summaries_rebuild(state: State<'_, AppState>) -> Result<pith_core::summaries::ControlStatus, String> {
+    let kb = open_kb(&state)?;
+    block(move || pith_core::summaries::rebuild_local(&kb).map_err(|err| anyhow::anyhow!(err))).await
+}
+
+#[tauri::command]
+async fn summaries_clear_cache(state: State<'_, AppState>) -> Result<pith_core::summaries::ControlStatus, String> {
+    let kb = open_kb(&state)?;
+    block(move || pith_core::summaries::clear_local_cache(&kb).map_err(|err| anyhow::anyhow!(err))).await
+}
+
+#[tauri::command]
+async fn summaries_list(state: State<'_, AppState>) -> Result<Vec<pith_core::summaries::InspectSummary>, String> {
+    let kb = open_kb(&state)?;
+    block(move || pith_core::summaries::inspect(&kb).map_err(|err| anyhow::anyhow!(err))).await
+}
+
+#[tauri::command]
+async fn summaries_regenerate(
+    state: State<'_, AppState>,
+    scope: String,
+    from: String,
+    to: String,
+) -> Result<Vec<pith_core::summaries::InspectSummary>, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        let parsed = pith_core::summaries::Scope::parse(&scope, [&from, &to])?;
+        let _ = pith_core::summaries::regenerate(&kb, &parsed)?;
+        pith_core::summaries::inspect(&kb)
+    })
+    .await
+}
+
+#[tauri::command]
 async fn capture_show(app: AppHandle) -> Result<(), String> {
     show_capture(&app);
     Ok(())
@@ -1368,6 +1437,15 @@ pub fn run() {
             semantic_defer,
             semantic_disable,
             semantic_remove,
+            summaries_status,
+            summaries_enable,
+            summaries_disable,
+            summaries_pause,
+            summaries_resume,
+            summaries_rebuild,
+            summaries_clear_cache,
+            summaries_list,
+            summaries_regenerate,
             capture_show,
             capture_hide,
         ])

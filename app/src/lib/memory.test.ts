@@ -78,13 +78,17 @@ function installBackend() {
   }
   let showInferred = false
   let showSupersession = false
+  let showSummaries = false
   let remembered = true
   const entities = {
     people: [], items: [{ id: "item/a_ui", name: "Voucher UI", kind: "item" }],
-    projects: [{ id: "project/topup", name: "Topup", kind: "project" }],
+    projects: [
+      { id: "project/topup", name: "Topup", kind: "project" },
+      { id: "project/gift", name: "Gift", kind: "project" },
+    ],
   }
   Object.assign(window, {
-    __memoryTest: { writes, attempts, filters, stale: () => { version++ }, infer: () => { showInferred = true }, supersede: () => { showSupersession = true } },
+    __memoryTest: { writes, attempts, filters, stale: () => { version++ }, infer: () => { showInferred = true }, supersede: () => { showSupersession = true }, summaries: () => { showSummaries = true } },
     __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
     __TAURI_INTERNALS__: {
       metadata: { currentWindow: { label: "main" } },
@@ -112,6 +116,43 @@ function installBackend() {
             version++
             emit()
             return { batch: "b_save" }
+          case "summaries_list":
+          case "summaries_regenerate":
+            return showSummaries ? [{
+              id: "summary:project/topup:2026-12-01:2026-12-31",
+              scope: "project/topup",
+              project: "project/topup",
+              window: ["2026-12-01", "2026-12-31"],
+              updated_at: "2026-12-22T10:00:00+07:00",
+              uncertainty: true,
+              sentences: [{
+                role: "observed",
+                text: "Topup voucher feature is blocked as of 2026-12-22.",
+                cites: ["f_1"],
+                notes: ["n_1"],
+                uncertain: false,
+              }, {
+                role: "inferred",
+                text: "Unconfirmed blocked remains open.",
+                cites: ["f_1"],
+                notes: ["n_1"],
+                uncertain: true,
+              }],
+            }, {
+              id: "summary:item/gift-voucher-ui:2026-12-01:2026-12-31",
+              scope: "item/gift-voucher-ui",
+              project: "project/gift",
+              window: ["2026-12-01", "2026-12-31"],
+              updated_at: "2026-12-12T10:00:00+07:00",
+              uncertainty: false,
+              sentences: [{
+                role: "observed",
+                text: "Voucher UI is done as of 2026-12-12.",
+                cites: ["f_history_002"],
+                notes: ["n_gift"],
+                uncertain: false,
+              }],
+            }] : []
           case "memory_list": {
             const filter = args.filter as unknown as { project?: string; kind?: string; search?: string; confirmed?: boolean }
             filters.push(args.filter as unknown as Record<string, string>)
@@ -400,5 +441,45 @@ describe.skipIf(!chrome)("owner workflow in Chromium", () => {
     await key("Escape")
     await waitFor(`!document.querySelector('dialog[open]')`)
     expect(await evaluate(`window.__memoryTest.writes.length`)).toBe(writeCount)
+  }, 15_000)
+
+  test("Memory shows summary updated time, uncertainty, source links and regenerate", async () => {
+    await evaluate(`window.__memoryTest.summaries(); location.hash = '#changes'`)
+    await waitFor(`!!document.querySelector('a[href="#changes"][aria-current="page"]')`)
+    await evaluate(`location.hash = '#memory'`)
+    await waitFor(`document.querySelector('main.memory')?.innerText.includes('Current summaries')`)
+    const text = await evaluate(`document.querySelector('main.memory')?.innerText`)
+    expect(text).toContain("Updated:")
+    expect(text).toContain("Uncertainty:")
+    expect(text).toContain("Source note")
+    expect(text).toContain("Regenerate")
+    expect(await evaluate(`document.querySelector('main.memory a[href="#library?note=n_1"]')?.hash`)).toBe("#library?note=n_1")
+    expect(text).toContain("Voucher UI is done as of 2026-12-12.")
+  }, 15_000)
+
+  test("Memory project filter hides Gift summaries and all-projects still lists both", async () => {
+    await evaluate(`window.__memoryTest.summaries(); location.hash = '#changes'`)
+    await waitFor(`!!document.querySelector('a[href="#changes"][aria-current="page"]')`)
+    await evaluate(`location.hash = '#memory'`)
+    await waitFor(`document.querySelector('main.memory')?.innerText.includes('Current summaries')`)
+    expect(await evaluate(`document.querySelector('main.memory')?.innerText`)).toContain("Voucher UI is done as of 2026-12-12.")
+    await evaluate(`(() => {
+      const project = document.querySelector('main.memory select');
+      project.value = 'project/topup';
+      project.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`)
+    await waitFor(`window.__memoryTest.filters.at(-1)?.project === 'project/topup'`)
+    const filtered = await evaluate(`document.querySelector('main.memory')?.innerText`)
+    expect(filtered).toContain("Topup voucher feature is blocked as of 2026-12-22.")
+    expect(filtered).not.toContain("Voucher UI is done as of 2026-12-12.")
+    await evaluate(`(() => {
+      const project = document.querySelector('main.memory select');
+      project.value = '';
+      project.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`)
+    await waitFor(`!window.__memoryTest.filters.at(-1)?.project`)
+    const all = await evaluate(`document.querySelector('main.memory')?.innerText`)
+    expect(all).toContain("Topup voucher feature is blocked as of 2026-12-22.")
+    expect(all).toContain("Voucher UI is done as of 2026-12-12.")
   }, 15_000)
 })

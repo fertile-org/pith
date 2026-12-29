@@ -364,6 +364,35 @@ impl Jobs {
         )?)
     }
 
+    pub fn pending_jobs(&self, kind: &str) -> Result<Vec<Job>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT kind, object_id, revision, generation, state, lease_until, attempts, next_run
+             FROM jobs WHERE kind=?1 AND state IN ('pending','leased')
+             ORDER BY object_id, revision, generation",
+        )?;
+        let rows = stmt.query_map([kind], |r| {
+            Ok(Job {
+                kind: r.get(0)?,
+                object_id: r.get(1)?,
+                revision: r.get(2)?,
+                generation: r.get(3)?,
+                state: r.get(4)?,
+                lease_until: r.get(5)?,
+                attempts: r.get(6)?,
+                next_run: r.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn mark_kind_done(&self, kind: &str) -> Result<usize> {
+        Ok(self.conn.execute(
+            "UPDATE jobs SET state='done', lease_until=NULL
+             WHERE kind=?1 AND state IN ('pending','leased')",
+            [kind],
+        )?)
+    }
+
     pub fn schema_sql(&self) -> Result<String> {
         Ok(self
             .conn
@@ -477,9 +506,23 @@ pub fn reopen(kb: &Kb) -> Result<()> {
 }
 
 /// Run ready embedding and maintenance jobs. Filing and state stay on the
-/// existing filer; summaries are later work and are not marked done here.
+/// existing filer. Summaries run only after those higher priorities are idle.
 pub fn drain(kb: &Kb, limit: usize) -> Result<usize> {
-    crate::semantic::drain_jobs(kb, limit)
+    let ran = crate::semantic::drain_jobs(kb, limit)?;
+    if let Ok(jobs) = Jobs::open(kb) {
+        if jobs.pending_count(KIND_FILING).unwrap_or(1) == 0 {
+            let _ = jobs.mark_kind_done(KIND_STATE);
+        }
+    }
+    let extra = crate::summaries::drain(kb, 1).unwrap_or(0);
+    Ok(ran + extra)
+}
+
+/// Mark derived-state jobs done after the filer has refreshed views and index.
+pub fn complete_state(kb: &Kb) -> Result<()> {
+    let jobs = Jobs::open(kb)?;
+    jobs.mark_kind_done(KIND_STATE)?;
+    Ok(())
 }
 
 pub fn after_sync(kb: &Kb) -> Result<()> {

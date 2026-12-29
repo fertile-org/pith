@@ -251,10 +251,65 @@ fn stored_scopes(store: &Store) -> Result<Vec<(String, String, String)>> {
     Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
 }
 
-fn parse_scope_key(scope_key: &str) -> Option<Scope> {
+pub(crate) fn parse_scope_key(scope_key: &str) -> Option<Scope> {
     let (id, rest) = scope_key.rsplit_once(':')?;
     let (id, from) = id.rsplit_once(':')?;
     Scope::parse(id, [from, rest]).ok()
+}
+
+pub(crate) fn list_saved(kb: &Kb) -> Result<Vec<(String, String, String, String)>> {
+    let path = sidecar_path(kb);
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let store = Store::open(kb)?;
+    let mut stmt = store
+        .conn
+        .prepare("SELECT id, scope, scope_rev, updated_at FROM summary ORDER BY id")?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+}
+
+pub(crate) fn sidecar_bytes(kb: &Kb) -> u64 {
+    let path = sidecar_path(kb);
+    let mut total = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    total += std::fs::metadata(path.with_extension("sqlite-wal"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    total += std::fs::metadata(path.with_extension("sqlite-shm"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    total
+}
+
+pub(crate) fn drop_saved(kb: &Kb, summary_id: &str) -> Result<()> {
+    let path = sidecar_path(kb);
+    if !path.exists() {
+        return Ok(());
+    }
+    let mut store = Store::open(kb)?;
+    let tx = store
+        .conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute("DELETE FROM support WHERE summary_id=?1", [summary_id])?;
+    tx.execute("DELETE FROM summary WHERE id=?1", [summary_id])?;
+    tx.execute("DELETE FROM semantic WHERE summary_id=?1", [summary_id])?;
+    tx.commit()?;
+    drop_cached_views();
+    Ok(())
+}
+
+pub(crate) fn support_ids(kb: &Kb, summary_id: &str) -> Result<Vec<String>> {
+    let path = sidecar_path(kb);
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let store = Store::open(kb)?;
+    let mut stmt = store
+        .conn
+        .prepare("SELECT DISTINCT source FROM support WHERE summary_id=?1 ORDER BY source")?;
+    let rows = stmt.query_map([summary_id], |r| r.get(0))?;
+    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
 }
 
 fn scope_key(scope: &Scope) -> String {
@@ -557,23 +612,23 @@ pub(crate) fn after_change(kb: &Kb) -> Result<()> {
         return Ok(());
     }
     let path = sidecar_path(kb);
-    if !path.exists() {
-        return Ok(());
-    }
-    let memory = Memory::shared(kb)?;
-    let store = Store::open(kb)?;
-    let jobs = Jobs::open(kb)?;
-    let now = jobs::now_secs();
-    let generation = jobs.active_generation()?;
-    for (id, scope_key, saved_rev) in stored_scopes(&store)? {
-        let Some(scope) = parse_scope_key(&scope_key) else {
-            continue;
-        };
-        let current = current_scope_revision(&memory, &scope, Generation::default());
-        if saved_rev != current || read(kb, &scope)?.is_none() {
-            jobs.enqueue(KIND_SUMMARY, &id, &current, &generation, now)?;
+    if path.exists() {
+        let memory = Memory::shared(kb)?;
+        let store = Store::open(kb)?;
+        let jobs = Jobs::open(kb)?;
+        let now = jobs::now_secs();
+        let generation = jobs.active_generation()?;
+        for (id, scope_key, saved_rev) in stored_scopes(&store)? {
+            let Some(scope) = parse_scope_key(&scope_key) else {
+                continue;
+            };
+            let current = current_scope_revision(&memory, &scope, Generation::default());
+            if saved_rev != current || read(kb, &scope)?.is_none() {
+                jobs.enqueue(KIND_SUMMARY, &id, &current, &generation, now)?;
+            }
         }
     }
+    let _ = super::maintenance::enqueue_changed(kb, jobs::now_secs());
     Ok(())
 }
 
@@ -601,7 +656,18 @@ pub fn publish_job(kb: &Kb, job: &Job) -> Result<bool> {
     }
 }
 
-fn scope_from_summary_id(id: &str) -> Option<Scope> {
+pub(crate) fn scope_from_summary_id(id: &str) -> Option<Scope> {
     let rest = id.strip_prefix("summary:")?;
     parse_scope_key(rest)
+}
+
+pub(crate) fn clear_sidecar(kb: &Kb) -> Result<()> {
+    drop_cached_views();
+    let path = sidecar_path(kb);
+    if path.exists() {
+        std::fs::remove_file(&path)?;
+    }
+    let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+    let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    Ok(())
 }

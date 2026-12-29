@@ -1006,7 +1006,11 @@ pub fn verify(mut ans: Answer, bundle: &Bundle) -> Answer {
     for c in &mut ans.claims {
         c.flag = claim_flag(c, bundle);
     }
-    let all: Vec<&BundleItem> = bundle.items.iter().collect();
+    let all: Vec<&BundleItem> = bundle
+        .items
+        .iter()
+        .filter(|item| item.kind != "summary" && !crate::summaries::is_summary_id(&item.id))
+        .collect();
     ans.summary_flag = if !tokens_supported(&ans.summary, &all) {
         Some(Flag::Unsupported)
     } else if ans.claims.iter().any(|c| c.flag.is_some()) {
@@ -1108,14 +1112,18 @@ pub fn verify_fresh(
         if claim.cites.is_empty() {
             continue;
         }
-        let delivered = claim
-            .cites
-            .iter()
-            .all(|id| bundle.items.iter().any(|item| item.id == *id));
-        let live = claim
-            .cites
-            .iter()
-            .all(|id| citation_active(id, memory) && citation_in_scope(id, memory, project));
+        let delivered = claim.cites.iter().all(|id| {
+            !crate::summaries::is_summary_id(id)
+                && bundle
+                    .items
+                    .iter()
+                    .any(|item| item.id == *id && item.kind != "summary")
+        });
+        let live = claim.cites.iter().all(|id| {
+            !crate::summaries::is_summary_id(id)
+                && citation_active(id, memory)
+                && citation_in_scope(id, memory, project)
+        });
         if !delivered || !live {
             claim.flag = Some(Flag::Unsupported);
             stale = true;

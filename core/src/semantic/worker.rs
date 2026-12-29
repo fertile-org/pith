@@ -179,6 +179,18 @@ fn desired(kb: &Kb) -> Result<Vec<DesiredObject>> {
             }
         }
     }
+    if crate::summaries::enabled(kb) {
+        if let Ok(objects) = crate::summaries::current_objects(kb) {
+            for (id, revision, text, project) in objects {
+                out.push(DesiredObject {
+                    id,
+                    revision,
+                    text,
+                    project,
+                });
+            }
+        }
+    }
     out.sort_by(|a, b| a.id.cmp(&b.id));
     out.dedup_by(|a, b| a.id == b.id);
     Ok(out)

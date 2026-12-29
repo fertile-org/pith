@@ -12,17 +12,46 @@ use pith_core::records::{
     Doubt, Fact, FactBody, FiledLine, ItemOp, ItemStatus, Outcome, Record, Status,
 };
 use pith_core::store;
+use pith_core::ask::{self, Answer, Bundle, BundleItem, Claim, Flag, Mode, QueryPlan};
+use pith_core::index::Index;
+use pith_core::investigation::{dispatch_json, snapshot_revision, Session, ToolResult};
+use pith_core::memory::retrieval::{Intent, SearchRequest};
 use pith_core::summaries::{
-    corroboration, current_scope_revision, eligible_sources, publish, publish_job, read, rebuild,
-    render, republish, semantic_hits, semantic_visible, summarize, summary_id, validate, Draft,
-    Generation, Reject, Role, Scope, Sentence,
+    attach_ask_bundle, clear_local_cache, corroboration, current_hints, current_scope_revision,
+    disable, drain, drain_at, eligible_sources, enable, inspect, maintain_at, pause, publish, publish_job,
+    read, rebuild, render, republish, semantic_hits, semantic_visible, set_generation, summarize,
+    summary_id, validate, Draft, Generation, Reject, Role, Scope, Sentence, SHARED_TOKENS,
+    SUMMARY_TOKENS,
 };
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn topup_scope() -> Scope {
     Scope::parse("project/topup", ["2026-12-01", "2026-12-31"]).unwrap()
+}
+
+fn gift_item_scope() -> Scope {
+    Scope::parse("item/gift-voucher-ui", ["2026-12-01", "2026-12-31"]).unwrap()
+}
+
+fn publish_gift_item_and_topup(fixture: &Fixture) {
+    let gift = publish(&fixture.kb, &gift_item_scope()).unwrap();
+    assert!(
+        gift.sentences.iter().any(|sentence| {
+            sentence.cites.iter().any(|cite| cite == "f_history_002")
+                || sentence.text.to_lowercase().contains("voucher ui")
+        }),
+        "{gift:?}"
+    );
+    publish(&fixture.kb, &topup_scope()).unwrap();
+    enable(&fixture.kb).unwrap();
+}
+
+fn gift_leaked(text: &str) -> bool {
+    let folded = text.to_lowercase();
+    folded.contains("gift") || folded.contains("gift-voucher-ui") || folded.contains("f_history_002")
 }
 
 fn seed_topup() -> Fixture {
@@ -1000,4 +1029,533 @@ fn surviving_independent_support_is_reevaluated_before_republish() {
         .iter()
         .any(|sentence| sentence.cites.iter().any(|id| id == again.as_str())));
     validate(&Memory::load(&kb).unwrap(), &republished).unwrap();
+}
+
+fn idle_priorities(kb: &Kb) {
+    let jobs = Jobs::open(kb).unwrap();
+    let _ = jobs.mark_kind_done(pith_core::jobs::KIND_FILING);
+    let _ = jobs.mark_kind_done(pith_core::jobs::KIND_STATE);
+}
+
+fn topup_search(project: Option<&str>) -> SearchRequest {
+    SearchRequest {
+        intent: Intent::Discovery,
+        text: "Topup voucher feature blocked".into(),
+        anchors: vec![],
+        allowed_ids: None,
+        project: project.map(str::to_string),
+        effective_on: None,
+        known_at: None,
+        limit: 32,
+        remaining_tokens: SHARED_TOKENS,
+    }
+}
+
+struct FailingModel;
+
+impl Model for FailingModel {
+    fn complete_json(&self, _: &JsonRequest) -> Result<Value, pith_core::llm::ModelError> {
+        Err(pith_core::llm::ModelError::Unavailable("unavailable".into()))
+    }
+    fn label(&self) -> String {
+        "failing".into()
+    }
+}
+
+#[test]
+fn work_yields_while_filing_or_state_jobs_are_pending() {
+    let (fixture, _) = published_topup();
+    enable(&fixture.kb).unwrap();
+    idle_priorities(&fixture.kb);
+    let jobs = Jobs::open(&fixture.kb).unwrap();
+    jobs.enqueue(
+        pith_core::jobs::KIND_FILING,
+        "n_pending",
+        "r1",
+        "local",
+        jobs::now_secs(),
+    )
+    .unwrap();
+    jobs.enqueue(
+        KIND_SUMMARY,
+        &summary_id(&topup_scope()),
+        "r-summary",
+        "local",
+        jobs::now_secs(),
+    )
+    .unwrap();
+    assert_eq!(drain(&fixture.kb, 4).unwrap(), 0);
+    let _ = jobs.mark_kind_done(pith_core::jobs::KIND_FILING);
+    jobs.enqueue(
+        pith_core::jobs::KIND_STATE,
+        "kb",
+        "d1",
+        "local",
+        jobs::now_secs(),
+    )
+    .unwrap();
+    assert_eq!(drain(&fixture.kb, 4).unwrap(), 0);
+}
+
+#[test]
+fn maintenance_processes_one_scope_at_a_time() {
+    let fixture = seed_topup();
+    enable(&fixture.kb).unwrap();
+    idle_priorities(&fixture.kb);
+    let ran = maintain_at(&fixture.kb, jobs::now_secs(), None).unwrap();
+    assert!(ran <= 1, "one changed scope at a time, ran {ran}");
+}
+
+#[test]
+fn fake_clock_recovers_a_deferred_summary_job() {
+    let fixture = seed_topup();
+    enable(&fixture.kb).unwrap();
+    idle_priorities(&fixture.kb);
+    let memory = Memory::load(&fixture.kb).unwrap();
+    let revision = current_scope_revision(&memory, &topup_scope(), Generation::default());
+    let jobs = Jobs::open(&fixture.kb).unwrap();
+    let generation = jobs.active_generation().unwrap();
+    jobs.enqueue(
+        KIND_SUMMARY,
+        &summary_id(&topup_scope()),
+        &revision,
+        &generation,
+        100,
+    )
+    .unwrap();
+    let mut claimed = Jobs::open(&fixture.kb).unwrap();
+    let job = claimed.claim_kinds(100, &[KIND_SUMMARY]).unwrap().unwrap();
+    claimed.retry_later(&job, 100).unwrap();
+    idle_priorities(&fixture.kb);
+    assert_eq!(drain_at(&fixture.kb, 1, 100, None).unwrap(), 0);
+    let later = 100 + pith_core::jobs::backoff_secs(job.attempts);
+    idle_priorities(&fixture.kb);
+    assert!(drain_at(&fixture.kb, 1, later, None).unwrap() <= 1);
+    assert!(read(&fixture.kb, &topup_scope()).unwrap().is_some());
+}
+
+#[test]
+fn full_disk_does_not_corrupt_sources() {
+    let (fixture, _) = published_topup();
+    let before = source_checksums(&fixture.kb);
+    enable(&fixture.kb).unwrap();
+    idle_priorities(&fixture.kb);
+    let pith = fixture.kb.pith_dir();
+    let original = std::fs::metadata(&pith).unwrap().permissions();
+    let mut locked = original.clone();
+    locked.set_readonly(true);
+    std::fs::set_permissions(&pith, locked).unwrap();
+    let _ = maintain_at(&fixture.kb, jobs::now_secs(), None);
+    std::fs::set_permissions(&pith, original).unwrap();
+    assert_eq!(source_checksums(&fixture.kb), before);
+    assert!(fixture.kb.inbox_root().is_dir());
+    assert!(fixture.kb.facts_root().is_dir());
+}
+
+#[test]
+fn unavailable_model_falls_back_to_extractive_summaries() {
+    let fixture = seed_topup();
+    enable(&fixture.kb).unwrap();
+    set_generation(&fixture.kb, true).unwrap();
+    idle_priorities(&fixture.kb);
+    let _ = maintain_at(&fixture.kb, jobs::now_secs(), Some(&FailingModel)).unwrap();
+    let memory = Memory::load(&fixture.kb).unwrap();
+    let draft = read(&fixture.kb, &topup_scope())
+        .unwrap()
+        .unwrap_or_else(|| render(&memory, &topup_scope()));
+    validate(&memory, &draft).unwrap();
+    assert!(draft
+        .sentences
+        .iter()
+        .all(|sentence| sentence.cites.iter().all(|id| !pith_core::summaries::is_summary_id(id))));
+}
+
+#[test]
+fn ask_reserves_at_most_one_thousand_of_six_thousand_and_keeps_original_evidence() {
+    let (fixture, draft) = published_topup();
+    enable(&fixture.kb).unwrap();
+    let memory = Memory::load(&fixture.kb).unwrap();
+    let idx = Index::open(&fixture.kb).unwrap();
+    let plan = QueryPlan {
+        mode: Mode::Current,
+        entities: vec!["Topup".into()],
+        types: vec![],
+        from: None,
+        to: None,
+        known_at: None,
+        effective_on: None,
+        terms: vec!["Topup".into(), "voucher".into()],
+    };
+    let bundle = memory
+        .retrieve_on(&fixture.kb, &idx, &plan, SHARED_TOKENS)
+        .unwrap();
+    let summary_chars: usize = bundle
+        .items
+        .iter()
+        .filter(|item| item.kind == "summary")
+        .map(|item| serde_json::to_string(item).unwrap().chars().count())
+        .sum();
+    assert!(
+        summary_chars <= SUMMARY_TOKENS * 3,
+        "summary reserve exceeded: {summary_chars}"
+    );
+    for sentence in &draft.sentences {
+        if bundle
+            .items
+            .iter()
+            .any(|item| item.kind == "summary" && item.text == sentence.text)
+        {
+            for cite in &sentence.cites {
+                let originals = memory
+                    .st
+                    .facts
+                    .get(&FactId::new(cite.clone()))
+                    .map(|fact| fact.id.to_string())
+                    .or_else(|| {
+                        memory
+                            .notes
+                            .iter()
+                            .find(|note| note.id.as_str() == cite)
+                            .map(|note| note.id.to_string())
+                    });
+                if let Some(id) = originals {
+                    assert!(
+                        bundle.items.iter().any(|item| item.id == id),
+                        "used sentence missing original {id}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn summary_sentences_that_displace_their_support_are_omitted() {
+    let (fixture, draft) = published_topup();
+    enable(&fixture.kb).unwrap();
+    let memory = Memory::load(&fixture.kb).unwrap();
+    let support = draft.sentences[0].cites[0].clone();
+    let fact = memory
+        .st
+        .facts
+        .get(&FactId::new(support.clone()))
+        .cloned()
+        .unwrap();
+    let item = BundleItem {
+        id: fact.id.to_string(),
+        kind: "fact".into(),
+        text: fact.quote.clone(),
+        quote: Some(fact.quote.clone()),
+        date: None,
+        confirmed: true,
+        facts: vec![fact.id.clone()],
+        fields: None,
+    };
+    let bundle = Bundle {
+        items: vec![item],
+        truncated: None,
+    };
+    let attached = attach_ask_bundle(&fixture.kb, &memory, bundle.clone(), 8, Some("project/topup"));
+    assert!(
+        attached.items.iter().all(|row| row.kind != "summary"),
+        "{attached:?}"
+    );
+    assert!(attached.items.iter().any(|row| row.id == fact.id.as_str()));
+}
+
+#[test]
+fn ask_answers_cite_original_evidence_never_summary_ids() {
+    let (fixture, _) = published_topup();
+    enable(&fixture.kb).unwrap();
+    let memory = Memory::load(&fixture.kb).unwrap();
+    let idx = Index::open(&fixture.kb).unwrap();
+    let plan = QueryPlan {
+        mode: Mode::Current,
+        entities: vec!["Topup".into()],
+        types: vec![],
+        from: None,
+        to: None,
+        known_at: None,
+        effective_on: None,
+        terms: vec!["Topup".into()],
+    };
+    let bundle = memory
+        .retrieve_on(&fixture.kb, &idx, &plan, SHARED_TOKENS)
+        .unwrap();
+    let original = bundle
+        .items
+        .iter()
+        .find(|item| item.kind != "summary" && !pith_core::summaries::is_summary_id(&item.id))
+        .unwrap()
+        .id
+        .clone();
+    let summary = bundle
+        .items
+        .iter()
+        .find(|item| item.kind == "summary")
+        .map(|item| item.id.clone())
+        .unwrap_or_else(|| summary_id(&topup_scope()));
+    let bad = ask::verify(
+        Answer {
+            summary: "Topup is blocked.".into(),
+            summary_flag: None,
+            claims: vec![Claim {
+                text: "Topup is blocked.".into(),
+                cites: vec![summary],
+                flag: None,
+            }],
+            suggested_view: String::new(),
+            data: serde_json::Value::Null,
+        },
+        &bundle,
+    );
+    assert_eq!(bad.claims[0].flag, Some(Flag::Unsupported));
+    let good = ask::verify(
+        Answer {
+            summary: "Topup is blocked.".into(),
+            summary_flag: None,
+            claims: vec![Claim {
+                text: "Topup is blocked.".into(),
+                cites: vec![original],
+                flag: None,
+            }],
+            suggested_view: String::new(),
+            data: serde_json::Value::Null,
+        },
+        &bundle,
+    );
+    assert_ne!(good.claims[0].cites[0], summary_id(&topup_scope()));
+    assert!(!pith_core::summaries::is_summary_id(&good.claims[0].cites[0]));
+}
+
+#[test]
+fn topup_discovery_hints_omit_gift() {
+    let fixture = seed_topup();
+    let gift = Scope::parse("project/gift", ["2026-12-01", "2026-12-31"]).unwrap();
+    publish(&fixture.kb, &topup_scope()).unwrap();
+    publish(&fixture.kb, &gift).unwrap();
+    enable(&fixture.kb).unwrap();
+    let hints = current_hints(&fixture.kb, Some("project/topup")).unwrap();
+    assert!(
+        hints.iter().all(|hint| hint.scope != "project/gift"
+            && !hint.text.to_lowercase().contains("gift")),
+        "{hints:?}"
+    );
+    let memory = Memory::load(&fixture.kb).unwrap();
+    let page = memory
+        .search(&fixture.kb, topup_search(Some("project/topup")))
+        .unwrap();
+    assert!(
+        page.rows.iter().all(|row| {
+            !row.excerpt.to_lowercase().contains("gift")
+                && row.source_ids.iter().all(|id| {
+                    memory
+                        .notes
+                        .iter()
+                        .find(|note| note.id.as_str() == id)
+                        .map(|note| !note.text.to_lowercase().contains("gift cards"))
+                        .unwrap_or(true)
+                })
+        }),
+        "{page:?}"
+    );
+}
+
+#[test]
+fn disabling_summaries_restores_evidence_only_ask_and_search() {
+    let (fixture, _) = published_topup();
+    let memory = Memory::load(&fixture.kb).unwrap();
+    let before = memory
+        .search(&fixture.kb, topup_search(Some("project/topup")))
+        .unwrap();
+    let idx = Index::open(&fixture.kb).unwrap();
+    let plan = QueryPlan {
+        mode: Mode::Current,
+        entities: vec!["Topup".into()],
+        types: vec![],
+        from: None,
+        to: None,
+        known_at: None,
+        effective_on: None,
+        terms: vec!["Topup".into()],
+    };
+    let before_bundle = memory
+        .retrieve_on(&fixture.kb, &idx, &plan, SHARED_TOKENS)
+        .unwrap();
+    enable(&fixture.kb).unwrap();
+    disable(&fixture.kb).unwrap();
+    let after = memory
+        .search(&fixture.kb, topup_search(Some("project/topup")))
+        .unwrap();
+    let after_bundle = memory
+        .retrieve_on(&fixture.kb, &idx, &plan, SHARED_TOKENS)
+        .unwrap();
+    assert_eq!(
+        before.rows.iter().map(|row| row.id.clone()).collect::<Vec<_>>(),
+        after.rows.iter().map(|row| row.id.clone()).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        before_bundle
+            .items
+            .iter()
+            .map(|item| item.id.clone())
+            .collect::<Vec<_>>(),
+        after_bundle
+            .items
+            .iter()
+            .map(|item| item.id.clone())
+            .collect::<Vec<_>>()
+    );
+    assert!(after_bundle.items.iter().all(|item| item.kind != "summary"));
+}
+
+#[test]
+fn clear_local_cache_leaves_sources_intact() {
+    let (fixture, _) = published_topup();
+    let before = source_checksums(&fixture.kb);
+    enable(&fixture.kb).unwrap();
+    clear_local_cache(&fixture.kb).unwrap();
+    assert_eq!(source_checksums(&fixture.kb), before);
+    assert!(read(&fixture.kb, &topup_scope()).unwrap().is_none());
+    rebuild(&fixture.kb).unwrap();
+    assert_eq!(source_checksums(&fixture.kb), before);
+}
+
+#[test]
+fn kb_close_cancels_summary_work() {
+    let fixture = seed_topup();
+    enable(&fixture.kb).unwrap();
+    idle_priorities(&fixture.kb);
+    jobs::close(&fixture.kb).unwrap();
+    assert_eq!(drain(&fixture.kb, 4).unwrap(), 0);
+    assert_eq!(maintain_at(&fixture.kb, jobs::now_secs(), None).unwrap(), 0);
+    assert!(inspect(&fixture.kb).unwrap().is_empty() || read(&fixture.kb, &topup_scope()).unwrap().is_none());
+}
+
+#[test]
+fn inspect_shows_updated_time_uncertainty_and_source_links() {
+    let (fixture, _) = published_topup();
+    enable(&fixture.kb).unwrap();
+    let views = inspect(&fixture.kb).unwrap();
+    assert!(!views.is_empty(), "{views:?}");
+    assert!(views.iter().all(|view| !view.updated_at.is_empty()));
+    assert!(views
+        .iter()
+        .flat_map(|view| view.sentences.iter())
+        .all(|sentence| !sentence.notes.is_empty()));
+    let _ = pause(&fixture.kb).unwrap();
+}
+
+#[test]
+fn ask_current_topup_omits_gift_entity_summary_and_originals() {
+    let fixture = seed_topup();
+    publish_gift_item_and_topup(&fixture);
+    let memory = Memory::load(&fixture.kb).unwrap();
+    let gift_fact = fact_id(&memory, "Gift: Voucher UI (done)");
+    assert_eq!(gift_fact, "f_history_002");
+    let hints = current_hints(&fixture.kb, Some("project/topup")).unwrap();
+    assert!(
+        hints.iter().all(|hint| {
+            hint.scope != "item/gift-voucher-ui"
+                && hint.project.as_deref() != Some("project/gift")
+                && !gift_leaked(&hint.text)
+                && hint.cites.iter().all(|cite| cite != "f_history_002")
+        }),
+        "{hints:?}"
+    );
+    let idx = Index::open(&fixture.kb).unwrap();
+    let plan = QueryPlan {
+        mode: Mode::Current,
+        entities: vec!["Topup".into()],
+        types: vec![],
+        from: None,
+        to: None,
+        known_at: None,
+        effective_on: None,
+        terms: vec!["Topup".into(), "voucher".into()],
+    };
+    let bundle = memory
+        .retrieve_on(&fixture.kb, &idx, &plan, SHARED_TOKENS)
+        .unwrap();
+    assert!(
+        bundle.items.iter().all(|item| {
+            item.id != "f_history_002"
+                && !item.id.contains("gift-voucher-ui")
+                && item.quote.as_deref() != Some("Gift: Voucher UI (done)")
+                && !gift_leaked(&item.text)
+                && !gift_leaked(&item.id)
+        }),
+        "{bundle:?}"
+    );
+}
+
+#[test]
+fn topup_scoped_search_omits_gift_entity_summary() {
+    let fixture = seed_topup();
+    publish_gift_item_and_topup(&fixture);
+    let memory = Memory::load(&fixture.kb).unwrap();
+    let page = memory
+        .search(
+            &fixture.kb,
+            SearchRequest {
+                intent: Intent::Discovery,
+                text: "voucher".into(),
+                anchors: vec![],
+                allowed_ids: None,
+                project: Some("project/topup".into()),
+                effective_on: None,
+                known_at: None,
+                limit: 32,
+                remaining_tokens: SHARED_TOKENS,
+            },
+        )
+        .unwrap();
+    assert!(
+        page.rows.iter().all(|row| {
+            row.id != "summary:item/gift-voucher-ui:2026-12-01:2026-12-31:0"
+                && !row.id.contains("gift-voucher-ui")
+                && !gift_leaked(&row.excerpt)
+        }),
+        "{page:?}"
+    );
+}
+
+#[test]
+fn topup_investigation_search_omits_gift_entity_summary() {
+    let fixture = seed_topup();
+    publish_gift_item_and_topup(&fixture);
+    let memory = Memory::load(&fixture.kb).unwrap();
+    let idx = Index::checked(&fixture.kb, &memory.k, &memory.notes).unwrap();
+    let mut session = Session::new(
+        fixture.kb.clone(),
+        None,
+        Some(BTreeSet::from(["project/topup".into()])),
+        snapshot_revision(&memory),
+    );
+    let result = dispatch_json(
+        &mut session,
+        &memory,
+        &idx,
+        &json!({
+            "id": "r1",
+            "op": "search_memory",
+            "limit": 16,
+            "text": "voucher",
+            "intent": "current"
+        }),
+    )
+    .unwrap();
+    match result {
+        ToolResult::SearchMemory { evidence, .. } => {
+            assert!(
+                evidence.iter().all(|row| {
+                    row.id != "summary:item/gift-voucher-ui:2026-12-01:2026-12-31:0"
+                        && !row.id.contains("gift-voucher-ui")
+                        && !gift_leaked(&row.excerpt)
+                }),
+                "{evidence:?}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
 }

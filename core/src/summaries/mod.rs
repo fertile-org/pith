@@ -1,8 +1,15 @@
 //! Evidence-backed summaries. Sentences cite active original sources.
 //! Summaries are never sources. Persistence lives in the disposable sidecar.
 
+mod maintenance;
 mod store;
 
+pub use maintenance::{
+    attach_ask_bundle, clear_local_cache, current_hints, current_objects, disable, drain, drain_at,
+    enable, enabled, generation_enabled, inspect, maintain, maintain_at, pause, paused,
+    rebuild_local, regenerate, resume, scope_project, set_generation, status, summary_scope,
+    AskHint, ControlStatus, InspectSentence, InspectSummary, SHARED_TOKENS, SUMMARY_TOKENS,
+};
 pub(crate) use store::{after_change, drop_cached_views};
 pub use store::{
     current_scope_revision, publish, publish_job, read, rebuild, record_semantic, republish,

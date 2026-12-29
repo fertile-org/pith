@@ -764,6 +764,16 @@ fn project_allowed_or_unscoped(memory: &Memory, row: &Evidence, grants: &Grants)
 }
 
 fn row_project(memory: &Memory, row: &Evidence) -> Option<String> {
+    if crate::summaries::is_summary_id(&row.id) || crate::summaries::is_summary_id(&row.canonical_id)
+    {
+        let id = if crate::summaries::is_summary_id(&row.id) {
+            row.id.as_str()
+        } else {
+            row.canonical_id.as_str()
+        };
+        return crate::summaries::summary_scope(id)
+            .and_then(|scope| crate::summaries::scope_project(memory, &scope));
+    }
     if let Some(entity) = memory.reg.get(&EntityId::new(row.canonical_id.clone())) {
         return entity_project(memory, &entity.id);
     }

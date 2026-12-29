@@ -19,11 +19,19 @@
     semanticRetry,
     semanticStatus,
     splitAliases,
+    summariesClearCache,
+    summariesDisable,
+    summariesEnable,
+    summariesPause,
+    summariesRebuild,
+    summariesResume,
+    summariesStatus,
     type Config,
     type ConnectorInfo,
     type OwnerInfo,
     type Provider,
     type SemanticStatus,
+    type SummaryControl,
   } from "./commands";
   import Appearance from "./Appearance.svelte";
   import Hotkey from "./Hotkey.svelte";
@@ -42,12 +50,13 @@
   };
   let { onKbPath }: Props = $props();
 
-  type Tab = "connectors" | "kb" | "filing" | "embeddings" | "you" | "appearance";
+  type Tab = "connectors" | "kb" | "filing" | "embeddings" | "summaries" | "you" | "appearance";
   const TABS: [Tab, string][] = [
     ["connectors", "Connectors"],
     ["kb", "Knowledge base"],
     ["filing", "Filing"],
     ["embeddings", "Embeddings"],
+    ["summaries", "Summaries"],
     ["you", "You & hotkey"],
     ["appearance", "Appearance"],
   ];
@@ -108,6 +117,8 @@
   let ownerBusy = $state(false);
   let semantic = $state<SemanticStatus | null>(null);
   let semanticBusy = $state(false);
+  let summaries = $state<SummaryControl | null>(null);
+  let summariesBusy = $state(false);
 
   function formatBytes(n: number): string {
     if (n < 1024) return `${n} B`;
@@ -117,6 +128,28 @@
 
   async function refreshSemantic() {
     semantic = await semanticStatus();
+  }
+
+  async function refreshSummaries() {
+    summaries = await summariesStatus();
+  }
+
+  async function runSummaries(action: () => Promise<SummaryControl>) {
+    summariesBusy = true;
+    error = "";
+    notice = "";
+    try {
+      summaries = await action();
+    } catch (err) {
+      error = message(err);
+      try {
+        await refreshSummaries();
+      } catch {
+        /* keep the action error */
+      }
+    } finally {
+      summariesBusy = false;
+    }
   }
 
   async function runSemantic(action: () => Promise<SemanticStatus>) {
@@ -188,6 +221,11 @@
       applyConfig(cfg);
       owner = await ownerGet();
       await refreshSemantic();
+      try {
+        await refreshSummaries();
+      } catch {
+        summaries = { enabled: false, paused: false, generation: false, pending: 0 };
+      }
     } catch (err) {
       error = message(err);
     } finally {
@@ -529,6 +567,42 @@
           </div>
         {:else}
           <p class="muted">Loading embedding status…</p>
+        {/if}
+      </section>
+    {:else if tab === "summaries"}
+      <section id="summaries" class="settings-section">
+        <h2>Evidence-backed summaries</h2>
+        <p class="muted">
+          Summaries stay off until you enable them. They are disposable local cache, never sources.
+          Clearing the cache does not delete notes or facts.
+        </p>
+        {#if summaries}
+          <div class="card settings-card">
+            <div>
+              <b>Status</b>
+              <div class="muted">
+                {summaries.enabled ? "Enabled" : "Off"}
+                {#if summaries.paused} · paused{/if}
+                · {summaries.pending} pending
+              </div>
+            </div>
+          </div>
+          <div class="row">
+            <button class="btn btn-primary" type="button" disabled={summariesBusy || summaries.enabled}
+              onclick={() => void runSummaries(summariesEnable)}>Enable</button>
+            <button class="btn" type="button" disabled={summariesBusy || !summaries.enabled || summaries.paused}
+              onclick={() => void runSummaries(summariesPause)}>Pause</button>
+            <button class="btn" type="button" disabled={summariesBusy || !summaries.enabled || !summaries.paused}
+              onclick={() => void runSummaries(summariesResume)}>Resume</button>
+            <button class="btn" type="button" disabled={summariesBusy || !summaries.enabled}
+              onclick={() => void runSummaries(summariesRebuild)}>Rebuild</button>
+            <button class="btn" type="button" disabled={summariesBusy}
+              onclick={() => void runSummaries(summariesClearCache)}>Clear local cache</button>
+            <button class="btn" type="button" disabled={summariesBusy || !summaries.enabled}
+              onclick={() => void runSummaries(summariesDisable)}>Disable</button>
+          </div>
+        {:else}
+          <p class="muted">Loading summary status…</p>
         {/if}
       </section>
     {:else if tab === "filing"}
