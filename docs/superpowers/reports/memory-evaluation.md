@@ -126,6 +126,14 @@ The candidate encoder remains multilingual-e5-small, 384 dimensions, MIT license
 
 Windows and Linux semantic tests were not run. The official 100,000-note AC-power capture and warm-retrieval gates remain unmeasured. A 64-passage vector timing run was a local smoke check only. Rollback is to leave the reader and worker unused, or to disable embeddings in Settings. Canonical history is unchanged.
 
+## Phase 4
+
+The measured product code is from `905256a0fc126f93715560435784f824fbb8a7bc` on `feature/memory-relationships`. Production Ask and filing stay on the direct `complete_json` path. JSON investigation remains opt-in through `ask_json` and `file_batch_json`. Native MCP launch stays unavailable because no installed connector/version was verified with synthetic data. The in-process adapter is tested. Unknown versions stay on JSON. A partial native run does not retry another transport.
+
+On 2026-12-29 a held-out Ask sample of four literal cases and eight ambiguous cases (`scoped_homonym` and `concurrent_owners`) scored fixed scoped search 4/4 and 8/8, and JSON follow-up search 4/4 and 8/8. Both modes returned zero forbidden-source hits on that sample. JSON used two scripted model calls per case and took about 45 ms for the twelve JSON loops, against about 21 ms for the twelve fixed searches. JSON did not raise recall or reduce questions on this sample. Answer quality and live-model question reduction were not measured. Native mode was ineligible. Adaptive mode therefore stays off. Rollback is to keep the direct single-pass Ask and filing path.
+
+The official 100,000-note store was not prepared. The `json_rounds` evaluation mode remains unimplemented in `compare_modes`.
+
 ## Topup acceptance fixture
 
 The acceptance test files December 12 history under distinct scoped IDs, then files 25 inventory notes with completed items in separate successful batches on December 13. The December 22 note sets the parent to blocked effective on capture. Phase 1 stores the January 1 planned day in the due field and preserves the condition in the quoted source. Recovery through Ask on December 23, January 1 and January 2 supplies the respective local date to planning. Each returned row retains the blocked state and planned day, and the facts referenced by the row contain the original condition and no restart. The explicit January 3 resume supplies the actual restart date in the returned evidence. The tests use a fixed capture offset and deterministic replies.
