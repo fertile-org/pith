@@ -619,6 +619,10 @@ fn fact_project(fact: &Fact, state: &State, reg: &Registry) -> Option<String> {
     }
 }
 
+pub(crate) fn output_schema(temporal: bool) -> Value {
+    schema(temporal)
+}
+
 fn schema(temporal: bool) -> Value {
     let mut fact = json!({
         "type": "object",

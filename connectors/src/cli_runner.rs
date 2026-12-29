@@ -9,11 +9,77 @@
 
 use crate::error::ConnectorError;
 use crate::probe;
+use std::cell::Cell;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Longest CLI stdout or stderr kept for one call. Extra bytes are discarded
+/// after the process is stopped, so a runaway reply cannot grow without bound.
+pub const MAX_CLI_OUTPUT_BYTES: usize = 128 * 1024;
+
+thread_local! {
+    static CALL_CANCEL: Cell<*const AtomicBool> = const { Cell::new(std::ptr::null()) };
+}
+
+struct CancelGuard;
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        CALL_CANCEL.with(|slot| slot.set(std::ptr::null()));
+    }
+}
+
+/// Observe `cancel` on this thread until the returned guard drops.
+pub fn arm_cancel(cancel: Option<&AtomicBool>) -> impl Drop {
+    CALL_CANCEL.with(|slot| {
+        slot.set(
+            cancel
+                .map(|flag| flag as *const AtomicBool)
+                .unwrap_or(std::ptr::null()),
+        );
+    });
+    CancelGuard
+}
+
+fn cancelled() -> bool {
+    CALL_CANCEL.with(|slot| {
+        let ptr = slot.get();
+        if ptr.is_null() {
+            return false;
+        }
+        // SAFETY: `arm_cancel` stores a live borrow for the current call and
+        // clears it before that borrow ends. Only this thread reads the pointer.
+        unsafe { (*ptr).load(Ordering::Relaxed) }
+    })
+}
+
+fn read_capped(mut reader: impl Read, cap: usize) -> (String, bool) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut oversized = false;
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len() < cap {
+                    let take = n.min(cap - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        oversized = true;
+                    }
+                } else {
+                    oversized = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (String::from_utf8_lossy(&buf).into_owned(), oversized)
+}
 
 pub struct Output {
     pub stdout: String,
@@ -69,10 +135,19 @@ pub fn kill_group(pid: u32) {
 
 /// Runs a prepared command, feeding `input` on stdin (null stdin when `None`);
 /// kills the process group when the deadline passes.
-pub fn run(mut cmd: Command, input: Option<String>, timeout: Duration, name: &str) -> Result<Output, ConnectorError> {
-    cmd.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+pub fn run(
+    mut cmd: Command,
+    input: Option<String>,
+    timeout: Duration,
+    name: &str,
+) -> Result<Output, ConnectorError> {
+    cmd.stdin(if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
     let mut child = spawn_retrying(&mut cmd, name)?;
     let pid = child.id();
     if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
@@ -84,20 +159,16 @@ pub fn run(mut cmd: Command, input: Option<String>, timeout: Duration, name: &st
     }
     let mut out = child.stdout.take().expect("piped stdout");
     let mut err = child.stderr.take().expect("piped stderr");
-    let out_t = thread::spawn(move || {
-        let mut s = Vec::new();
-        let _ = out.read_to_end(&mut s);
-        String::from_utf8_lossy(&s).into_owned()
-    });
-    let err_t = thread::spawn(move || {
-        let mut s = Vec::new();
-        let _ = err.read_to_end(&mut s);
-        String::from_utf8_lossy(&s).into_owned()
-    });
+    let out_t = thread::spawn(move || read_capped(&mut out, MAX_CLI_OUTPUT_BYTES));
+    let err_t = thread::spawn(move || read_capped(&mut err, MAX_CLI_OUTPUT_BYTES));
     let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s,
+            Ok(None) if cancelled() => {
+                stop(&mut child, pid);
+                return Err(ConnectorError::Cancelled);
+            }
             Ok(None) if Instant::now() >= deadline => {
                 // A grandchild in another session may still hold the pipes, so
                 // the readers are not joined.
@@ -105,14 +176,25 @@ pub fn run(mut cmd: Command, input: Option<String>, timeout: Duration, name: &st
                 return Err(ConnectorError::Timeout);
             }
             Ok(None) => thread::sleep(Duration::from_millis(20)),
-            Err(e) => return Err(ConnectorError::Unavailable(format!("waiting for {name}: {e}"))),
+            Err(e) => {
+                return Err(ConnectorError::Unavailable(format!(
+                    "waiting for {name}: {e}"
+                )))
+            }
         }
     };
     // The CLI is done; anything it left running in its group goes too.
     kill_group(pid);
+    let (stdout, stdout_over) = out_t.join().unwrap_or_default();
+    let (stderr, _) = err_t.join().unwrap_or_default();
+    if stdout_over {
+        return Err(ConnectorError::BadOutput(format!(
+            "{name} reply exceeds {MAX_CLI_OUTPUT_BYTES} bytes"
+        )));
+    }
     Ok(Output {
-        stdout: out_t.join().unwrap_or_default(),
-        stderr: err_t.join().unwrap_or_default(),
+        stdout,
+        stderr,
         success: status.success(),
     })
 }
@@ -134,7 +216,11 @@ fn spawn_retrying(cmd: &mut Command, name: &str) -> Result<Child, ConnectorError
                 tries += 1;
                 thread::sleep(Duration::from_millis(25));
             }
-            Err(e) => return Err(ConnectorError::Unavailable(format!("cannot start {name}: {e}"))),
+            Err(e) => {
+                return Err(ConnectorError::Unavailable(format!(
+                    "cannot start {name}: {e}"
+                )))
+            }
         }
     }
 }

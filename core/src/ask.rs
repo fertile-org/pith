@@ -861,7 +861,7 @@ fn truncation_note(folded: usize, dropped: usize) -> Option<String> {
 
 // ---- answer ----
 
-fn answer_schema() -> Value {
+pub(crate) fn answer_schema() -> Value {
     json!({
         "type": "object",
         "properties": {

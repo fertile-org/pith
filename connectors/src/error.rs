@@ -8,4 +8,6 @@ pub enum ConnectorError {
     BadOutput(String),
     #[error("connector timed out")]
     Timeout,
+    #[error("connector cancelled")]
+    Cancelled,
 }
