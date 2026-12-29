@@ -13,9 +13,15 @@ mock = ["coppice-connectors/mock"]
 # Local ONNX encoder and sqlite-vec sidecar. Off by default so capture and lexical
 # search build without models or the vector engine.
 semantic = ["dep:ort", "dep:tokenizers", "dep:sqlite-vec"]
-# Optional external read policy. Off by default. Transport stays disabled until a
-# later approved task; policy tests run without this feature.
+# Optional external read policy. Off by default. Local stdio is compiled only
+# into feature CLI builds. Policy tests run without this feature.
 external-memory = []
+
+[[bin]]
+name = "pith-external-test-stdio"
+path = "src/bin/external_test_stdio.rs"
+test = false
+required-features = ["external-memory"]
 
 [dependencies]
 anyhow = "1"

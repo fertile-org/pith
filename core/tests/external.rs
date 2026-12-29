@@ -5,8 +5,9 @@ mod common;
 use common::personal::{self, Fixture as TopupFixture};
 use pith_core::entities::{entity_id, EntityKind, EntityOp, EntityRecord};
 use pith_core::external::{
-    feature_compiled, kb_identity, transport_enabled, ClientIdentity, GrantSpec, ReadError,
-    Runtime, SESSION_MAX_SECS,
+    feature_compiled, handle_frame, kb_identity, serve_stdio, transport_enabled, ClientIdentity,
+    GrantSpec, ReadError, Runtime, AUDIT_RETENTION_SECS, MAX_FRAME_BYTES, PROTOCOL_REVISION,
+    SESSION_MAX_SECS,
 };
 use pith_core::ids::{new_batch_id, FactId};
 use pith_core::kb::Kb;
@@ -16,6 +17,13 @@ use pith_core::store;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Cursor;
+#[cfg(feature = "external-memory")]
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+#[cfg(feature = "external-memory")]
+use std::process::Stdio;
 use tempfile::TempDir;
 
 fn ids(values: &[&str]) -> BTreeSet<String> {
@@ -922,4 +930,378 @@ fn allowlisted_query_facts_fixture() {
             "Voucher sorting".into()
         ])
     );
+}
+
+fn canonical_bytes(root: &Path) -> BTreeSet<(PathBuf, Vec<u8>)> {
+    let mut out = BTreeSet::new();
+    fn walk(dir: &Path, root: &Path, out: &mut BTreeSet<(PathBuf, Vec<u8>)>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            if name == ".git" || name == ".pith" {
+                continue;
+            }
+            if path.is_dir() {
+                walk(&path, root, out);
+            } else if let Ok(bytes) = fs::read(&path) {
+                out.insert((path.strip_prefix(root).unwrap().to_path_buf(), bytes));
+            }
+        }
+    }
+    walk(root, root, &mut out);
+    out
+}
+
+fn git_porcelain(root: &Path) -> String {
+    let output = Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn git_ls_files(root: &Path) -> String {
+    let output = Command::new("git")
+        .args(["ls-files"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn rpc(id: i64, method: &str, params: Value) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": params
+    })
+    .to_string()
+}
+
+#[test]
+fn excess_reads_are_denied_without_partial_output() {
+    let mut fixture = EvidenceFixture::open();
+    for _ in 0..30 {
+        fixture
+            .read(json!({ "op": "get_entity", "entity": "Topup voucher feature" }))
+            .unwrap();
+    }
+    let denied = fixture
+        .read(json!({ "op": "get_entity", "entity": "Topup voucher feature" }))
+        .unwrap_err();
+    assert_eq!(denied.body(), denied_body());
+    assert!(!denied.body().to_string().contains("Topup"));
+}
+
+#[test]
+fn audit_keeps_metadata_and_clears_on_owner_request() {
+    let mut fixture = EvidenceFixture::open();
+    let body = fixture
+        .read(json!({ "op": "get_entity", "entity": "Topup voucher feature" }))
+        .unwrap();
+    assert_eq!(body["entity"]["name"], "Topup voucher feature");
+    let entries = fixture.runtime.audit(fixture.now);
+    assert!(!entries.is_empty());
+    let encoded = serde_json::to_string(&entries).unwrap();
+    assert!(!encoded.contains("Topup voucher feature"));
+    assert!(!encoded.contains("query"));
+    assert!(!encoded.to_lowercase().contains("gift"));
+    let last = entries.last().unwrap();
+    assert_eq!(last.client, fixture.client.as_str());
+    assert_eq!(last.operation, "get_entity");
+    assert_eq!(last.result_count, 1);
+    assert_eq!(last.decision, "allowed");
+    fixture.runtime.clear_audit().unwrap();
+    assert!(fixture.runtime.audit(fixture.now).is_empty());
+}
+
+#[test]
+fn audit_retention_drops_expired_metadata() {
+    let mut fixture = EvidenceFixture::open();
+    fixture
+        .read(json!({ "op": "get_entity", "entity": "Topup voucher feature" }))
+        .unwrap();
+    assert_eq!(fixture.runtime.audit(fixture.now).len(), 1);
+    let later = fixture.now + AUDIT_RETENTION_SECS + 1;
+    assert!(fixture.runtime.audit(later).is_empty());
+}
+
+#[test]
+fn external_reads_do_not_mutate_canonical_files() {
+    let mut fixture = EvidenceFixture::open();
+    let before = canonical_bytes(&fixture.kb().root);
+    fixture
+        .read(json!({ "op": "get_entity", "entity": "Topup voucher feature" }))
+        .unwrap();
+    fixture
+        .read(json!({ "op": "query_facts", "type": "item", "limit": 20 }))
+        .unwrap();
+    let after = canonical_bytes(&fixture.kb().root);
+    assert_eq!(before, after);
+}
+
+#[test]
+fn stdio_filters_gift_and_rejects_limits_before_parse() {
+    let mut fixture = EvidenceFixture::open();
+    let kb = fixture.kb().clone();
+    let client = fixture.client.clone();
+    let now = fixture.now;
+    let mut initialized = false;
+    let init = handle_frame(
+        &mut fixture.runtime,
+        &kb,
+        &client,
+        now,
+        &rpc(
+            1,
+            "initialize",
+            json!({ "protocolVersion": PROTOCOL_REVISION }),
+        ),
+        &mut initialized,
+    );
+    let init: Value = serde_json::from_str(&init).unwrap();
+    assert_eq!(init["result"]["protocolVersion"], PROTOCOL_REVISION);
+    let listed = handle_frame(
+        &mut fixture.runtime,
+        &kb,
+        &client,
+        now,
+        &rpc(2, "tools/list", json!({})),
+        &mut initialized,
+    );
+    assert!(listed.contains("get_entity"));
+    assert!(listed.contains("query_facts"));
+    assert!(!listed.contains("write_fact"));
+    assert!(!listed.contains("read_note"));
+    let reply = handle_frame(
+        &mut fixture.runtime,
+        &kb,
+        &client,
+        now,
+        &rpc(
+            3,
+            "tools/call",
+            json!({
+                "name": "get_entity",
+                "arguments": { "entity": "Topup voucher feature" }
+            }),
+        ),
+        &mut initialized,
+    );
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert_eq!(
+        reply["result"]["structuredContent"]["entity"]["name"],
+        "Topup voucher feature"
+    );
+    let leaked = leak_text(&reply);
+    assert!(!leaked.contains("gift"));
+    assert!(!leaked.contains("voucher ui"));
+    let gift = handle_frame(
+        &mut fixture.runtime,
+        &kb,
+        &client,
+        now,
+        &rpc(
+            4,
+            "tools/call",
+            json!({
+                "name": "get_entity",
+                "arguments": { "entity": "item/gift-voucher-ui" }
+            }),
+        ),
+        &mut initialized,
+    );
+    let gift: Value = serde_json::from_str(&gift).unwrap();
+    assert_eq!(gift["result"]["isError"], true);
+    assert_eq!(gift["result"]["structuredContent"], denied_body());
+    assert!(!leak_text(&gift).contains("gift"));
+    let write = handle_frame(
+        &mut fixture.runtime,
+        &kb,
+        &client,
+        now,
+        &rpc(
+            5,
+            "tools/call",
+            json!({ "name": "write_fact", "arguments": {} }),
+        ),
+        &mut initialized,
+    );
+    assert!(write.contains("invalid tool"));
+    let mismatch = handle_frame(
+        &mut fixture.runtime,
+        &kb,
+        &client,
+        now,
+        &rpc(6, "initialize", json!({ "protocolVersion": "1999-01-01" })),
+        &mut initialized,
+    );
+    assert!(mismatch.contains("protocol mismatch"));
+
+    let mut input = Cursor::new(format!("{}\n", "x".repeat(MAX_FRAME_BYTES + 8)));
+    let mut output = Vec::new();
+    if feature_compiled() {
+        serve_stdio(
+            &mut fixture.runtime,
+            &kb,
+            &client,
+            now,
+            &mut input,
+            &mut output,
+        )
+        .unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains("frame too large"));
+        assert!(!text.to_lowercase().contains("topup"));
+        assert!(!text.to_lowercase().contains("gift"));
+    } else {
+        assert!(serve_stdio(
+            &mut fixture.runtime,
+            &kb,
+            &client,
+            now,
+            &mut input,
+            &mut output,
+        )
+        .is_err());
+        assert!(output.is_empty());
+    }
+}
+
+#[test]
+fn default_build_audit_stays_out_of_git_and_shutdown_drops_session() {
+    let mut fixture = EvidenceFixture::open();
+    let before = canonical_bytes(&fixture.kb().root);
+    let git_before = git_porcelain(&fixture.kb().root);
+    fixture
+        .read(json!({ "op": "get_entity", "entity": "Topup voucher feature" }))
+        .unwrap();
+    fixture.runtime.shutdown();
+    assert!(fixture.runtime.status(fixture.now).sessions.is_empty());
+    assert_eq!(canonical_bytes(&fixture.kb().root), before);
+    assert_eq!(git_porcelain(&fixture.kb().root), git_before);
+    let tracked = git_ls_files(&fixture.kb().root);
+    assert!(!tracked.contains("audit.jsonl"));
+    assert!(!tracked.contains("grant.json"));
+    assert!(!fixture._store.path().starts_with(&fixture.kb().root));
+}
+
+#[cfg(feature = "external-memory")]
+use pith_core::external::AuditEntry;
+
+#[cfg(feature = "external-memory")]
+#[test]
+fn synthetic_process_pair_shutdown_git_exclusion_and_canonical_stability() {
+    let case = personal::topup();
+    let topup = TopupFixture::seed_with_format(&case, 2);
+    confirm_topup_voucher_feature(&topup.kb, case.at + common::secs(3_600));
+    let before = canonical_bytes(&topup.kb.root);
+    let git_before = git_porcelain(&topup.kb.root);
+    let memory = Memory::load(&topup.kb).unwrap();
+    let revision = snapshot_revision(&memory);
+    let store = TempDir::new().unwrap();
+    let store_path = store.path().join("external");
+    let mut runtime = Runtime::open(&store_path).unwrap();
+    runtime.set_feature_enabled(true);
+    runtime.bind_owner_kb(&topup.kb);
+    let client = ClientIdentity::new("synthetic-client").unwrap();
+    let now = pith_core::external::unix_now();
+    runtime
+        .issue_grant(evidence_spec(&topup.kb, &client, now, revision), now)
+        .unwrap();
+    runtime.begin_pairing(&client).unwrap();
+    drop(runtime);
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pith-external-test-stdio"))
+        .arg(&store_path)
+        .arg(&topup.kb.root)
+        .arg(client.as_str())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    writeln!(
+        stdin,
+        "{}",
+        rpc(
+            1,
+            "initialize",
+            json!({ "protocolVersion": PROTOCOL_REVISION })
+        )
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    let init: Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(
+        init["result"]["protocolVersion"],
+        PROTOCOL_REVISION,
+        "{init}"
+    );
+    writeln!(
+        stdin,
+        "{}",
+        rpc(
+            2,
+            "tools/call",
+            json!({
+                "name": "get_entity",
+                "arguments": { "entity": "Topup voucher feature" }
+            })
+        )
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    line.clear();
+    stdout.read_line(&mut line).unwrap();
+    let reply: Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert_eq!(
+        reply["result"]["structuredContent"]["entity"]["status"],
+        "blocked"
+    );
+    assert!(!leak_text(&reply).contains("gift"));
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success(), "stdio child failed");
+    let mut stderr = String::new();
+    if let Some(mut err) = child.stderr.take() {
+        use std::io::Read;
+        err.read_to_string(&mut stderr).unwrap();
+    }
+    assert!(!stderr.to_lowercase().contains("topup voucher"));
+    assert!(!stderr.contains("pairing.cap"));
+
+    let after = canonical_bytes(&topup.kb.root);
+    assert_eq!(before, after);
+    assert_eq!(git_porcelain(&topup.kb.root), git_before);
+    let tracked = git_ls_files(&topup.kb.root);
+    assert!(!tracked.contains("audit.jsonl"));
+    assert!(!tracked.contains("grant.json"));
+    assert!(!store_path.starts_with(&topup.kb.root));
+
+    let mut restarted = Runtime::open(&store_path).unwrap();
+    restarted.set_feature_enabled(true);
+    restarted.bind_owner_kb(&topup.kb);
+    assert!(restarted.status(now).sessions.is_empty());
+    let audit = restarted.audit(now);
+    assert!(audit.iter().any(|entry: &AuditEntry| {
+        entry.operation == "get_entity" && entry.decision == "allowed" && entry.result_count == 1
+    }));
+    let audit_text = fs::read_to_string(store_path.join("audit.jsonl")).unwrap();
+    assert!(!audit_text.contains("Topup voucher feature"));
+    restarted.clear_audit().unwrap();
+    assert!(restarted.audit(now).is_empty());
+    restarted.shutdown();
+    assert!(restarted.status(now).sessions.is_empty());
 }

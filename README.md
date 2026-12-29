@@ -37,3 +37,7 @@ Unsure which Mac you have? Open **Apple menu → About This Mac** and check the 
 Pith saves notes on your computer. Your chosen AI assistant processes them to organize updates and answer questions.
 
 [Installation help and release notes](https://github.com/fertile-org/pith/releases/latest) · [Report a problem](https://github.com/fertile-org/pith/issues)
+
+## External memory access
+
+Default builds expose no external endpoint. Optional local stdio exists only in `external-memory` feature builds, stays default-deny, and is not a public listener. Real-client connection, owner-KB use, write tools, and background registration remain withheld. A receiving application may forward or retain returned text; revocation does not delete copies that already left Pith.

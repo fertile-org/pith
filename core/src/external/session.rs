@@ -4,6 +4,7 @@
 //! pairing launch, never from a display name. Sessions stay in memory, last at
 //! most 15 minutes, and die on revoke, expiry, KB change, lock, or shutdown.
 
+use crate::external::audit::{self, AuditEntry};
 use crate::external::redact::{
     entity_payload, fact_payload, parse_read, QueryCursor, ReadCall, ReadError,
 };
@@ -17,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Proposed foreground session maximum.
 pub const SESSION_MAX_SECS: i64 = 15 * 60;
@@ -25,12 +26,23 @@ pub const SESSION_MAX_SECS: i64 = 15 * 60;
 /// First approved read operations. Writes stay unavailable.
 pub const READ_OPERATIONS: &[&str] = &["get_entity", "query_facts"];
 
+/// Per-request wall-time bound.
+pub const WALL_TIME: Duration = Duration::from_secs(15);
+
+/// Foreground stdio session wall-time bound, matching the session maximum.
+pub const SESSION_WALL_TIME: Duration = Duration::from_secs(SESSION_MAX_SECS as u64);
+
 const GRANT_FILE: &str = "grant.json";
 const CHANNEL_FILE: &str = "pairing.cap";
 
 /// Session is live only while unexpired and issued in the current revoke epoch.
 fn live(now: i64, expires: i64, issued_epoch: u64, current_epoch: u64) -> bool {
     now < expires && issued_epoch == current_epoch
+}
+
+/// Bound one response and the recent request rate.
+pub(crate) fn within(rows: usize, bytes: usize, calls_this_minute: usize) -> bool {
+    rows <= 20 && bytes <= 32768 && calls_this_minute <= 30
 }
 
 /// Compiled `external-memory` feature. Default builds leave this off.
@@ -44,7 +56,8 @@ pub fn binding_available() -> bool {
     true
 }
 
-/// Stdio and every other external endpoint stay off in task 6.1.
+/// Real-client binding is still unavailable, so advertised transport stays off.
+/// Feature builds may compile the local stdio entry; default builds do not.
 pub fn transport_enabled() -> bool {
     false
 }
@@ -192,6 +205,8 @@ pub struct Runtime {
     opaque: BTreeMap<String, String>,
     cursors: BTreeMap<String, QueryCursor>,
     next_opaque: u64,
+    call_times: Vec<i64>,
+    audit: Vec<AuditEntry>,
 }
 
 impl Runtime {
@@ -217,8 +232,11 @@ impl Runtime {
             opaque: BTreeMap::new(),
             cursors: BTreeMap::new(),
             next_opaque: 1,
+            call_times: Vec::new(),
+            audit: Vec::new(),
         };
         runtime.load_grant()?;
+        runtime.load_audit(unix_now())?;
         Ok(runtime)
     }
 
@@ -313,6 +331,25 @@ impl Runtime {
         write_private(&channel, &capability)?;
         self.pairing = Some(Pairing {
             expected: client.clone(),
+            capability,
+            channel: channel.clone(),
+        });
+        Ok(channel)
+    }
+
+    /// Reload pairing from the private channel after a process restart.
+    /// Display names stay unused; identity comes from the grant.
+    pub fn attach_pairing_channel(&mut self) -> Result<PathBuf> {
+        let Some(grant) = &self.grant else {
+            bail!("no device-local grant");
+        };
+        let channel = self.store.join(CHANNEL_FILE);
+        let capability = fs::read(&channel).with_context(|| "reading private pairing channel")?;
+        if capability.is_empty() {
+            bail!("pairing channel is empty");
+        }
+        self.pairing = Some(Pairing {
+            expected: grant.client.clone(),
             capability,
             channel: channel.clone(),
         });
@@ -459,20 +496,71 @@ impl Runtime {
         request: &Value,
         now: i64,
     ) -> Result<Value, ReadError> {
+        let started = Instant::now();
         let kb_id = kb_identity(kb);
         let op = request
             .get("op")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        let handle = self
-            .begin_query(client, &kb_id, &op, now)
-            .map_err(|_| ReadError::denied())?;
-        let outcome = self.read_authorized(kb, request);
-        if self.finish_query(handle, now).is_err() {
+        self.prune_calls(now);
+        let calls = self.call_times.len().saturating_add(1);
+        self.call_times.push(now);
+        if !within(0, 0, calls) {
+            self.record_audit(now, client, &op, 0, "denied");
             return Err(ReadError::denied());
         }
-        outcome
+        let handle = match self.begin_query(client, &kb_id, &op, now) {
+            Ok(handle) => handle,
+            Err(_) => {
+                self.record_audit(now, client, &op, 0, "denied");
+                return Err(ReadError::denied());
+            }
+        };
+        let outcome = self.read_authorized(kb, request);
+        if started.elapsed() > WALL_TIME {
+            self.purge_pending();
+            self.record_audit(now, client, &op, 0, "denied");
+            return Err(ReadError::denied());
+        }
+        if self.finish_query(handle, now).is_err() {
+            self.record_audit(now, client, &op, 0, "denied");
+            return Err(ReadError::denied());
+        }
+        match outcome {
+            Ok(value) => {
+                let rows = result_rows(&value);
+                let bytes = value.to_string().len();
+                if !within(rows, bytes, calls) {
+                    self.record_audit(now, client, &op, 0, "denied");
+                    return Err(ReadError::denied());
+                }
+                self.record_audit(now, client, &op, rows, "allowed");
+                Ok(value)
+            }
+            Err(err) => {
+                let decision = if err.error == "invalid" {
+                    "invalid"
+                } else {
+                    "denied"
+                };
+                self.record_audit(now, client, &op, 0, decision);
+                Err(err)
+            }
+        }
+    }
+
+    /// Owner-visible audit metadata after retention pruning.
+    pub fn audit(&mut self, now: i64) -> Vec<AuditEntry> {
+        self.audit = audit::prune(self.audit.clone(), now);
+        let _ = audit::persist(&self.store, &self.audit);
+        self.audit.clone()
+    }
+
+    /// Clear device-local audit metadata.
+    pub fn clear_audit(&mut self) -> Result<()> {
+        self.audit.clear();
+        audit::clear(&self.store)
     }
 
     fn read_authorized(&mut self, kb: &Kb, request: &Value) -> Result<Value, ReadError> {
@@ -705,6 +793,53 @@ impl Runtime {
         write_private(&path, text.as_bytes())?;
         Ok(())
     }
+
+    fn load_audit(&mut self, now: i64) -> Result<()> {
+        self.audit = audit::load(&self.store, now)?;
+        audit::persist(&self.store, &self.audit)?;
+        Ok(())
+    }
+
+    fn prune_calls(&mut self, now: i64) {
+        self.call_times
+            .retain(|at| now.saturating_sub(*at) < 60 && *at <= now);
+    }
+
+    fn record_audit(
+        &mut self,
+        now: i64,
+        client: &ClientIdentity,
+        operation: &str,
+        result_count: usize,
+        decision: &str,
+    ) {
+        let operation = if READ_OPERATIONS.contains(&operation) {
+            operation.to_string()
+        } else if operation.is_empty() {
+            "unknown".into()
+        } else {
+            "denied".into()
+        };
+        self.audit.push(AuditEntry {
+            at: now,
+            client: client.as_str().to_string(),
+            operation,
+            result_count,
+            decision: decision.to_string(),
+        });
+        self.audit = audit::prune(self.audit.clone(), now);
+        let _ = audit::persist(&self.store, &self.audit);
+    }
+}
+
+fn result_rows(value: &Value) -> usize {
+    if let Some(facts) = value.get("facts").and_then(Value::as_array) {
+        facts.len()
+    } else if value.get("entity").is_some() {
+        1
+    } else {
+        0
+    }
 }
 
 impl ActiveSession {
@@ -850,6 +985,13 @@ mod tests {
         assert!(!live(9, 10, 2, 3));
         assert!(!live(10, 10, 2, 2));
         assert!(live(9, 10, 2, 2));
+    }
+
+    #[test]
+    fn session_limits() {
+        assert!(!within(21, 10, 1));
+        assert!(!within(1, 32769, 1));
+        assert!(within(1, 2048, 1));
     }
 
     #[test]

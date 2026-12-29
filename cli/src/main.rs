@@ -99,6 +99,23 @@ enum Command {
     /// Send a prompt to the configured model and print the JSON reply
     #[command(hide = true)]
     DebugModel { prompt: String },
+    /// Local stdio read transport and device-local audit. Feature builds only.
+    #[cfg(feature = "external-memory")]
+    External {
+        #[command(subcommand)]
+        command: ExternalCommand,
+    },
+}
+
+#[cfg(feature = "external-memory")]
+#[derive(Subcommand)]
+enum ExternalCommand {
+    /// Serve grant-filtered reads on local stdio. Real-client binding stays unavailable.
+    Stdio,
+    /// Show bounded device-local audit metadata
+    Audit,
+    /// Clear device-local audit metadata
+    ClearAudit,
 }
 
 #[derive(Subcommand)]
@@ -561,6 +578,32 @@ fn main() -> Result<()> {
             };
             let v = model.complete_json(&req)?;
             println!("{}", serde_json::to_string_pretty(&v)?);
+        }
+        #[cfg(feature = "external-memory")]
+        Command::External { command } => run_external(cli.kb, command)?,
+    }
+    Ok(())
+}
+
+#[cfg(feature = "external-memory")]
+fn run_external(kb_flag: Option<PathBuf>, command: ExternalCommand) -> Result<()> {
+    let mut runtime = pith_core::external::Runtime::open_default()?;
+    match command {
+        ExternalCommand::Audit => {
+            let now = pith_core::external::unix_now();
+            eprintln!("external audit");
+            println!("{}", serde_json::to_string_pretty(&runtime.audit(now))?);
+        }
+        ExternalCommand::ClearAudit => {
+            runtime.clear_audit()?;
+            eprintln!("cleared external audit");
+        }
+        ExternalCommand::Stdio => {
+            let _ = kb_flag;
+            // Real-client binding is still unavailable. Keep protocol stdout clean.
+            eprintln!("external stdio is unavailable until a real client is approved");
+            runtime.shutdown();
+            bail!("external stdio is unavailable until a real client is approved");
         }
     }
     Ok(())

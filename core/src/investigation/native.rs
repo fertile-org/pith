@@ -3,7 +3,8 @@
 //! JSON remains the default transport. Native launch stays unavailable until a
 //! connector/version is verified. The in-process adapter maps initialize, tool
 //! listing and typed calls onto the same scoped dispatcher, deadlines and
-//! accounting as the JSON loop.
+//! accounting as the JSON loop. This adapter is not an external endpoint and
+//! is not registered with a client.
 
 use super::tools::{dispatch_json, Session};
 use super::{include_result, reserve, Budget, Clock};
@@ -17,6 +18,11 @@ use serde_json::{json, Value};
 /// Native reads require a verified connector, a bound session and enforced limits.
 fn native(verified: bool, session_bound: bool, limits_enforced: bool) -> bool {
     verified && session_bound && limits_enforced
+}
+
+/// The investigation adapter is never an external listener.
+pub fn external_endpoint() -> bool {
+    false
 }
 
 /// True only when this connector/version may launch the native adapter.
@@ -158,6 +164,7 @@ mod tests {
         assert!(!native(false, true, true));
         assert!(!native(true, false, true));
         assert!(native(true, true, true));
+        assert!(!external_endpoint());
     }
 
     #[test]
