@@ -28,7 +28,17 @@
     summariesRebuild,
     summariesResume,
     summariesStatus,
+    discoveriesDisable,
+    discoveriesEnable,
+    discoveriesPause,
+    discoveriesResume,
+    discoveriesSelectProjects,
+    discoveriesSetQuiet,
+    discoveriesStatus,
+    libraryEntities,
     type Config,
+    type DiscoveryStatus,
+    type EntityLists,
     type ConnectorInfo,
     type OwnerInfo,
     type Provider,
@@ -53,13 +63,14 @@
   };
   let { onKbPath }: Props = $props();
 
-  type Tab = "connectors" | "kb" | "filing" | "embeddings" | "summaries" | "external" | "you" | "appearance";
+  type Tab = "connectors" | "kb" | "filing" | "embeddings" | "summaries" | "discoveries" | "external" | "you" | "appearance";
   const TABS: [Tab, string][] = [
     ["connectors", "Connectors"],
     ["kb", "Knowledge base"],
     ["filing", "Filing"],
     ["embeddings", "Embeddings"],
     ["summaries", "Summaries"],
+    ["discoveries", "Discoveries"],
     ["external", "External access"],
     ["you", "You & hotkey"],
     ["appearance", "Appearance"],
@@ -125,6 +136,11 @@
   let summariesBusy = $state(false);
   let external = $state<ExternalStatus | null>(null);
   let externalBusy = $state(false);
+  let discoveries = $state<DiscoveryStatus | null>(null);
+  let discoveriesBusy = $state(false);
+  let discoveryProjects = $state<EntityLists | null>(null);
+  let quietStart = $state("22:00");
+  let quietEnd = $state("08:00");
 
   function formatBytes(n: number): string {
     if (n < 1024) return `${n} B`;
@@ -142,6 +158,48 @@
 
   async function refreshExternal() {
     external = await externalStatus();
+  }
+
+  function minutesToTime(minute: number): string {
+    const hour = Math.floor(minute / 60).toString().padStart(2, "0");
+    const min = (minute % 60).toString().padStart(2, "0");
+    return `${hour}:${min}`;
+  }
+
+  function timeToMinutes(value: string): number {
+    const [hour, min] = value.split(":").map((part) => Number(part));
+    return (hour || 0) * 60 + (min || 0);
+  }
+
+  async function refreshDiscoveries() {
+    discoveries = await discoveriesStatus();
+    quietStart = minutesToTime(discoveries.quiet_start);
+    quietEnd = minutesToTime(discoveries.quiet_end);
+    try {
+      discoveryProjects = await libraryEntities();
+    } catch {
+      discoveryProjects = { people: [], projects: [], items: [] };
+    }
+  }
+
+  async function runDiscoveries(action: () => Promise<DiscoveryStatus>) {
+    discoveriesBusy = true;
+    error = "";
+    notice = "";
+    try {
+      discoveries = await action();
+      quietStart = minutesToTime(discoveries.quiet_start);
+      quietEnd = minutesToTime(discoveries.quiet_end);
+    } catch (err) {
+      error = message(err);
+      try {
+        await refreshDiscoveries();
+      } catch {
+        /* keep the action error */
+      }
+    } finally {
+      discoveriesBusy = false;
+    }
   }
 
   async function revokeExternal() {
@@ -259,6 +317,15 @@
           sessions: [],
           approved_fields: [],
           recipient: null,
+        };
+      }
+      try {
+        await refreshDiscoveries();
+      } catch {
+        discoveries = {
+          enabled: false, paused: false, device: "", selected_device: null, epoch: 0,
+          quiet_start: 22 * 60, quiet_end: 8 * 60, timezone: "UTC", projects: [],
+          pending: 0, shown_today: 0, last_decision: null,
         };
       }
     } catch (err) {
@@ -638,6 +705,76 @@
           </div>
         {:else}
           <p class="muted">Loading summary status…</p>
+        {/if}
+      </section>
+    {:else if tab === "discoveries"}
+      <section id="discoveries" class="settings-section">
+        <h2>In-app follow-ups</h2>
+        <p class="muted">
+          Discoveries stay off per knowledge base and per device until you opt in.
+          The first pilot is in-app only: one selected device, one card per local day,
+          and no operating-system notification.
+        </p>
+        {#if discoveries}
+          <div class="card settings-card">
+            <div>
+              <b>Status</b>
+              <div class="muted">
+                {discoveries.enabled ? "Enabled on this device" : "Off"}
+                {#if discoveries.paused} · paused{/if}
+                · {discoveries.pending} queued
+                · zone {discoveries.timezone}
+              </div>
+            </div>
+          </div>
+          <div class="row">
+            <button class="btn btn-primary" type="button" disabled={discoveriesBusy || discoveries.enabled}
+              onclick={() => void runDiscoveries(discoveriesEnable)}>Opt in</button>
+            <button class="btn" type="button" disabled={discoveriesBusy || !discoveries.enabled || discoveries.paused}
+              onclick={() => void runDiscoveries(discoveriesPause)}>Pause</button>
+            <button class="btn" type="button" disabled={discoveriesBusy || !discoveries.enabled || !discoveries.paused}
+              onclick={() => void runDiscoveries(discoveriesResume)}>Resume</button>
+            <button class="btn" type="button" disabled={discoveriesBusy || !discoveries.enabled}
+              onclick={() => void runDiscoveries(discoveriesDisable)}>Disable</button>
+          </div>
+          <label class="lbl">
+            Quiet hours start
+            <input class="field" type="time" bind:value={quietStart} />
+          </label>
+          <label class="lbl">
+            Quiet hours end
+            <input class="field" type="time" bind:value={quietEnd} />
+          </label>
+          <div class="row">
+            <button class="btn" type="button" disabled={discoveriesBusy}
+              onclick={() => void runDiscoveries(() => discoveriesSetQuiet(timeToMinutes(quietStart), timeToMinutes(quietEnd)))}>
+              Save quiet hours
+            </button>
+          </div>
+          {#if discoveryProjects}
+            <fieldset>
+              <legend>Owner-selected projects</legend>
+              {#each discoveryProjects.projects as project (project.id)}
+                <label class="check">
+                  <input
+                    type="checkbox"
+                    checked={discoveries.projects.includes(project.id)}
+                    disabled={discoveriesBusy}
+                    onchange={(event) => {
+                      const checked = (event.currentTarget as HTMLInputElement).checked;
+                      const next = checked
+                        ? [...discoveries!.projects, project.id]
+                        : discoveries!.projects.filter((id) => id !== project.id);
+                      void runDiscoveries(() => discoveriesSelectProjects(next));
+                    }}
+                  />
+                  <span>{project.name}</span>
+                </label>
+              {/each}
+            </fieldset>
+          {/if}
+        {:else}
+          <p class="muted">Loading discovery status…</p>
         {/if}
       </section>
     {:else if tab === "external"}

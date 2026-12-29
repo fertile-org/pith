@@ -399,6 +399,7 @@ fn allowed_transition(from: ScheduleState, to: ScheduleState) -> bool {
             | (ScheduleState::Pending, ScheduleState::Cancelled)
             | (ScheduleState::Shown, ScheduleState::Dismissed)
             | (ScheduleState::Shown, ScheduleState::Cancelled)
+            | (ScheduleState::Shown, ScheduleState::Snoozed)
             | (ScheduleState::Snoozed, ScheduleState::Pending)
             | (ScheduleState::Snoozed, ScheduleState::Dismissed)
             | (ScheduleState::Snoozed, ScheduleState::Cancelled)
@@ -427,7 +428,7 @@ pub fn transition(
             to.as_str()
         );
     }
-    if to == ScheduleState::Shown {
+    if to == ScheduleState::Shown && current.state != ScheduleState::Shown {
         let shown = tx
             .query_row(
                 "SELECT shown FROM day_counter WHERE local_date=?1",
@@ -442,6 +443,13 @@ pub fn transition(
         tx.execute(
             "INSERT INTO day_counter(local_date, shown) VALUES (?1, 1)
              ON CONFLICT(local_date) DO UPDATE SET shown=shown+1",
+            [&current.local_date],
+        )?;
+    }
+    if current.state == ScheduleState::Shown && to == ScheduleState::Snoozed {
+        tx.execute(
+            "UPDATE day_counter SET shown=CASE WHEN shown>0 THEN shown-1 ELSE 0 END
+             WHERE local_date=?1",
             [&current.local_date],
         )?;
     }
@@ -591,7 +599,7 @@ fn delivery_on_day(zone: Tz, policy: &SchedulePolicy, day: NaiveDate) -> Result<
     resolve_local(zone, target_day, target_minute)
 }
 
-fn evidence_revision(candidate: &Candidate) -> String {
+pub(crate) fn evidence_revision(candidate: &Candidate) -> String {
     let mut hasher = Sha256::new();
     hasher.update(format!("{:?}", candidate.kind).as_bytes());
     hasher.update([0xff]);
@@ -668,6 +676,94 @@ fn cancel_pending(tx: &Transaction<'_>, device: &str) -> Result<usize> {
          WHERE device=?1 AND state IN ('pending','snoozed')",
         [device],
     )?)
+}
+
+/// Cancel queued delivery for this device. `include_shown` also hides a card
+/// that was already claimed for today.
+pub fn cancel_open_rows(kb: &Kb, include_shown: bool) -> Result<usize> {
+    if !sidecar_path(kb).exists() {
+        return Ok(0);
+    }
+    let mut store = Store::open(kb)?;
+    let tx = store
+        .conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let sql = if include_shown {
+        "UPDATE schedule SET state='cancelled'
+         WHERE device=?1 AND state IN ('pending','snoozed','shown')"
+    } else {
+        "UPDATE schedule SET state='cancelled'
+         WHERE device=?1 AND state IN ('pending','snoozed')"
+    };
+    let n = tx.execute(sql, [&kb.device])?;
+    tx.commit()?;
+    Ok(n)
+}
+
+pub(crate) fn cancel_target(kb: &Kb, target: &str) -> Result<usize> {
+    if !sidecar_path(kb).exists() {
+        return Ok(0);
+    }
+    let mut store = Store::open(kb)?;
+    let tx = store
+        .conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let n = tx.execute(
+        "UPDATE schedule SET state='cancelled'
+         WHERE device=?1 AND target=?2 AND state IN ('pending','snoozed','shown')",
+        params![&kb.device, target],
+    )?;
+    tx.commit()?;
+    Ok(n)
+}
+
+pub(crate) fn restore_dismissed(kb: &Kb, key: &ScheduleKey) -> Result<ScheduledRow> {
+    let mut store = Store::open(kb)?;
+    let tx = store
+        .conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let current = load_key(&tx, key)?.context("unknown schedule row")?;
+    if current.device != kb.device {
+        bail!("schedule row belongs to another device");
+    }
+    if current.state != ScheduleState::Dismissed
+        && current.state != ScheduleState::Shown
+        && current.state != ScheduleState::Snoozed
+    {
+        bail!("only a dismissed, shown or snoozed occurrence can be restored");
+    }
+    let shown = tx
+        .query_row(
+            "SELECT shown FROM day_counter WHERE local_date=?1",
+            [&current.local_date],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    let next = if shown > 0 { "shown" } else { "pending" };
+    if next == "shown" && current.state != ScheduleState::Shown {
+        // Restoring a dismissed card that already counted toward today keeps the cap.
+    } else if next == "pending" && current.state == ScheduleState::Shown {
+        tx.execute(
+            "UPDATE day_counter SET shown=CASE WHEN shown>0 THEN shown-1 ELSE 0 END
+             WHERE local_date=?1",
+            [&current.local_date],
+        )?;
+    }
+    tx.execute(
+        "UPDATE schedule SET state=?1, snooze_until_utc=NULL
+         WHERE trigger=?2 AND target=?3 AND evidence_revision=?4 AND occurrence=?5",
+        params![
+            next,
+            key.trigger,
+            key.target,
+            key.evidence_revision,
+            key.occurrence
+        ],
+    )?;
+    let updated = load_key(&tx, key)?.context("restored schedule row")?;
+    tx.commit()?;
+    Ok(updated)
 }
 
 /// Persist bounded scheduling state for the current device. Never shows a card.

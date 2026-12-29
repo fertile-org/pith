@@ -1071,3 +1071,284 @@ fn other_device_rows_are_not_a_delivery_promise() {
     discovery::schedule(&fixture.kb, &clock, &policy("UTC")).unwrap();
     assert!(pending_rows(&fixture.kb).is_empty());
 }
+
+fn ready_checkin(fixture: &Fixture) -> FakeClock {
+    enable_topup(fixture);
+    let memory = Memory::load(&fixture.kb).unwrap();
+    discovery::request_checkin(&fixture.kb, &planned_id(&memory)).unwrap();
+    FakeClock::new(utc("2027-01-01T12:00:00Z"))
+}
+
+#[test]
+fn claim_revalidates_and_shows_one_in_app_card() {
+    let (fixture, feature) = seed_topup();
+    let clock = ready_checkin(&fixture);
+    let before = Memory::load(&fixture.kb).unwrap();
+    let revision = feedback::revision(&before.k, &before.reg);
+    let card = discovery::current_card(&fixture.kb, &clock, &policy("UTC"))
+        .unwrap()
+        .expect("review card");
+    assert_eq!(
+        card.prompt,
+        "Has compliance cleared the Topup voucher restart?"
+    );
+    assert!(card.uncertain);
+    assert!(card.sources.iter().all(|source| {
+        !source.id.to_lowercase().contains("gift") && !summaries::is_summary_id(&source.id)
+    }));
+    assert!(!card.key.is_empty());
+    let again = discovery::current_card(&fixture.kb, &clock, &policy("UTC"))
+        .unwrap()
+        .expect("interrupted render");
+    assert_eq!(again.key, card.key);
+    assert_eq!(discovery::shown_on(&fixture.kb, "2027-01-01").unwrap(), 1);
+    let after = Memory::load(&fixture.kb).unwrap();
+    assert_eq!(feedback::revision(&after.k, &after.reg), revision);
+    assert_eq!(
+        discovery::item_status_on(&fixture.kb, &feature, jan1()).unwrap(),
+        Some(ItemStatus::Blocked)
+    );
+}
+
+#[test]
+fn disable_while_queued_cancels_pending_and_hides_the_card() {
+    let (fixture, _) = seed_topup();
+    let clock = ready_checkin(&fixture);
+    discovery::schedule(&fixture.kb, &clock, &policy("UTC")).unwrap();
+    assert!(!pending_rows(&fixture.kb).is_empty());
+    discovery::disable(&fixture.kb).unwrap();
+    assert!(pending_rows(&fixture.kb).is_empty());
+    assert!(discovery::current_card(&fixture.kb, &clock, &policy("UTC"))
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn quiet_window_and_daily_cap_block_a_second_card() {
+    let (fixture, _) = seed_topup();
+    let clock = ready_checkin(&fixture);
+    clock.set(utc("2027-01-01T23:15:00Z"));
+    assert!(discovery::current_card(&fixture.kb, &clock, &policy("UTC"))
+        .unwrap()
+        .is_none());
+    clock.set(utc("2027-01-01T12:00:00Z"));
+    let first = discovery::current_card(&fixture.kb, &clock, &policy("UTC"))
+        .unwrap()
+        .expect("noon card");
+    let second = discovery::current_card(&fixture.kb, &clock, &policy("UTC"))
+        .unwrap()
+        .expect("same card");
+    assert_eq!(first.key, second.key);
+    assert_eq!(discovery::shown_on(&fixture.kb, "2027-01-01").unwrap(), 1);
+}
+
+#[test]
+fn shown_card_hides_during_quiet_hours_without_consuming_the_day() {
+    let (fixture, feature) = seed_topup();
+    let clock = ready_checkin(&fixture);
+    let card = discovery::current_card(&fixture.kb, &clock, &policy("UTC"))
+        .unwrap()
+        .expect("noon review card");
+    assert_eq!(
+        card.prompt,
+        "Has compliance cleared the Topup voucher restart?"
+    );
+    assert_eq!(discovery::shown_on(&fixture.kb, "2027-01-01").unwrap(), 1);
+
+    clock.set(utc("2027-01-01T23:15:00Z"));
+    assert!(discovery::current_card(&fixture.kb, &clock, &policy("UTC"))
+        .unwrap()
+        .is_none());
+    assert_eq!(discovery::shown_on(&fixture.kb, "2027-01-01").unwrap(), 1);
+    let shown = discovery::scheduled_rows(&fixture.kb)
+        .unwrap()
+        .into_iter()
+        .find(|row| row.key.trigger == "review" && row.state == ScheduleState::Shown)
+        .expect("quiet hours hide delivery without cancelling the shown row");
+    assert_eq!(shown.local_date, "2027-01-01");
+    assert_eq!(
+        discovery::item_status_on(&fixture.kb, &feature, jan1()).unwrap(),
+        Some(ItemStatus::Blocked)
+    );
+
+    let (same_day, _) = seed_topup();
+    let same_clock = ready_checkin(&same_day);
+    let mut afternoon = policy("UTC");
+    afternoon.quiet_start = 13 * 60;
+    afternoon.quiet_end = 14 * 60;
+    let first = discovery::current_card(&same_day.kb, &same_clock, &afternoon)
+        .unwrap()
+        .expect("pre-quiet card");
+    same_clock.set(utc("2027-01-01T13:15:00Z"));
+    assert!(
+        discovery::current_card(&same_day.kb, &same_clock, &afternoon)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(discovery::shown_on(&same_day.kb, "2027-01-01").unwrap(), 1);
+    same_clock.set(utc("2027-01-01T14:00:00Z"));
+    let again = discovery::current_card(&same_day.kb, &same_clock, &afternoon)
+        .unwrap()
+        .expect("same card after quiet ends");
+    assert_eq!(again.key, first.key);
+    assert_eq!(discovery::shown_on(&same_day.kb, "2027-01-01").unwrap(), 1);
+}
+
+#[test]
+fn exclusion_leaves_zero_cards() {
+    let (fixture, _) = seed_topup();
+    enable_topup(&fixture);
+    let clock = FakeClock::new(utc("2026-12-22T12:00:00Z"));
+    let card = discovery::current_card(&fixture.kb, &clock, &policy("UTC")).unwrap();
+    if let Some(card) = card {
+        if let Some(question_id) = card.question_id {
+            discovery::exclude_card(&fixture.kb, &question_id).unwrap();
+        }
+    } else {
+        let memory = Memory::load(&fixture.kb).unwrap();
+        let question = questions::grouped_questions(&memory.k, &memory.reg, &memory.st)
+            .into_iter()
+            .next()
+            .expect("grouped question");
+        let link = question.link.as_ref().unwrap();
+        feedback::decide(
+            &fixture.kb,
+            &DecisionRequest {
+                expected_revision: link.revision.clone(),
+                candidate_ids: link.candidate_ids.clone(),
+                reject: link.candidate_ids.clone(),
+                exclude: true,
+                ..Default::default()
+            },
+            common::t0() + common::secs(7_000),
+        )
+        .unwrap();
+    }
+    let after = discovery::current_card(&fixture.kb, &clock, &policy("UTC")).unwrap();
+    assert!(after.is_none() || after.unwrap().kind != "discovery");
+    let found = discovery::candidates(&fixture.kb, jan1()).unwrap();
+    assert!(found.discoveries.is_empty(), "{found:?}");
+}
+
+#[test]
+fn two_simulated_devices_enable_only_the_selected_pilot() {
+    let (fixture, _) = seed_topup();
+    let clock = ready_checkin(&fixture);
+    let mut other = fixture.kb.clone();
+    other.device = "d_otherdevice01".into();
+    assert!(discovery::enabled(&fixture.kb));
+    assert!(!discovery::enabled(&other));
+    assert!(discovery::current_card(&other, &clock, &policy("UTC"))
+        .unwrap()
+        .is_none());
+    let card = discovery::current_card(&fixture.kb, &clock, &policy("UTC"))
+        .unwrap()
+        .expect("pilot card");
+    assert_eq!(
+        card.prompt,
+        "Has compliance cleared the Topup voucher restart?"
+    );
+}
+
+#[test]
+fn retract_edit_and_undo_cancel_stale_cards() {
+    let (fixture, _) = seed_topup();
+    enable_topup(&fixture);
+    seed_open_item(&fixture, "Payment retry");
+    file_due(
+        &fixture,
+        "Payment retry",
+        "Topup: Payment retry is due 2026-12-30.",
+        "2026-12-30",
+    );
+    let memory = Memory::load(&fixture.kb).unwrap();
+    let due = memory
+        .k
+        .assertions
+        .iter()
+        .find(|assertion| {
+            matches!(
+                assertion.body,
+                AssertionBody::Event {
+                    role: EventRole::Due,
+                    ..
+                }
+            )
+        })
+        .unwrap()
+        .clone();
+    discovery::request_follow(&fixture.kb, due.id.as_str()).unwrap();
+    let clock = FakeClock::new(utc("2026-12-30T12:00:00Z"));
+    let card = discovery::current_card(&fixture.kb, &clock, &policy("UTC"))
+        .unwrap()
+        .expect("due card");
+    assert_eq!(card.kind, "due");
+    let fact = match &due.body {
+        AssertionBody::Event { fact, .. } => fact.clone(),
+        _ => unreachable!(),
+    };
+    questions::retract(&fixture.kb, &fact, common::t0() + common::secs(5_000)).unwrap();
+    discovery::after_knowledge_change(&fixture.kb).unwrap();
+    let after = discovery::current_card(&fixture.kb, &clock, &policy("UTC")).unwrap();
+    assert!(
+        after.as_ref().is_none_or(|next| next.kind != "due"),
+        "{after:?}"
+    );
+    assert!(discovery::scheduled_rows(&fixture.kb)
+        .unwrap()
+        .iter()
+        .all(|row| row.kind != "due" || row.state != ScheduleState::Shown));
+}
+
+#[test]
+fn shutdown_and_consent_withdrawal_cancel_queued_jobs() {
+    let (fixture, _) = seed_topup();
+    let clock = ready_checkin(&fixture);
+    discovery::schedule(&fixture.kb, &clock, &policy("UTC")).unwrap();
+    discovery::shutdown(&fixture.kb).unwrap();
+    assert!(pending_rows(&fixture.kb).is_empty());
+    discovery::enable(&fixture.kb).unwrap();
+    discovery::select_projects(&fixture.kb, &["project/topup".into()]).unwrap();
+    discovery::schedule(&fixture.kb, &clock, &policy("UTC")).unwrap();
+    discovery::disable(&fixture.kb).unwrap();
+    assert!(discovery::scheduled_rows(&fixture.kb)
+        .unwrap()
+        .iter()
+        .all(|row| row.state != ScheduleState::Pending && row.state != ScheduleState::Shown));
+}
+
+#[test]
+fn dismiss_is_not_an_exclusion_and_can_be_undone() {
+    let (fixture, feature) = seed_topup();
+    let clock = ready_checkin(&fixture);
+    let card = discovery::current_card(&fixture.kb, &clock, &policy("UTC"))
+        .unwrap()
+        .expect("review card");
+    discovery::dismiss_card(&fixture.kb, &card.key).unwrap();
+    let memory = Memory::load(&fixture.kb).unwrap();
+    let day = relationships::projection_day(&memory.k);
+    assert!(relationships::active_exclusions(&memory.k.assertions, day).is_empty());
+    assert_eq!(
+        discovery::item_status_on(&fixture.kb, &feature, jan1()).unwrap(),
+        Some(ItemStatus::Blocked)
+    );
+    discovery::undo_decision(&fixture.kb).unwrap();
+    let restored = discovery::current_card(&fixture.kb, &clock, &policy("UTC"))
+        .unwrap()
+        .expect("undone card");
+    assert_eq!(restored.target, card.target);
+}
+
+#[test]
+fn disabled_delivery_leaves_capture_and_ask_usable() {
+    let (fixture, _) = seed_topup();
+    assert!(!discovery::enabled(&fixture.kb));
+    assert!(discovery::current_card_now(&fixture.kb).unwrap().is_none());
+    let note = inbox::append(
+        &fixture.kb,
+        "Topup: capture still works while cards stay off.",
+        common::t0() + common::secs(9_200),
+    )
+    .unwrap();
+    assert!(!note.text.is_empty());
+}

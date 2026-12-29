@@ -1387,6 +1387,155 @@ async fn external_lock(state: State<'_, AppState>) -> Result<pith_core::external
 }
 
 #[tauri::command]
+async fn discoveries_status(
+    state: State<'_, AppState>,
+) -> Result<pith_core::discovery::DeliveryStatus, String> {
+    let kb = open_kb(&state)?;
+    block(move || pith_core::discovery::delivery_status(&kb)).await
+}
+
+#[tauri::command]
+async fn discoveries_enable(
+    state: State<'_, AppState>,
+) -> Result<pith_core::discovery::DeliveryStatus, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        pith_core::discovery::enable(&kb)?;
+        pith_core::discovery::delivery_status(&kb)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn discoveries_disable(
+    state: State<'_, AppState>,
+) -> Result<pith_core::discovery::DeliveryStatus, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        pith_core::discovery::disable(&kb)?;
+        pith_core::discovery::delivery_status(&kb)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn discoveries_pause(
+    state: State<'_, AppState>,
+) -> Result<pith_core::discovery::DeliveryStatus, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        pith_core::discovery::pause(&kb)?;
+        pith_core::discovery::delivery_status(&kb)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn discoveries_resume(
+    state: State<'_, AppState>,
+) -> Result<pith_core::discovery::DeliveryStatus, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        pith_core::discovery::resume(&kb)?;
+        pith_core::discovery::delivery_status(&kb)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn discoveries_set_quiet(
+    state: State<'_, AppState>,
+    start: u16,
+    end: u16,
+) -> Result<pith_core::discovery::DeliveryStatus, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        pith_core::discovery::set_quiet_hours(&kb, start, end)?;
+        pith_core::discovery::delivery_status(&kb)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn discoveries_select_projects(
+    state: State<'_, AppState>,
+    projects: Vec<String>,
+) -> Result<pith_core::discovery::DeliveryStatus, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        pith_core::discovery::select_projects(&kb, &projects)?;
+        pith_core::discovery::delivery_status(&kb)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn discoveries_card(
+    state: State<'_, AppState>,
+) -> Result<Option<pith_core::discovery::FollowUpCard>, String> {
+    let kb = open_kb(&state)?;
+    block(move || pith_core::discovery::current_card_now(&kb)).await
+}
+
+#[tauri::command]
+async fn discoveries_dismiss(
+    state: State<'_, AppState>,
+    key: String,
+) -> Result<pith_core::discovery::OwnerDecision, String> {
+    let kb = open_kb(&state)?;
+    block(move || pith_core::discovery::dismiss_card(&kb, &key)).await
+}
+
+#[tauri::command]
+async fn discoveries_snooze(
+    state: State<'_, AppState>,
+    key: String,
+    until_utc: Option<i64>,
+) -> Result<pith_core::discovery::OwnerDecision, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        let until = until_utc.unwrap_or_else(|| chrono::Utc::now().timestamp() + 3 * 3600);
+        pith_core::discovery::snooze_card(&kb, &key, until)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn discoveries_stop(
+    state: State<'_, AppState>,
+    target: String,
+) -> Result<pith_core::discovery::OwnerDecision, String> {
+    let kb = open_kb(&state)?;
+    block(move || pith_core::discovery::stop_suggesting(&kb, &target)).await
+}
+
+#[tauri::command]
+async fn discoveries_exclude(
+    state: State<'_, AppState>,
+    question_id: String,
+) -> Result<pith_core::discovery::OwnerDecision, String> {
+    let kb = open_kb(&state)?;
+    block(move || pith_core::discovery::exclude_card(&kb, &question_id)).await
+}
+
+#[tauri::command]
+async fn discoveries_undo(
+    state: State<'_, AppState>,
+) -> Result<Option<pith_core::discovery::OwnerDecision>, String> {
+    let kb = open_kb(&state)?;
+    block(move || pith_core::discovery::undo_decision(&kb)).await
+}
+
+#[tauri::command]
+async fn discoveries_open_source(
+    state: State<'_, AppState>,
+    source_id: String,
+) -> Result<String, String> {
+    let kb = open_kb(&state)?;
+    block(move || pith_core::discovery::open_source(&kb, &source_id)).await
+}
+
+#[tauri::command]
 async fn capture_show(app: AppHandle) -> Result<(), String> {
     show_capture(&app);
     Ok(())
@@ -1502,6 +1651,20 @@ pub fn run() {
             external_status,
             external_revoke,
             external_lock,
+            discoveries_status,
+            discoveries_enable,
+            discoveries_disable,
+            discoveries_pause,
+            discoveries_resume,
+            discoveries_set_quiet,
+            discoveries_select_projects,
+            discoveries_card,
+            discoveries_dismiss,
+            discoveries_snooze,
+            discoveries_stop,
+            discoveries_exclude,
+            discoveries_undo,
+            discoveries_open_source,
             capture_show,
             capture_hide,
         ])
@@ -1511,6 +1674,9 @@ pub fn run() {
             if matches!(event, tauri::RunEvent::Exit) {
                 if let Some(state) = app.try_state::<AppState>() {
                     if let Ok(mut guard) = state.inner.lock() {
+                        if let Some(kb) = guard.kb.clone() {
+                            let _ = pith_core::discovery::shutdown(&kb);
+                        }
                         guard.external.shutdown();
                     }
                 }

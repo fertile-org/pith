@@ -192,6 +192,11 @@ function installBackend() {
             version++
             emit()
             return { batch: "b_undo" }
+          case "discoveries_status":
+            return { enabled: false, paused: false, device: "test", selected_device: null, epoch: 0,
+              quiet_start: 1320, quiet_end: 480, timezone: "UTC", projects: [], pending: 0, shown_today: 0, last_decision: null }
+          case "discoveries_card":
+            return null
           default: throw Error(`Unexpected Tauri command ${command}`)
         }
       },

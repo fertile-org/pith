@@ -495,6 +495,7 @@ pub fn reconcile(kb: &Kb) -> Result<()> {
     }
     let _ = kind_rank(KIND_MAINTENANCE);
     let _ = crate::summaries::after_change(kb);
+    let _ = crate::discovery::after_knowledge_change(kb);
     if crate::discovery::enabled(kb) {
         let revision = crate::memory::Memory::load(kb)
             .ok()
@@ -513,6 +514,7 @@ pub fn reconcile(kb: &Kb) -> Result<()> {
 }
 
 pub fn close(kb: &Kb) -> Result<()> {
+    let _ = crate::discovery::shutdown(kb);
     let jobs = Jobs::open(kb)?;
     jobs.set_closed(true)
 }

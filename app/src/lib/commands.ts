@@ -573,6 +573,85 @@ export function externalLock(): Promise<ExternalStatus> {
   return invoke("external_lock");
 }
 
+export type CardSource = { id: string; note: string | null };
+export type FollowUpCard = {
+  key: string;
+  trigger: string;
+  target: string;
+  evidence_revision: string;
+  occurrence: string;
+  kind: string;
+  prompt: string;
+  uncertain: boolean;
+  sources: CardSource[];
+  project: string | null;
+  local_date: string;
+  question_id: string | null;
+};
+export type OwnerDecision = {
+  kind: string;
+  target: string;
+  key: { trigger: string; target: string; evidence_revision: string; occurrence: string } | null;
+  batch: string | null;
+};
+export type DiscoveryStatus = {
+  enabled: boolean;
+  paused: boolean;
+  device: string;
+  selected_device: string | null;
+  epoch: number;
+  quiet_start: number;
+  quiet_end: number;
+  timezone: string;
+  projects: string[];
+  pending: number;
+  shown_today: number;
+  last_decision: OwnerDecision | null;
+};
+
+export function discoveriesStatus(): Promise<DiscoveryStatus> {
+  return invoke("discoveries_status");
+}
+export function discoveriesEnable(): Promise<DiscoveryStatus> {
+  return invoke("discoveries_enable");
+}
+export function discoveriesDisable(): Promise<DiscoveryStatus> {
+  return invoke("discoveries_disable");
+}
+export function discoveriesPause(): Promise<DiscoveryStatus> {
+  return invoke("discoveries_pause");
+}
+export function discoveriesResume(): Promise<DiscoveryStatus> {
+  return invoke("discoveries_resume");
+}
+export function discoveriesSetQuiet(start: number, end: number): Promise<DiscoveryStatus> {
+  return invoke("discoveries_set_quiet", { start, end });
+}
+export function discoveriesSelectProjects(projects: string[]): Promise<DiscoveryStatus> {
+  return invoke("discoveries_select_projects", { projects });
+}
+export function discoveriesCard(): Promise<FollowUpCard | null> {
+  return invoke("discoveries_card");
+}
+export function discoveriesDismiss(key: string): Promise<OwnerDecision> {
+  return invoke("discoveries_dismiss", { key });
+}
+export function discoveriesSnooze(key: string, untilUtc?: number): Promise<OwnerDecision> {
+  return invoke("discoveries_snooze", { key, untilUtc: untilUtc ?? null });
+}
+export function discoveriesStop(target: string): Promise<OwnerDecision> {
+  return invoke("discoveries_stop", { target });
+}
+export function discoveriesExclude(questionId: string): Promise<OwnerDecision> {
+  return invoke("discoveries_exclude", { questionId });
+}
+export function discoveriesUndo(): Promise<OwnerDecision | null> {
+  return invoke("discoveries_undo");
+}
+export function discoveriesOpenSource(sourceId: string): Promise<string> {
+  return invoke("discoveries_open_source", { sourceId });
+}
+
 export type WorkMerge = { primary: string; secondary: string; batch: string };
 
 export type EditTarget = {

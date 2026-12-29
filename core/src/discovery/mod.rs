@@ -1,12 +1,18 @@
 //! Opt-in follow-ups derived from active evidence.
 //!
 //! Discoveries, deadlines and conditional reviews stay separate. The setting is
-//! disabled per knowledge base and per device by default. Scheduling persists
-//! local pending rows only. This module never shows a card, requests
-//! notification permission, or opens a real client.
+//! disabled per knowledge base and per device by default. Delivery is in-app
+//! only: one selected device, one card per local day, and no operating-system
+//! notification.
 
+mod delivery;
 mod schedule;
 
+pub use delivery::{
+    after_knowledge_change, cancel_stale, current_card, current_card_now, dismiss_card,
+    exclude_card, open_source, shutdown, snooze_card, status as delivery_status, stop_suggesting,
+    undo_decision, CardSource, DeliveryStatus, FollowUpCard, OwnerDecision,
+};
 pub use schedule::{
     dismiss, drain, mark_shown, recompute_timezone, reschedule, schedule, scheduled_rows, shown_on,
     sidecar_path, snooze, transition, Clock, FakeClock, ScheduleKey, SchedulePolicy,
@@ -90,6 +96,12 @@ struct Control {
     deliver_minute: Option<u16>,
     #[serde(default)]
     day_first: Option<bool>,
+    #[serde(default)]
+    paused: bool,
+    #[serde(default)]
+    epoch: u64,
+    #[serde(default)]
+    stopped: Vec<String>,
 }
 
 fn control_path(kb: &Kb) -> PathBuf {
@@ -105,9 +117,11 @@ fn load_control(kb: &Kb) -> Control {
 
 fn save_control(kb: &Kb, control: &Control) -> Result<()> {
     std::fs::create_dir_all(kb.pith_dir())?;
+    let mut next = control.clone();
+    next.epoch = control.epoch.saturating_add(1);
     let path = control_path(kb);
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(control)?)?;
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&next)?)?;
     std::fs::rename(&tmp, &path).with_context(|| format!("saving {}", path.display()))?;
     Ok(())
 }
@@ -118,9 +132,26 @@ pub fn enabled(kb: &Kb) -> bool {
     control.kb_enabled && control.device.as_deref() == Some(kb.device.as_str())
 }
 
+pub fn paused(kb: &Kb) -> bool {
+    load_control(kb).paused
+}
+
+pub(crate) fn settings_epoch(kb: &Kb) -> u64 {
+    load_control(kb).epoch
+}
+
+pub(crate) fn selected_device(kb: &Kb) -> Option<String> {
+    load_control(kb).device
+}
+
+pub(crate) fn stopped_targets(kb: &Kb) -> Vec<String> {
+    load_control(kb).stopped
+}
+
 pub fn enable(kb: &Kb) -> Result<()> {
     let mut control = load_control(kb);
     control.kb_enabled = true;
+    control.paused = false;
     control.device = Some(kb.device.clone());
     save_control(kb, &control)
 }
@@ -128,7 +159,40 @@ pub fn enable(kb: &Kb) -> Result<()> {
 pub fn disable(kb: &Kb) -> Result<()> {
     let mut control = load_control(kb);
     control.kb_enabled = false;
+    control.paused = false;
     control.device = None;
+    save_control(kb, &control)?;
+    let _ = schedule::cancel_open_rows(kb, true);
+    Ok(())
+}
+
+pub fn pause(kb: &Kb) -> Result<()> {
+    let mut control = load_control(kb);
+    control.paused = true;
+    save_control(kb, &control)?;
+    let _ = schedule::cancel_open_rows(kb, false);
+    Ok(())
+}
+
+pub fn resume(kb: &Kb) -> Result<()> {
+    let mut control = load_control(kb);
+    control.paused = false;
+    save_control(kb, &control)
+}
+
+pub(crate) fn stop_target(kb: &Kb, target: &str) -> Result<()> {
+    let mut control = load_control(kb);
+    if !control.stopped.iter().any(|id| id == target) {
+        control.stopped.push(target.to_owned());
+    }
+    save_control(kb, &control)?;
+    let _ = schedule::cancel_target(kb, target);
+    Ok(())
+}
+
+pub(crate) fn resume_target(kb: &Kb, target: &str) -> Result<()> {
+    let mut control = load_control(kb);
+    control.stopped.retain(|id| id != target);
     save_control(kb, &control)
 }
 
@@ -349,6 +413,13 @@ fn deadlines(
         if skip.skip_assertion(pending.assertion) || skip.skip_item(&pending.item) {
             continue;
         }
+        if control
+            .stopped
+            .iter()
+            .any(|id| id == pending.assertion.id.as_str())
+        {
+            continue;
+        }
         if !pending.confirmed {
             continue;
         }
@@ -394,6 +465,13 @@ fn reviews(memory: &Memory, control: &Control, skip: &SkipIndex<'_>) -> Vec<Cand
             continue;
         };
         if skip.skip_assertion(plan.assertion) || skip.skip_item(&plan.item) {
+            continue;
+        }
+        if control
+            .stopped
+            .iter()
+            .any(|id| id == plan.assertion.id.as_str())
+        {
             continue;
         }
         let project = item_project(&memory.st, &plan.item, &memory.reg);
@@ -497,6 +575,13 @@ fn discoveries(
         };
         let project = link.project.as_ref().map(|id| id.to_string());
         if !in_selected(project.as_deref(), &control.projects) {
+            continue;
+        }
+        if control
+            .stopped
+            .iter()
+            .any(|id| id == &link.parent.to_string())
+        {
             continue;
         }
         if gift_leak(project.as_deref(), &question.prompt) {

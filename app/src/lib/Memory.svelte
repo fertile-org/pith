@@ -7,6 +7,7 @@
     type RegistryAction, type RegistryPreview,
   } from "./commands";
   import { errorMessage, identityChanges, needsRefresh } from "./memory";
+  import Discoveries from "./Discoveries.svelte";
 
   let { revision }: { revision: number } = $props();
   const kinds: Record<string, string> = {
@@ -244,6 +245,7 @@
   <p class="muted">Inspect what Pith has learned. Forgetting, excluding, editing and undoing change what Pith uses;
     they do not delete source notes or remove anything from Git history.</p>
   {#if notice}<p class="muted" role="status">{notice}</p>{/if}
+  <Discoveries {revision} />
   {#if summaries.length}
     <section class="card" aria-label="Current summaries">
       <h2>Current summaries</h2>
