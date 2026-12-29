@@ -300,6 +300,72 @@ CREATE VIRTUAL TABLE vectors USING vec0(generation_id INTEGER PARTITION KEY,
             Ok(rowid)
         }
 
+        pub fn active_generation(&self) -> Result<Option<String>> {
+            Ok(self
+                .conn
+                .query_row("SELECT id FROM generations WHERE active=1", [], |r| {
+                    r.get(0)
+                })
+                .optional()?)
+        }
+
+        pub fn ensure_generation(&mut self, spec: &GenerationSpec) -> Result<i64> {
+            anyhow::ensure!(!spec.id.is_empty(), "generation id is empty");
+            if let Ok(id) = self.validate_generation(&spec.id) {
+                return Ok(id);
+            }
+            self.put_generation(spec, false)
+        }
+
+        pub fn object_revision(&self, generation: &str, object_id: &str) -> Result<Option<String>> {
+            Ok(self
+                .conn
+                .query_row(
+                    "SELECT revision FROM passages WHERE generation=?1 AND object_id=?2 LIMIT 1",
+                    params![generation, object_id],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        }
+
+        pub fn remove_object(&mut self, generation: &str, object_id: &str) -> Result<()> {
+            let tx = self.conn.transaction()?;
+            let mut stmt =
+                tx.prepare("SELECT rowid FROM passages WHERE generation=?1 AND object_id=?2")?;
+            let rowids: Vec<i64> = stmt
+                .query_map(params![generation, object_id], |r| r.get(0))?
+                .collect::<std::result::Result<_, _>>()?;
+            drop(stmt);
+            for rowid in rowids {
+                tx.execute("DELETE FROM vectors WHERE rowid=?1", [rowid])?;
+                tx.execute("DELETE FROM passages WHERE rowid=?1", [rowid])?;
+            }
+            tx.commit()?;
+            Ok(())
+        }
+
+        pub fn remove_superseded(
+            &mut self,
+            generation: &str,
+            object_id: &str,
+            keep_revision: &str,
+        ) -> Result<()> {
+            let tx = self.conn.transaction()?;
+            let mut stmt = tx.prepare(
+                "SELECT rowid FROM passages WHERE generation=?1 AND object_id=?2 AND revision!=?3",
+            )?;
+            let rowids: Vec<i64> = stmt
+                .query_map(params![generation, object_id, keep_revision], |r| r.get(0))?
+                .collect::<std::result::Result<_, _>>()?;
+            drop(stmt);
+            for rowid in rowids {
+                tx.execute("DELETE FROM vectors WHERE rowid=?1", [rowid])?;
+                tx.execute("DELETE FROM passages WHERE rowid=?1", [rowid])?;
+            }
+            tx.commit()?;
+            Ok(())
+        }
+
         pub fn delete_passage(
             &mut self,
             generation: &str,

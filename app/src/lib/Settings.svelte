@@ -11,11 +11,19 @@
     kbOpen,
     ownerAddAliases,
     ownerGet,
+    semanticDefer,
+    semanticDisable,
+    semanticDownload,
+    semanticPause,
+    semanticRemove,
+    semanticRetry,
+    semanticStatus,
     splitAliases,
     type Config,
     type ConnectorInfo,
     type OwnerInfo,
     type Provider,
+    type SemanticStatus,
   } from "./commands";
   import Appearance from "./Appearance.svelte";
   import Hotkey from "./Hotkey.svelte";
@@ -34,11 +42,12 @@
   };
   let { onKbPath }: Props = $props();
 
-  type Tab = "connectors" | "kb" | "filing" | "you" | "appearance";
+  type Tab = "connectors" | "kb" | "filing" | "embeddings" | "you" | "appearance";
   const TABS: [Tab, string][] = [
     ["connectors", "Connectors"],
     ["kb", "Knowledge base"],
     ["filing", "Filing"],
+    ["embeddings", "Embeddings"],
     ["you", "You & hotkey"],
     ["appearance", "Appearance"],
   ];
@@ -97,6 +106,36 @@
   let owner = $state<OwnerInfo | null>(null);
   let aliasDraft = $state("");
   let ownerBusy = $state(false);
+  let semantic = $state<SemanticStatus | null>(null);
+  let semanticBusy = $state(false);
+
+  function formatBytes(n: number): string {
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  async function refreshSemantic() {
+    semantic = await semanticStatus();
+  }
+
+  async function runSemantic(action: () => Promise<SemanticStatus>) {
+    semanticBusy = true;
+    error = "";
+    notice = "";
+    try {
+      semantic = await action();
+    } catch (err) {
+      error = message(err);
+      try {
+        await refreshSemantic();
+      } catch {
+        /* keep the action error */
+      }
+    } finally {
+      semanticBusy = false;
+    }
+  }
 
   function message(err: unknown): string {
     if (typeof err === "string") return err;
@@ -148,6 +187,7 @@
       const cfg = await configGet();
       applyConfig(cfg);
       owner = await ownerGet();
+      await refreshSemantic();
     } catch (err) {
       error = message(err);
     } finally {
@@ -425,6 +465,71 @@
           </div>
           <button class="btn" type="button" onclick={() => void changeKb()}>Change</button>
         </div>
+      </section>
+    {:else if tab === "embeddings"}
+      <section id="embeddings" class="settings-section">
+        <h2>Local embeddings</h2>
+        <p class="muted">
+          Search stays lexical until you opt in. Download starts only after you choose Download.
+          Nothing is sent to a cloud embedding service.
+        </p>
+        {#if semantic}
+          <div class="card settings-card">
+            <div>
+              <b>Download size</b>
+              <div class="muted">{formatBytes(semantic.download_bytes)}</div>
+            </div>
+          </div>
+          <div class="card settings-card">
+            <div>
+              <b>License</b>
+              <div class="muted">{semantic.license}</div>
+            </div>
+          </div>
+          <div class="card settings-card">
+            <div>
+              <b>Local storage estimate</b>
+              <div class="muted">{formatBytes(semantic.storage_bytes)}</div>
+            </div>
+          </div>
+          <div class="card settings-card">
+            <div>
+              <b>Provider</b>
+              <div class="muted">{semantic.provider}</div>
+            </div>
+          </div>
+          <div class="card settings-card">
+            <div>
+              <b>Progress</b>
+              <div class="muted">
+                {formatBytes(semantic.progress_bytes)} / {formatBytes(semantic.progress_total)}
+                {#if semantic.downloaded} · verified locally{/if}
+                {#if semantic.paused} · paused{/if}
+                {#if semantic.deferred} · deferred{/if}
+                {#if semantic.disabled} · disabled{/if}
+              </div>
+              {#if semantic.error}
+                <p class="form-error" role="alert">{semantic.error}</p>
+              {/if}
+            </div>
+          </div>
+          <div class="row">
+            <button class="btn btn-primary" type="button" disabled={semanticBusy || semantic.disabled}
+              onclick={() => void runSemantic(semanticDownload)}>Download</button>
+            <button class="btn" type="button" disabled={semanticBusy}
+              onclick={() => void runSemantic(semanticPause)}>Pause</button>
+            <button class="btn" type="button" disabled={semanticBusy || semantic.disabled}
+              onclick={() => void runSemantic(semanticRetry)}>Retry</button>
+            <button class="btn" type="button" disabled={semanticBusy}
+              onclick={() => void runSemantic(semanticDefer)}>Defer</button>
+            <button class="btn" type="button" disabled={semanticBusy}
+              onclick={() => void runSemantic(semanticDisable)}>Disable</button>
+            <button class="btn" type="button" disabled={semanticBusy}
+              onclick={() => void runSemantic(semanticRemove)}>Remove</button>
+          </div>
+        {:else}
+          <p class="muted">Loading embedding status…</p>
+        {/if}
       </section>
     {:else if tab === "filing"}
       <section id="filing" class="settings-section">

@@ -39,3 +39,5 @@ ort = { version = "=2.0.0-rc.15", optional = true }
 # default-features disabled so the Hub HTTP client cannot download tokenizers at runtime.
 tokenizers = { version = "=0.23.2", optional = true, default-features = false, features = ["onig"] }
 sqlite-vec = { version = "=0.1.9", optional = true }
+# Opt-in model download only. Launch never fetches weights.
+ureq = "3.6.1"

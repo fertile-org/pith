@@ -73,6 +73,8 @@ impl Kb {
         let kb = Kb { root: root.to_path_buf(), device };
         fs::create_dir_all(kb.inbox_dir())?;
         fs::create_dir_all(kb.facts_dir())?;
+        let _ = crate::jobs::reopen(&kb);
+        let _ = crate::jobs::reconcile(&kb);
         Ok(kb)
     }
 

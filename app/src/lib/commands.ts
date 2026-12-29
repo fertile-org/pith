@@ -453,6 +453,43 @@ export function restartApp(): Promise<void> {
   return invoke("restart_app");
 }
 
+export type SemanticStatus = {
+  opted_in: boolean;
+  paused: boolean;
+  deferred: boolean;
+  disabled: boolean;
+  downloaded: boolean;
+  download_bytes: number;
+  license: string;
+  storage_bytes: number;
+  provider: string;
+  progress_bytes: number;
+  progress_total: number;
+  error: string | null;
+};
+
+export function semanticStatus(): Promise<SemanticStatus> {
+  return invoke("semantic_status");
+}
+export function semanticDownload(): Promise<SemanticStatus> {
+  return invoke("semantic_download");
+}
+export function semanticPause(): Promise<SemanticStatus> {
+  return invoke("semantic_pause");
+}
+export function semanticRetry(): Promise<SemanticStatus> {
+  return invoke("semantic_retry");
+}
+export function semanticDefer(): Promise<SemanticStatus> {
+  return invoke("semantic_defer");
+}
+export function semanticDisable(): Promise<SemanticStatus> {
+  return invoke("semantic_disable");
+}
+export function semanticRemove(): Promise<SemanticStatus> {
+  return invoke("semantic_remove");
+}
+
 export type WorkMerge = { primary: string; secondary: string; batch: string };
 
 export type EditTarget = {

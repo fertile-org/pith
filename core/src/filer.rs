@@ -342,7 +342,9 @@ fn rebuild_locked(kb: &Kb) -> Result<()> {
     let reg = Registry::from_knowledge(&k);
     let st = state::compute(&k, &notes, &reg);
     views::write_all_from(kb, &st, &reg, &notes, &k)?;
-    index::rebuild(kb, &k, &notes, &st)
+    index::rebuild(kb, &k, &notes, &st)?;
+    let _ = crate::jobs::reconcile(kb);
+    Ok(())
 }
 
 /// After any write to the facts: refresh derived files, then commit. A git
@@ -355,7 +357,9 @@ pub fn after_write(kb: &Kb, message: &str) -> Result<CommitOutcome> {
 pub(crate) fn after_write_locked(kb: &Kb, message: &str) -> Result<CommitOutcome> {
     let m = crate::memory::Memory::shared(kb)?;
     index::refresh_locked(kb, &m.k, &m.notes, &m.st)?;
-    write_views_and_commit(kb, &m, message)
+    let commit = write_views_and_commit(kb, &m, message)?;
+    let _ = crate::jobs::reconcile(kb);
+    Ok(commit)
 }
 
 fn after_filing_locked(kb: &Kb, before: &crate::memory::Memory, message: &str) -> Result<CommitOutcome> {
@@ -363,7 +367,9 @@ fn after_filing_locked(kb: &Kb, before: &crate::memory::Memory, message: &str) -
     if index::append_locked(kb, before, &m)?.is_none() {
         index::refresh_locked(kb, &m.k, &m.notes, &m.st)?;
     }
-    write_views_and_commit(kb, &m, message)
+    let commit = write_views_and_commit(kb, &m, message)?;
+    let _ = crate::jobs::reconcile(kb);
+    Ok(commit)
 }
 
 fn write_views_and_commit(kb: &Kb, m: &crate::memory::Memory, message: &str) -> Result<CommitOutcome> {
@@ -440,9 +446,13 @@ pub fn run_worker(kb: &Kb, model: &dyn Model, cfg: &Config) -> Result<()> {
                 r.no_facts,
                 r.failed.len(),
                 r.commit
-                )
+                );
+                let _ = crate::jobs::drain(kb, 8);
             }
-            Ok(None) => backoff = 0,
+            Ok(None) => {
+                backoff = 0;
+                let _ = crate::jobs::after_sync(kb);
+            }
             Err(e) => {
                 eprintln!("pith worker: {e:#}");
                 backoff = next_error_backoff(backoff);

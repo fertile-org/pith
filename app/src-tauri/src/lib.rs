@@ -1214,6 +1214,57 @@ async fn owner_add_aliases(state: State<'_, AppState>, aliases: Vec<String>) -> 
 }
 
 #[tauri::command]
+async fn semantic_status() -> Result<pith_core::semantic::AssetStatus, String> {
+    block(pith_core::semantic::status).await
+}
+
+#[tauri::command]
+async fn semantic_download() -> Result<pith_core::semantic::AssetStatus, String> {
+    block(|| {
+        pith_core::semantic::assets::clear_cancel();
+        pith_core::semantic::download_opt_in(pith_core::semantic::assets::cancel_flag())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn semantic_pause() -> Result<pith_core::semantic::AssetStatus, String> {
+    block(|| {
+        pith_core::semantic::assets::request_cancel();
+        pith_core::semantic::pause()
+    })
+    .await
+}
+
+#[tauri::command]
+async fn semantic_retry() -> Result<pith_core::semantic::AssetStatus, String> {
+    block(|| {
+        pith_core::semantic::assets::clear_cancel();
+        pith_core::semantic::download_opt_in(pith_core::semantic::assets::cancel_flag())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn semantic_defer() -> Result<pith_core::semantic::AssetStatus, String> {
+    block(pith_core::semantic::defer).await
+}
+
+#[tauri::command]
+async fn semantic_disable() -> Result<pith_core::semantic::AssetStatus, String> {
+    block(pith_core::semantic::disable).await
+}
+
+#[tauri::command]
+async fn semantic_remove() -> Result<pith_core::semantic::AssetStatus, String> {
+    block(|| {
+        pith_core::semantic::assets::request_cancel();
+        pith_core::semantic::remove()
+    })
+    .await
+}
+
+#[tauri::command]
 async fn capture_show(app: AppHandle) -> Result<(), String> {
     show_capture(&app);
     Ok(())
@@ -1310,6 +1361,13 @@ pub fn run() {
             connector_test,
             owner_get,
             owner_add_aliases,
+            semantic_status,
+            semantic_download,
+            semantic_pause,
+            semantic_retry,
+            semantic_defer,
+            semantic_disable,
+            semantic_remove,
             capture_show,
             capture_hide,
         ])

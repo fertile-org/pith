@@ -611,3 +611,798 @@ mod vectors {
         assert!(bytes > 0);
     }
 }
+
+fn drain_all(kb: &pith_core::kb::Kb) {
+    pith_core::jobs::reconcile(kb).unwrap();
+    for _ in 0..8 {
+        let n = pith_core::jobs::drain(kb, 32).unwrap();
+        if n == 0 {
+            break;
+        }
+    }
+}
+
+fn note_object(id: &pith_core::ids::NoteId) -> String {
+    format!("note:{}", id.as_str())
+}
+
+#[test]
+fn jobs_db_is_separate_and_uses_composite_primary_key() {
+    let (_dir, kb) = disposable_kb();
+    pith_core::jobs::reconcile(&kb).unwrap();
+    let path = pith_core::jobs::jobs_path(&kb);
+    assert!(path.ends_with(".pith/jobs.sqlite"));
+    assert_ne!(path, pith_core::semantic::sidecar_path(&kb));
+    let sql = pith_core::jobs::Jobs::open(&kb)
+        .unwrap()
+        .schema_sql()
+        .unwrap();
+    let compact = sql.to_ascii_lowercase().replace([' ', '\n'], "");
+    assert!(
+        compact.contains("primarykey(kind,object_id,revision,generation)"),
+        "{sql}"
+    );
+}
+
+#[test]
+fn late_jobs_cannot_publish_over_a_newer_revision() {
+    let (_dir, kb) = disposable_kb();
+    let at = chrono::DateTime::parse_from_rfc3339("2026-12-12T10:00:00+07:00").unwrap();
+    let note = pith_core::inbox::append(&kb, "Payment retry is blocked", at).unwrap();
+    drain_all(&kb);
+    let object_id = note_object(&note.id);
+    let generation = pith_core::jobs::Jobs::open(&kb)
+        .unwrap()
+        .active_generation()
+        .unwrap();
+    let current = pith_core::semantic::published_revision(&kb, &object_id)
+        .unwrap()
+        .expect("note should publish");
+    let late = pith_core::jobs::Job {
+        kind: pith_core::jobs::KIND_EMBED.into(),
+        object_id: object_id.clone(),
+        revision: "old-revision".into(),
+        generation: generation.clone(),
+        state: "leased".into(),
+        lease_until: None,
+        attempts: 1,
+        next_run: 0,
+    };
+    assert!(!pith_core::semantic::publish_job(&kb, &late).unwrap());
+    assert_eq!(
+        pith_core::semantic::published_revision(&kb, &object_id)
+            .unwrap()
+            .as_deref(),
+        Some(current.as_str())
+    );
+    let wrong_gen = pith_core::jobs::Job {
+        revision: current,
+        generation: "other-generation".into(),
+        ..late
+    };
+    assert!(!pith_core::semantic::publish_job(&kb, &wrong_gen).unwrap());
+}
+
+#[test]
+fn closed_kb_does_not_publish() {
+    let (_dir, kb) = disposable_kb();
+    let at = chrono::DateTime::parse_from_rfc3339("2026-12-12T10:00:00+07:00").unwrap();
+    let note = pith_core::inbox::append(&kb, "Closed knowledge base note", at).unwrap();
+    pith_core::jobs::close(&kb).unwrap();
+    drain_all(&kb);
+    assert!(
+        pith_core::semantic::published_revision(&kb, &note_object(&note.id))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn deletion_and_undo_remove_published_embeddings() {
+    let (_dir, kb) = disposable_kb();
+    let at = chrono::DateTime::parse_from_rfc3339("2026-12-12T10:00:00+07:00").unwrap();
+    let note = pith_core::inbox::append(&kb, "We decided to ship weekly.", at).unwrap();
+    let batch = pith_core::ids::new_batch_id();
+    let fact = pith_core::records::Fact {
+        id: pith_core::ids::new_fact_id(),
+        note: note.id.clone(),
+        batch: batch.clone(),
+        body: pith_core::records::FactBody::Decision {
+            op: pith_core::records::DecisionOp::Make,
+            project: None,
+            text: "Ship weekly".into(),
+            target: None,
+        },
+        when: None,
+        when_text: None,
+        quote: "ship weekly".into(),
+        speaker: None,
+        status: pith_core::records::Status::Confirmed,
+        doubts: vec![],
+        by: "model".into(),
+        at,
+    };
+    let filed = pith_core::records::FiledLine {
+        note: note.id.clone(),
+        batch: batch.clone(),
+        outcome: pith_core::records::Outcome::Filed,
+        at,
+    };
+    pith_core::store::append_batch(
+        &kb,
+        &batch,
+        &[pith_core::records::Record::Fact(fact.clone())],
+        &[],
+        &[filed],
+        at,
+    )
+    .unwrap();
+    drain_all(&kb);
+    let fact_id = format!("fact:{}", fact.id.as_str());
+    assert!(pith_core::semantic::published_revision(&kb, &fact_id)
+        .unwrap()
+        .is_some());
+
+    let retract_batch = pith_core::ids::new_batch_id();
+    let correction = pith_core::records::Correction {
+        id: pith_core::ids::new_fact_id(),
+        batch: retract_batch.clone(),
+        op: pith_core::records::CorrectionOp::Retract {
+            fact: fact.id.clone(),
+        },
+        source: pith_core::records::CorrectionSource::Owner,
+        status: pith_core::records::Status::Confirmed,
+        resolves: None,
+        at,
+    };
+    pith_core::store::append_batch(
+        &kb,
+        &retract_batch,
+        &[pith_core::records::Record::Correction(correction)],
+        &[],
+        &[],
+        at,
+    )
+    .unwrap();
+    drain_all(&kb);
+    assert!(pith_core::semantic::published_revision(&kb, &fact_id)
+        .unwrap()
+        .is_none());
+
+    let undo_note = pith_core::inbox::append(&kb, "Decision: keep Friday deploys", at).unwrap();
+    let undo_batch = pith_core::ids::new_batch_id();
+    let undo_fact = pith_core::records::Fact {
+        id: pith_core::ids::new_fact_id(),
+        note: undo_note.id.clone(),
+        batch: undo_batch.clone(),
+        body: pith_core::records::FactBody::Decision {
+            op: pith_core::records::DecisionOp::Make,
+            project: None,
+            text: "Keep Friday deploys".into(),
+            target: None,
+        },
+        when: None,
+        when_text: None,
+        quote: "keep Friday deploys".into(),
+        speaker: None,
+        status: pith_core::records::Status::Confirmed,
+        doubts: vec![],
+        by: "model".into(),
+        at,
+    };
+    pith_core::store::append_batch(
+        &kb,
+        &undo_batch,
+        &[pith_core::records::Record::Fact(undo_fact.clone())],
+        &[],
+        &[pith_core::records::FiledLine {
+            note: undo_note.id.clone(),
+            batch: undo_batch.clone(),
+            outcome: pith_core::records::Outcome::Filed,
+            at,
+        }],
+        at,
+    )
+    .unwrap();
+    drain_all(&kb);
+    let undo_id = format!("fact:{}", undo_fact.id.as_str());
+    assert!(pith_core::semantic::published_revision(&kb, &undo_id)
+        .unwrap()
+        .is_some());
+    pith_core::questions::undo_batch(&kb, &undo_batch, at).unwrap();
+    drain_all(&kb);
+    assert!(pith_core::semantic::published_revision(&kb, &undo_id)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn routine_owner_date_status_are_not_embedded() {
+    let (_dir, kb) = disposable_kb();
+    let at = chrono::DateTime::parse_from_rfc3339("2026-12-12T10:00:00+07:00").unwrap();
+    let note = pith_core::inbox::append(&kb, "Alex owns ABC-1 now", at).unwrap();
+    let batch = pith_core::ids::new_batch_id();
+    let fact = pith_core::records::Fact {
+        id: pith_core::ids::new_fact_id(),
+        note: note.id.clone(),
+        batch: batch.clone(),
+        body: pith_core::records::FactBody::Item {
+            op: pith_core::records::ItemOp::Assign,
+            item: pith_core::ids::EntityId::new("item/abc-1"),
+            to: Some(pith_core::ids::EntityId::new("person/alex")),
+            to_status: None,
+            due: None,
+            project: None,
+            text: None,
+        },
+        when: None,
+        when_text: None,
+        quote: "Alex owns ABC-1".into(),
+        speaker: None,
+        status: pith_core::records::Status::Confirmed,
+        doubts: vec![],
+        by: "model".into(),
+        at,
+    };
+    pith_core::store::append_batch(
+        &kb,
+        &batch,
+        &[pith_core::records::Record::Fact(fact.clone())],
+        &[],
+        &[pith_core::records::FiledLine {
+            note: note.id.clone(),
+            batch: batch.clone(),
+            outcome: pith_core::records::Outcome::Filed,
+            at,
+        }],
+        at,
+    )
+    .unwrap();
+    let desired = pith_core::semantic::desired_objects(&kb).unwrap();
+    assert!(desired.iter().any(|(id, _, _)| id.starts_with("note:")));
+    assert!(desired.iter().any(|(id, _, _)| id.starts_with("entity:")));
+    assert!(!desired
+        .iter()
+        .any(|(id, _, _)| id == &format!("fact:{}", fact.id.as_str())));
+}
+
+#[test]
+fn two_devices_keep_separate_model_generations() {
+    let dir = tempfile::tempdir().unwrap();
+    let a =
+        pith_core::kb::Kb::init_with_device(&dir.path().join("a"), "Minh", &[], "d_aaaaaaaaaaaaa")
+            .unwrap();
+    let b =
+        pith_core::kb::Kb::init_with_device(&dir.path().join("b"), "Minh", &[], "d_bbbbbbbbbbbbb")
+            .unwrap();
+    let at = chrono::DateTime::parse_from_rfc3339("2026-12-12T10:00:00+07:00").unwrap();
+    pith_core::inbox::append(&a, "Gift voucher screen", at).unwrap();
+    pith_core::inbox::append(&b, "Gift voucher screen", at).unwrap();
+    pith_core::jobs::Jobs::open(&a)
+        .unwrap()
+        .set_active_generation("model-a")
+        .unwrap();
+    pith_core::jobs::Jobs::open(&b)
+        .unwrap()
+        .set_active_generation("model-b")
+        .unwrap();
+    drain_all(&a);
+    drain_all(&b);
+    let jobs_a = pith_core::jobs::Jobs::open(&a).unwrap();
+    let jobs_b = pith_core::jobs::Jobs::open(&b).unwrap();
+    assert_eq!(jobs_a.active_generation().unwrap(), "model-a");
+    assert_eq!(jobs_b.active_generation().unwrap(), "model-b");
+    assert!(!jobs_a.published_ids("model-a").unwrap().is_empty());
+    assert!(!jobs_b.published_ids("model-b").unwrap().is_empty());
+    assert!(jobs_a.published_ids("model-b").unwrap().is_empty());
+    assert!(jobs_b.published_ids("model-a").unwrap().is_empty());
+}
+
+#[test]
+fn generation_switch_keeps_old_until_coverage_then_swaps() {
+    let (_dir, kb) = disposable_kb();
+    let at = chrono::DateTime::parse_from_rfc3339("2026-12-12T10:00:00+07:00").unwrap();
+    pith_core::inbox::append(&kb, "Payment retry is blocked", at).unwrap();
+    drain_all(&kb);
+    let old = pith_core::jobs::Jobs::open(&kb)
+        .unwrap()
+        .active_generation()
+        .unwrap();
+    pith_core::semantic::begin_migration(&kb, "replacement-gen").unwrap();
+    assert_eq!(
+        pith_core::jobs::Jobs::open(&kb)
+            .unwrap()
+            .active_generation()
+            .unwrap(),
+        old
+    );
+    assert!(!pith_core::semantic::switch_if_ready(&kb).unwrap());
+    assert_eq!(
+        pith_core::jobs::Jobs::open(&kb)
+            .unwrap()
+            .active_generation()
+            .unwrap(),
+        old,
+        "interruption before switch must leave the old generation usable"
+    );
+    drain_all(&kb);
+    if pith_core::jobs::Jobs::open(&kb)
+        .unwrap()
+        .active_generation()
+        .unwrap()
+        != "replacement-gen"
+    {
+        assert!(pith_core::semantic::switch_if_ready(&kb).unwrap());
+    }
+    assert_eq!(
+        pith_core::jobs::Jobs::open(&kb)
+            .unwrap()
+            .active_generation()
+            .unwrap(),
+        "replacement-gen"
+    );
+    // Interruption after the switch: reopen and keep the new generation.
+    let reopened = pith_core::kb::Kb::open(&kb.root).unwrap();
+    assert_eq!(
+        pith_core::jobs::Jobs::open(&reopened)
+            .unwrap()
+            .active_generation()
+            .unwrap(),
+        "replacement-gen"
+    );
+}
+
+#[test]
+fn crash_between_sidecar_and_done_is_idempotent() {
+    let (_dir, kb) = disposable_kb();
+    let at = chrono::DateTime::parse_from_rfc3339("2026-12-12T10:00:00+07:00").unwrap();
+    let note = pith_core::inbox::append(&kb, "Idempotent publish", at).unwrap();
+    drain_all(&kb);
+    let object_id = note_object(&note.id);
+    let generation = pith_core::jobs::Jobs::open(&kb)
+        .unwrap()
+        .active_generation()
+        .unwrap();
+    let revision = pith_core::semantic::published_revision(&kb, &object_id)
+        .unwrap()
+        .unwrap();
+    let job = pith_core::jobs::Job {
+        kind: pith_core::jobs::KIND_EMBED.into(),
+        object_id: object_id.clone(),
+        revision: revision.clone(),
+        generation,
+        state: "leased".into(),
+        lease_until: None,
+        attempts: 1,
+        next_run: 0,
+    };
+    assert!(pith_core::semantic::publish_job(&kb, &job).unwrap());
+    assert_eq!(
+        pith_core::semantic::published_revision(&kb, &object_id)
+            .unwrap()
+            .as_deref(),
+        Some(revision.as_str())
+    );
+}
+
+#[test]
+fn capture_stays_durable_while_indexing() {
+    let (_dir, kb) = disposable_kb();
+    let at = chrono::DateTime::parse_from_rfc3339("2026-12-12T10:00:00+07:00").unwrap();
+    let first = pith_core::inbox::append(&kb, "First durable note", at).unwrap();
+    drain_all(&kb);
+    let second = pith_core::inbox::append(&kb, "Second durable note", at).unwrap();
+    let notes = pith_core::inbox::read_all(&kb).unwrap();
+    assert!(notes.iter().any(|n| n.id == first.id));
+    assert!(notes.iter().any(|n| n.id == second.id));
+    rebuild_lexical(&kb);
+    assert!(!lexical_hits(&kb, "durable").is_empty());
+}
+
+#[test]
+fn offline_startup_does_not_download_models() {
+    let dir = tempfile::tempdir().unwrap();
+    let status = pith_core::semantic::assets::status_in(dir.path()).unwrap();
+    assert!(!status.opted_in);
+    assert!(!status.downloaded);
+    let (_kb_dir, kb) = disposable_kb();
+    let at = chrono::DateTime::parse_from_rfc3339("2026-12-12T10:00:00+07:00").unwrap();
+    pith_core::inbox::append(&kb, "Payment retry is blocked", at).unwrap();
+    rebuild_lexical(&kb);
+    assert!(!lexical_hits(&kb, "Payment").is_empty());
+    let err = pith_core::semantic::download_with(
+        dir.path(),
+        &pith_core::semantic::MapSource { files: vec![] },
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("opt-in"), "{err}");
+}
+
+#[test]
+fn checksum_failure_does_not_replace_a_good_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("model_quantized.onnx");
+    std::fs::write(&dest, b"good-bytes").unwrap();
+    let mut bad = std::io::Cursor::new(b"bad-bytes".to_vec());
+    let err = pith_core::semantic::assets::install_from_reader(
+        &mut bad,
+        &dest,
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        1024,
+        &std::sync::atomic::AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("hash mismatch"), "{err}");
+    assert_eq!(std::fs::read(&dest).unwrap(), b"good-bytes");
+    assert!(!dir.path().join("model_quantized.onnx.tmp").exists());
+}
+
+#[test]
+fn cancelled_download_leaves_destination_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("tokenizer.json");
+    std::fs::write(&dest, b"keep-me").unwrap();
+    let mut body = std::io::Cursor::new(b"new-bytes".to_vec());
+    let cancel = std::sync::atomic::AtomicBool::new(true);
+    let err = pith_core::semantic::assets::install_from_reader(
+        &mut body,
+        &dest,
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        1024,
+        &cancel,
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("cancelled"), "{err}");
+    assert_eq!(std::fs::read(&dest).unwrap(), b"keep-me");
+}
+
+#[test]
+fn drain_does_not_mark_unfiled_filing_jobs_done() {
+    let (_dir, kb) = disposable_kb();
+    let at = chrono::DateTime::parse_from_rfc3339("2026-12-12T10:00:00+07:00").unwrap();
+    let note = pith_core::inbox::append(&kb, "Payment retry is blocked", at).unwrap();
+    pith_core::jobs::reconcile(&kb).unwrap();
+    let revision = pith_core::semantic::content_revision("Payment retry is blocked");
+    drain_all(&kb);
+    let notes = pith_core::inbox::read_all(&kb).unwrap();
+    let knowledge = pith_core::store::load(&kb).unwrap();
+    let pending = pith_core::filer::pending(&kb, &knowledge, &notes);
+    assert!(
+        pending.iter().any(|n| n.id == note.id),
+        "the note must still be unfiled after drain"
+    );
+    let state = pith_core::jobs::Jobs::open(&kb)
+        .unwrap()
+        .job_state(
+            pith_core::jobs::KIND_FILING,
+            note.id.as_str(),
+            &revision,
+            "local",
+        )
+        .unwrap();
+    assert_ne!(
+        state.as_deref(),
+        Some("done"),
+        "drain must not mark a filing job done while the note is still unfiled, got {state:?}"
+    );
+}
+
+#[test]
+fn drain_does_not_mark_summary_jobs_done() {
+    let (_dir, kb) = disposable_kb();
+    pith_core::jobs::reconcile(&kb).unwrap();
+    let jobs = pith_core::jobs::Jobs::open(&kb).unwrap();
+    jobs.enqueue(
+        pith_core::jobs::KIND_SUMMARY,
+        "note:summary",
+        "r1",
+        "local",
+        pith_core::jobs::now_secs(),
+    )
+    .unwrap();
+    drain_all(&kb);
+    let state = pith_core::jobs::Jobs::open(&kb)
+        .unwrap()
+        .job_state(pith_core::jobs::KIND_SUMMARY, "note:summary", "r1", "local")
+        .unwrap();
+    assert_ne!(
+        state.as_deref(),
+        Some("done"),
+        "summaries are later work; drain must not mark summary jobs done, got {state:?}"
+    );
+}
+
+#[cfg(feature = "semantic")]
+fn sidecar_passage_count(kb: &pith_core::kb::Kb) -> i64 {
+    let path = pith_core::semantic::sidecar_path(kb);
+    if !path.exists() {
+        return 0;
+    }
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.query_row("SELECT COUNT(*) FROM passages", [], |r| r.get(0))
+        .unwrap_or(0)
+}
+
+#[cfg(feature = "semantic")]
+fn real_assets_ready() -> bool {
+    pith_core::semantic::OnnxEncoder::open().is_ok()
+}
+
+#[cfg(feature = "semantic")]
+#[test]
+fn missing_verified_assets_do_not_publish_fake_vectors() {
+    let assets = tempfile::tempdir().unwrap();
+    let (_dir, kb) = disposable_kb();
+    let at = chrono::DateTime::parse_from_rfc3339("2026-12-12T10:00:00+07:00").unwrap();
+    let note = pith_core::inbox::append(&kb, "Payment retry is blocked", at).unwrap();
+    rebuild_lexical(&kb);
+    pith_core::jobs::reconcile(&kb).unwrap();
+    for _ in 0..8 {
+        let n = pith_core::semantic::drain_jobs_in(&kb, 32, assets.path()).unwrap();
+        if n == 0 {
+            break;
+        }
+    }
+    assert_eq!(
+        sidecar_passage_count(&kb),
+        0,
+        "missing verified assets must not write sidecar passages"
+    );
+    assert!(
+        pith_core::semantic::published_revision(&kb, &note_object(&note.id))
+            .unwrap()
+            .is_none(),
+        "FakeEncoder output must not be treated as a published generation"
+    );
+    assert!(
+        !lexical_hits(&kb, "Payment").is_empty(),
+        "lexical search must stay usable without verified assets"
+    );
+    let notes = pith_core::inbox::read_all(&kb).unwrap();
+    assert!(notes.iter().any(|n| n.id == note.id));
+}
+
+#[cfg(feature = "semantic")]
+#[test]
+fn generation_switch_requires_sidecar_sample_queries() {
+    if !real_assets_ready() {
+        eprintln!("skip sidecar switch regression: verified assets are not available");
+        return;
+    }
+    let (_dir, kb) = disposable_kb();
+    let at = chrono::DateTime::parse_from_rfc3339("2026-12-12T10:00:00+07:00").unwrap();
+    pith_core::inbox::append(&kb, "Payment retry is blocked", at).unwrap();
+    drain_all(&kb);
+    let old = pith_core::jobs::Jobs::open(&kb)
+        .unwrap()
+        .active_generation()
+        .unwrap();
+    pith_core::semantic::begin_migration(&kb, "replacement-gen").unwrap();
+    pith_core::jobs::reconcile(&kb).unwrap();
+    let desired = pith_core::semantic::desired_objects(&kb).unwrap();
+    assert!(!desired.is_empty());
+    for (object_id, revision, _) in &desired {
+        let job = pith_core::jobs::Job {
+            kind: pith_core::jobs::KIND_EMBED.into(),
+            object_id: object_id.clone(),
+            revision: revision.clone(),
+            generation: "replacement-gen".into(),
+            state: "leased".into(),
+            lease_until: None,
+            attempts: 1,
+            next_run: 0,
+        };
+        assert!(
+            pith_core::semantic::publish_job(&kb, &job).unwrap(),
+            "replacement generation should publish {object_id}"
+        );
+        assert_eq!(
+            pith_core::jobs::Jobs::open(&kb)
+                .unwrap()
+                .published_revision(object_id, "replacement-gen")
+                .unwrap()
+                .as_deref(),
+            Some(revision.as_str())
+        );
+    }
+    {
+        let mut reader = pith_core::semantic::VectorReader::open(&kb).unwrap();
+        for (object_id, _, _) in &desired {
+            reader.remove_object("replacement-gen", object_id).unwrap();
+        }
+    }
+    assert_eq!(
+        pith_core::jobs::Jobs::open(&kb)
+            .unwrap()
+            .published_revision(&desired[0].0, "replacement-gen")
+            .unwrap()
+            .as_deref(),
+        Some(desired[0].1.as_str()),
+        "jobs.published coverage must stay intact after sidecar deletion"
+    );
+    assert!(
+        !pith_core::semantic::switch_if_ready(&kb).unwrap(),
+        "switch must stay false when sidecar rows are gone"
+    );
+    assert_eq!(
+        pith_core::jobs::Jobs::open(&kb)
+            .unwrap()
+            .active_generation()
+            .unwrap(),
+        old,
+        "the old generation must remain active until coverage and sample queries succeed"
+    );
+}
+
+#[cfg(feature = "semantic")]
+fn file_project_decision(
+    kb: &pith_core::kb::Kb,
+    project: &str,
+    project_name: &str,
+    text: &str,
+    at: chrono::DateTime<chrono::FixedOffset>,
+) -> String {
+    let note = pith_core::inbox::append(kb, text, at).unwrap();
+    let batch = pith_core::ids::new_batch_id();
+    let project_id = pith_core::ids::EntityId::new(project);
+    let fact = pith_core::records::Fact {
+        id: pith_core::ids::new_fact_id(),
+        note: note.id.clone(),
+        batch: batch.clone(),
+        body: pith_core::records::FactBody::Decision {
+            op: pith_core::records::DecisionOp::Make,
+            project: Some(project_id.clone()),
+            text: text.into(),
+            target: None,
+        },
+        when: None,
+        when_text: None,
+        quote: text.into(),
+        speaker: None,
+        status: pith_core::records::Status::Confirmed,
+        doubts: vec![],
+        by: "model".into(),
+        at,
+    };
+    pith_core::store::append_batch(
+        kb,
+        &batch,
+        &[pith_core::records::Record::Fact(fact.clone())],
+        &[pith_core::entities::EntityRecord {
+            batch: batch.clone(),
+            op: pith_core::entities::EntityOp::Create {
+                id: project_id,
+                kind: pith_core::entities::EntityKind::Project,
+                name: project_name.into(),
+            },
+            status: pith_core::records::Status::Confirmed,
+            at,
+        }],
+        &[pith_core::records::FiledLine {
+            note: note.id.clone(),
+            batch: batch.clone(),
+            outcome: pith_core::records::Outcome::Filed,
+            at,
+        }],
+        at,
+    )
+    .unwrap();
+    format!("fact:{}", fact.id.as_str())
+}
+
+#[cfg(feature = "semantic")]
+#[test]
+fn project_filtered_nearest_returns_worker_written_in_scope_passages() {
+    if !real_assets_ready() {
+        eprintln!("skip project-scope worker regression: verified assets are not available");
+        return;
+    }
+    let (_dir, kb) = disposable_kb();
+    let at = chrono::DateTime::parse_from_rfc3339("2026-12-12T10:00:00+07:00").unwrap();
+    let topup_id = file_project_decision(
+        &kb,
+        "project/topup",
+        "Topup",
+        "Topup payment retry is blocked on the voucher screen",
+        at,
+    );
+    let gift_id = file_project_decision(
+        &kb,
+        "project/gift",
+        "Gift",
+        "Gift checkout latency is unrelated to vouchers",
+        at,
+    );
+    drain_all(&kb);
+    let conn = rusqlite::Connection::open(pith_core::semantic::sidecar_path(&kb)).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT object_id, project FROM passages WHERE object_id=?1 OR object_id=?2")
+        .unwrap();
+    let rows: Vec<(String, Option<String>)> = stmt
+        .query_map([&topup_id, &gift_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect();
+    assert!(
+        rows.iter()
+            .any(|(id, project)| id == &topup_id && project.as_deref() == Some("project/topup")),
+        "worker must persist project/topup on the topup fact, got {rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|(id, project)| id == &gift_id && project.as_deref() == Some("project/gift")),
+        "worker must persist project/gift on the gift fact, got {rows:?}"
+    );
+    let topup_hits = pith_core::semantic::nearest_checked(
+        &kb,
+        "Topup payment retry is blocked on the voucher screen",
+        Some("project/topup"),
+        8,
+        None,
+    )
+    .unwrap();
+    assert!(
+        topup_hits.iter().any(|hit| hit.0.starts_with(&topup_id)),
+        "project-filtered nearest must return the in-scope worker-written passage, got {topup_hits:?}"
+    );
+    assert!(
+        topup_hits.iter().all(|hit| !hit.0.starts_with(&gift_id)),
+        "project-filtered nearest must not return a different project's passages, got {topup_hits:?}"
+    );
+}
+
+struct PauseOnOpen {
+    dir: std::path::PathBuf,
+    file: std::path::PathBuf,
+}
+
+impl pith_core::semantic::ArtifactSource for PauseOnOpen {
+    fn open(&self, _url: &str) -> anyhow::Result<Box<dyn std::io::Read>> {
+        pith_core::semantic::assets::pause_in(&self.dir)?;
+        Ok(Box::new(std::fs::File::open(&self.file)?))
+    }
+}
+
+#[test]
+fn paused_download_stops_without_cancel_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = dir.path().join("payload.bin");
+    std::fs::write(&payload, vec![7u8; 128 * 1024]).unwrap();
+    pith_core::semantic::assets::opt_in_in(dir.path()).unwrap();
+    let source = PauseOnOpen {
+        dir: dir.path().to_path_buf(),
+        file: payload,
+    };
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let err = pith_core::semantic::download_with(dir.path(), &source, &cancel).unwrap_err();
+    assert!(
+        !cancel.load(std::sync::atomic::Ordering::Relaxed),
+        "pause must stop the download without the cancel flag"
+    );
+    assert!(
+        err.to_string().contains("paused") || err.to_string().contains("cancelled"),
+        "{err}"
+    );
+    let status = pith_core::semantic::assets::status_in(dir.path()).unwrap();
+    assert!(status.paused, "{status:?}");
+    assert!(!dir.path().join("tokenizer.json").exists());
+    assert!(!dir.path().join("tokenizer.json.tmp").exists());
+}
+
+#[test]
+fn repository_does_not_track_model_weights() {
+    let out = std::process::Command::new("git")
+        .args(["ls-files", "*.onnx", "*tokenizer.json"])
+        .current_dir(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .unwrap(),
+        )
+        .output()
+        .unwrap();
+    let listed = String::from_utf8_lossy(&out.stdout);
+    assert!(listed.trim().is_empty(), "{listed}");
+}
