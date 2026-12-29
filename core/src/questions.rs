@@ -324,6 +324,19 @@ fn project_matches(e: &Entity, project: &EntityId, reg: &Registry, state: &State
     matches.into_iter().take(3).map(|(_, id)| id).collect()
 }
 
+/// Existing grouped Questions used for relationship decisions.
+pub fn grouped_questions(k: &Knowledge, reg: &Registry, state: &State) -> Vec<Question> {
+    derive(k, reg, state)
+        .into_iter()
+        .filter(|question| question.link.is_some())
+        .collect()
+}
+
+/// Rejecting a grouped match never merges identities or writes a global rule.
+pub fn rejection_changes_identity(choice: &AnswerOption) -> bool {
+    matches!(choice, AnswerOption::PickEntity(_))
+}
+
 /// The open questions, newest first. Each is a best guess nobody has confirmed.
 pub fn derive(k: &Knowledge, reg: &Registry, state: &State) -> Vec<Question> {
     let mut link_parent_entities: BTreeSet<EntityId> = BTreeSet::new();

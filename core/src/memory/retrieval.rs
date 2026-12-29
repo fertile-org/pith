@@ -173,17 +173,42 @@ pub(crate) fn ask_request(
 }
 
 pub(crate) fn discovery_request(text: String, limit: usize) -> SearchRequest {
+    discovery_request_in(text, None, limit)
+}
+
+/// Discovery search stays inside one owner-selected project when given.
+pub(crate) fn discovery_request_in(
+    text: String,
+    project: Option<String>,
+    limit: usize,
+) -> SearchRequest {
     SearchRequest {
         intent: Intent::Discovery,
         text,
         anchors: Vec::new(),
         allowed_ids: None,
-        project: None,
+        project,
         effective_on: None,
         known_at: None,
         limit,
         remaining_tokens: DEFAULT_TOKENS,
     }
+}
+
+/// Original evidence IDs only. Summaries never qualify as discovery support.
+pub(crate) fn original_support_ids(row: &Evidence) -> Vec<String> {
+    let mut ids: Vec<String> = row
+        .source_ids
+        .iter()
+        .filter(|id| !crate::summaries::is_summary_id(id))
+        .cloned()
+        .collect();
+    if !crate::summaries::is_summary_id(&row.id) && !ids.iter().any(|id| id == &row.id) {
+        ids.push(row.id.clone());
+    }
+    ids.sort();
+    ids.dedup();
+    ids
 }
 
 pub(crate) fn search(
@@ -230,7 +255,9 @@ pub(crate) fn search(
     apply_ranked_list(memory, state, &semantic, "semantic", false, &mut candidates);
     expand_graph(memory, state, request, &mut candidates);
     preserve_contradictions(memory, state, &mut candidates);
-    let summaries_on = kb.is_some_and(crate::summaries::enabled);
+    let summaries_on = kb.is_some_and(crate::summaries::enabled)
+        && request.intent != Intent::Discovery;
+    // Summaries may hint Ask, but they never qualify as discovery support.
     if summaries_on {
         add_summary_hints(kb, memory, request, &query, &mut candidates);
     }
@@ -242,6 +269,15 @@ pub(crate) fn search(
         .filter(|candidate| timely(candidate, request))
         .filter(|candidate| revalidate(memory, state, candidate))
         .filter(|candidate| {
+            if request.intent == Intent::Discovery
+                && (crate::summaries::is_summary_id(&candidate.id)
+                    || candidate
+                        .source_ids
+                        .iter()
+                        .any(|id| crate::summaries::is_summary_id(id)))
+            {
+                return false;
+            }
             if crate::summaries::is_summary_id(&candidate.id) {
                 return summaries_on
                     && candidate

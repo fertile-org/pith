@@ -34,3 +34,4 @@ pub mod jobs;
 pub mod investigation;
 pub mod summaries;
 pub mod external;
+pub mod discovery;

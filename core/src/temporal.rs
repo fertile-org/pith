@@ -607,6 +607,64 @@ fn split_moved_plans<'a>(
     (pending, moved)
 }
 
+/// Live confirmed deadlines. Planned events never appear here.
+pub(crate) struct PendingDeadline<'a> {
+    pub assertion: &'a Assertion,
+    pub fact: &'a Fact,
+    pub item: EntityId,
+    pub confirmed: bool,
+}
+
+pub(crate) fn is_planned_event(assertion: &Assertion) -> bool {
+    matches!(assertion.body, AssertionBody::Event { role: EventRole::Planned, .. })
+}
+
+pub(crate) fn is_deadline_event(assertion: &Assertion) -> bool {
+    matches!(assertion.body, AssertionBody::Event { role: EventRole::Due, .. })
+}
+
+pub(crate) fn conditional_plan(assertion: &Assertion) -> Option<&str> {
+    match &assertion.body {
+        AssertionBody::Event {
+            role: EventRole::Planned,
+            condition: Some(condition),
+            ..
+        } if !condition.trim().is_empty() => Some(condition.as_str()),
+        _ => None,
+    }
+}
+
+/// Confirmed live Due events whose item is not done or dropped.
+/// A planned restart never qualifies, even after its date has passed.
+pub(crate) fn pending_deadlines<'a>(
+    k: &'a Knowledge,
+    state: &'a State,
+    reg: &Registry,
+) -> Vec<PendingDeadline<'a>> {
+    let mut out = Vec::new();
+    for assertion in &k.assertions {
+        if is_planned_event(assertion) || !is_deadline_event(assertion) {
+            continue;
+        }
+        let Some(&confirmed) = state.graph.live.get(&assertion.id) else { continue };
+        if !confirmed {
+            continue;
+        }
+        let AssertionBody::Event { fact, .. } = &assertion.body else { continue };
+        let Some(stored) = state.facts.get(fact) else { continue };
+        let Some((item, _, _)) = item_status(stored) else { continue };
+        let item = reg.canon(&item);
+        if state.items.get(&item).is_some_and(|row| {
+            matches!(row.status, crate::records::ItemStatus::Done | crate::records::ItemStatus::Dropped)
+        }) {
+            continue;
+        }
+        out.push(PendingDeadline { assertion, fact: stored, item, confirmed });
+    }
+    out.sort_by(|a, b| a.assertion.id.cmp(&b.assertion.id));
+    out
+}
+
 fn range_connector(prefix: &str, between: &str) -> bool {
     let between = between.trim().to_lowercase();
     match between.as_str() {

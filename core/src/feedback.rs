@@ -32,6 +32,29 @@ pub fn suggest(excluded: bool, settled: bool, independent_new_support: bool) -> 
     !excluded && (!settled || independent_new_support)
 }
 
+/// Discovery nominations reuse `suggest`. Summaries never count as new support.
+pub fn nominate_discovery(
+    excluded: bool,
+    settled: bool,
+    independent_new_support: bool,
+    summary_only: bool,
+) -> bool {
+    !summary_only && suggest(excluded, settled, independent_new_support)
+}
+
+/// Folded original quotes. A duplicate device filing of the same quote is not new support.
+pub fn original_quote_support(quotes: impl IntoIterator<Item = impl AsRef<str>>) -> BTreeSet<String> {
+    quotes
+        .into_iter()
+        .map(|quote| fold(quote.as_ref()))
+        .filter(|quote| !quote.is_empty() && !crate::summaries::is_summary_id(quote))
+        .collect()
+}
+
+pub fn independent_quote_support(prior: &BTreeSet<String>, current: &BTreeSet<String>) -> bool {
+    current.iter().any(|quote| !prior.contains(quote) && !crate::summaries::is_summary_id(quote))
+}
+
 /// Error returned when the KB changed after a question or preview was shown.
 /// Callers should reload and present the refreshed candidates to the owner.
 #[derive(Debug, Clone, PartialEq, Eq)]
