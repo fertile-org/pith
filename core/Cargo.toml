@@ -10,8 +10,9 @@ name = "pith_core"
 [features]
 # Admits the built-in `mock` connector id in `Config::validate`. Off by default.
 mock = ["coppice-connectors/mock"]
-# Local ONNX encoder. Off by default so capture and lexical search build without models.
-semantic = ["dep:ort", "dep:tokenizers"]
+# Local ONNX encoder and sqlite-vec sidecar. Off by default so capture and lexical
+# search build without models or the vector engine.
+semantic = ["dep:ort", "dep:tokenizers", "dep:sqlite-vec"]
 
 [dependencies]
 anyhow = "1"
@@ -37,3 +38,4 @@ ort = { version = "=2.0.0-rc.15", optional = true }
 # Pinned to 0.23.2 because 1.x dropped Encoding offsets needed for original-note byte spans.
 # default-features disabled so the Hub HTTP client cannot download tokenizers at runtime.
 tokenizers = { version = "=0.23.2", optional = true, default-features = false, features = ["onig"] }
+sqlite-vec = { version = "=0.1.9", optional = true }

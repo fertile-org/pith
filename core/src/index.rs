@@ -91,6 +91,8 @@ pub fn rebuild(kb: &Kb, k: &Knowledge, notes: &[Note], state: &State) -> Result<
     tx.commit()?;
     drop(conn);
     std::fs::rename(&p, &dest).with_context(|| format!("replacing {}", dest.display()))?;
+    // Index replacement rewrites `.pith/index.sqlite` only. Vector rows stay in
+    // `.pith/semantic.sqlite` and are not part of this rebuild.
     Ok(())
 }
 

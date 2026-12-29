@@ -29,6 +29,7 @@ use pith_core::{
     filer,
     ids::{EntityId, FactId, NoteId},
     inbox::{self, Note},
+    index::Index,
     llm::{JsonRequest, Model, ModelError},
     memory::Memory,
     questions::{self, AnswerOption},
@@ -1262,6 +1263,22 @@ fn phase_two_is_available_and_summaries_stay_per_mode() {
         .unwrap();
     assert_eq!((phase_two.queries, phase_two.recall_hits), (1, 1));
     assert_eq!((format_one.queries, format_one.recall_hits), (1, 0));
+}
+
+#[test]
+fn lexical_search_survives_missing_and_corrupt_semantic_sidecar() {
+    let (_, case) = personal::dataset().next().unwrap();
+    let f = Fixture::seed(&case);
+    filer::rebuild(&f.kb).unwrap();
+    let before = Index::open(&f.kb).unwrap().search(&case.text, 5).unwrap();
+    assert!(!pith_core::semantic::sidecar_path(&f.kb).exists());
+    std::fs::write(
+        pith_core::semantic::sidecar_path(&f.kb),
+        b"corrupt semantic sidecar",
+    )
+    .unwrap();
+    let after = Index::open(&f.kb).unwrap().search(&case.text, 5).unwrap();
+    assert_eq!(before, after);
 }
 
 #[test]
