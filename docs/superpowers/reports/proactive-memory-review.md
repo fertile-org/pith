@@ -47,3 +47,13 @@ The setting stays disabled per KB and per device. Stricter defaults may be confi
 - Still withheld: OS notification permission, unattended note text, multi-device delivery, and any real-device pilot of a tested build
 
 Phase 7 does not depend on Phase 6 approval. Capture and Ask must remain usable if discoveries stay disabled.
+
+## Phase 7 release
+
+- Date: 2026-12-29
+- Tested build: local `feature/memory-relationships` after `c4f2457`
+- Synthetic clock replay on a disposable Topup knowledge base: default-off produced no card; after opt-in and an owner-requested check-in the 1 January 2027 candidates were 1 discovery, 0 deadlines and 1 review; the review card asked “Has compliance cleared the Topup voucher restart?” and stayed uncertain; a second pull the same day returned the same key; quiet hours at 23:15 and 07:30 hid the card; the next local day showed one new card; dismiss hid that occurrence; disable cancelled pending and shown rows
+- Counts: deliveries 2, shown cards 2, useful review cards 2, candidate precision 1.000 on shown cards, duplicates 0, stale cards 0, quiet-hour violations 0, dismissals 1, invalid status transitions 0, unsolicited notifications 0, Gift leaks 0, summary sources 0. Usefulness feedback has no dedicated control and was not measured. Topup stayed blocked on 1 January 2027. Capture and Ask remained usable after rollback
+- Decision: keep discoveries default-off, in-app only, one selected device, one card per local day. OS notification permission, unattended note text, multi-device delivery, and any real-device pilot of a tested build remain withheld
+- Rollback: disable the scheduler, cancel pending work, and retain approved owner corrections. Capture and Ask stay independent
+- The official 100,000-note store was not prepared
