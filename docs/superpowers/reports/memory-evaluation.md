@@ -134,6 +134,16 @@ On 2026-12-29 a held-out Ask sample of four literal cases and eight ambiguous ca
 
 The official 100,000-note store was not prepared. The `json_rounds` evaluation mode remains unimplemented in `compare_modes`.
 
+## Phase 5
+
+The measured product code is from `0cd3e7c` on `feature/memory-relationships`. Summaries stay default-off. Generation stays extractive unless the owner enables generation settings. Summaries are never sources. Ask answers cite original evidence only.
+
+On 2026-12-29 a small synthetic Topup sample compared summaries off and on. Both paths recovered the blocked state and the 2027-01-01 plan. The on path kept every original Ask item from the off path and added 9 summary sentences. Unsupported sentences were 0. January 1 did not appear as a completed restart. After retracting the blocked fact, the saved summary disappeared on read and Ask Current did not keep a stale blocked summary claim. Disabling summaries restored the evidence-only Ask bundle. Topup Current Ask did not include Gift evidence.
+
+On that sample, summaries-off Ask Current plus scoped search took about 9.2 ms and the Ask bundle was 2,243 characters. Summaries-on took about 24.6 ms and 3,917 characters, of which 1,665 characters were summary items. Scoped search rows rose from 14 to 18 because current summary hints were indexed. The disposable sidecar was 32,768 bytes. Generation made no provider call.
+
+The inspectable Topup account is the measured benefit on this sample. The extra prompt size and latency are the cost. Summaries therefore remain available and default-off. Rollback is to disable scheduling and filter summary rows before retrieval. Clearing the local cache must not delete a source. The official 100,000-note store was not prepared. The `summaries` evaluation mode remains unimplemented in `compare_modes`.
+
 ## Topup acceptance fixture
 
 The acceptance test files December 12 history under distinct scoped IDs, then files 25 inventory notes with completed items in separate successful batches on December 13. The December 22 note sets the parent to blocked effective on capture. Phase 1 stores the January 1 planned day in the due field and preserves the condition in the quoted source. Recovery through Ask on December 23, January 1 and January 2 supplies the respective local date to planning. Each returned row retains the blocked state and planned day, and the facts referenced by the row contain the original condition and no restart. The explicit January 3 resume supplies the actual restart date in the returned evidence. The tests use a fixed capture offset and deterministic replies.
