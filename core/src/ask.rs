@@ -7,10 +7,15 @@ use crate::entities::{EntityKind, Registry, Resolution};
 use crate::ids::{EntityId, FactId};
 use crate::index::{FactFilter, Index};
 use crate::inbox::Note;
+use crate::investigation::{
+    budget_open, loop_complete, run_json, snapshot_revision, Budget, Clock, LoopError, LoopRequest,
+    LoopResult, Purpose, RequestShape, Session, SystemClock,
+};
 use crate::kb::Kb;
 use crate::llm::{JsonRequest, Model};
+use crate::memory::Memory;
 use crate::records::{Fact, FactBody, When};
-use crate::state::State;
+use crate::state::{self, State};
 use crate::store::Knowledge;
 use crate::text::fold;
 use anyhow::{anyhow, bail, Context, Result};
@@ -19,6 +24,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::atomic::AtomicBool;
 use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1005,6 +1011,162 @@ pub fn verify(mut ans: Answer, bundle: &Bundle) -> Answer {
     ans
 }
 
+fn fact_project_id(memory: &Memory, fact: &Fact) -> Option<String> {
+    let raw = match &fact.body {
+        FactBody::Item { project, item, .. } => project
+            .clone()
+            .or_else(|| state::item_project(&memory.st, item, &memory.reg)),
+        FactBody::Decision { project, .. } | FactBody::Shipped { project, .. } => project.clone(),
+        _ => None,
+    }?;
+    Some(memory.reg.canon(&raw).to_string())
+}
+
+fn citation_active(id: &str, memory: &Memory) -> bool {
+    if id.starts_with("f_") {
+        return memory.st.facts.keys().any(|fact| fact.as_str() == id);
+    }
+    if let Some(row) = id.strip_prefix("row:") {
+        if let Some(head) = row.strip_prefix("decision:") {
+            return memory.st.facts.keys().any(|fact| fact.as_str() == head)
+                || memory
+                    .st
+                    .decisions
+                    .iter()
+                    .any(|dec| dec.facts.iter().any(|fact| fact.as_str() == head));
+        }
+        if let Some(metric) = row.strip_prefix("metric:") {
+            return memory.st.metrics.contains_key(metric);
+        }
+        let entity = EntityId::new(row);
+        let canon = memory.reg.canon(&entity);
+        return memory.st.items.contains_key(&canon) || memory.reg.get(&canon).is_some();
+    }
+    memory.notes.iter().any(|note| note.id.as_str() == id)
+}
+
+fn citation_in_scope(id: &str, memory: &Memory, project: Option<&str>) -> bool {
+    let Some(wanted) = project else {
+        return true;
+    };
+    if id.starts_with("f_") {
+        return memory
+            .st
+            .facts
+            .values()
+            .find(|fact| fact.id.as_str() == id)
+            .and_then(|fact| fact_project_id(memory, fact))
+            .is_none_or(|found| found == wanted);
+    }
+    if let Some(row) = id.strip_prefix("row:") {
+        if row.starts_with("decision:") || row.starts_with("metric:") {
+            return true;
+        }
+        let entity = EntityId::new(row);
+        return state::item_project(&memory.st, &entity, &memory.reg)
+            .map(|found| memory.reg.canon(&found).to_string())
+            .is_none_or(|found| found == wanted);
+    }
+    let Some(note) = memory.notes.iter().find(|note| note.id.as_str() == id) else {
+        return false;
+    };
+    let mut projects = BTreeSet::new();
+    let mut filed = false;
+    for fact in memory.st.facts.values().filter(|fact| fact.note == note.id) {
+        filed = true;
+        if let Some(found) = fact_project_id(memory, fact) {
+            projects.insert(found);
+        }
+    }
+    if !filed || projects.is_empty() {
+        return true;
+    }
+    projects.iter().all(|found| found == wanted)
+}
+
+/// Recheck citations against the delivered bundle and the current snapshot.
+pub fn verify_fresh(
+    ans: Answer,
+    mut bundle: Bundle,
+    memory: &Memory,
+    planned: &str,
+    project: Option<&str>,
+) -> (Answer, Bundle) {
+    let mut ans = verify(ans, &bundle);
+    let current = snapshot_revision(memory);
+    let mut stale = planned != current;
+    for claim in &mut ans.claims {
+        if claim.cites.is_empty() {
+            continue;
+        }
+        let delivered = claim
+            .cites
+            .iter()
+            .all(|id| bundle.items.iter().any(|item| item.id == *id));
+        let live = claim
+            .cites
+            .iter()
+            .all(|id| citation_active(id, memory) && citation_in_scope(id, memory, project));
+        if !delivered || !live {
+            claim.flag = Some(Flag::Unsupported);
+            stale = true;
+        }
+    }
+    if stale {
+        if ans.summary_flag.is_none() {
+            ans.summary_flag = Some(Flag::Unconfirmed);
+        }
+        if bundle.truncated.is_none() {
+            bundle.truncated = Some("Evidence changed or a citation is no longer current.".into());
+        }
+    } else if ans.claims.iter().any(|claim| claim.flag.is_some()) {
+        ans.summary_flag = Some(Flag::Unconfirmed);
+    }
+    (ans, bundle)
+}
+
+fn ask_scope(memory: &Memory, plan: &QueryPlan) -> Option<String> {
+    if !matches!(plan.mode, Mode::Current | Mode::History) {
+        return None;
+    }
+    let mut projects = BTreeSet::new();
+    for name in &plan.entities {
+        match memory.reg.resolve(EntityKind::Project, name) {
+            Resolution::Known(id) => {
+                projects.insert(memory.reg.canon(&id).to_string());
+            }
+            Resolution::Ambiguous { candidates, .. } => {
+                for id in candidates {
+                    if memory
+                        .reg
+                        .get(&id)
+                        .is_some_and(|entity| entity.kind == EntityKind::Project)
+                    {
+                        projects.insert(memory.reg.canon(&id).to_string());
+                    }
+                }
+            }
+            Resolution::New(_) => {}
+        }
+        match memory.reg.resolve(EntityKind::Item, name) {
+            Resolution::Known(id) => {
+                if let Some(project) = state::item_project(&memory.st, &id, &memory.reg) {
+                    projects.insert(project.to_string());
+                }
+            }
+            Resolution::Ambiguous { candidates, .. } => {
+                for id in candidates {
+                    if let Some(project) = state::item_project(&memory.st, &id, &memory.reg) {
+                        projects.insert(project.to_string());
+                    }
+                }
+            }
+            Resolution::New(_) => {}
+        }
+    }
+    (projects.len() == 1).then(|| projects.into_iter().next().expect("one project"))
+}
+
 pub fn ask(
     kb: &Kb,
     model: &dyn Model,
@@ -1012,31 +1174,126 @@ pub fn ask(
     question: &str,
     now: DateTime<FixedOffset>,
 ) -> Result<(Answer, Bundle)> {
+    ask_with(kb, model, cfg, question, now, false)
+}
+
+/// JSON investigation Ask. Production [`ask`] stays on direct mode.
+pub fn ask_json(
+    kb: &Kb,
+    model: &dyn Model,
+    cfg: &Config,
+    question: &str,
+    now: DateTime<FixedOffset>,
+) -> Result<(Answer, Bundle)> {
+    if !model.enforces_deadline() {
+        return ask(kb, model, cfg, question, now);
+    }
+    ask_with(kb, model, cfg, question, now, true)
+}
+
+fn ask_with(
+    kb: &Kb,
+    model: &dyn Model,
+    cfg: &Config,
+    question: &str,
+    now: DateTime<FixedOffset>,
+    json_loop: bool,
+) -> Result<(Answer, Bundle)> {
     let mut m = crate::memory::Memory::shared(kb)?;
     let mut retried = false;
-    let bundle = loop {
+    let (bundle, planned_rev, scope) = loop {
         let planned = if m.k.scoped_identity {
             plan_temporal(model, question, &m.reg, now)
         } else {
             plan(model, question, &m.reg, now.date_naive())
-        }.context("planning the lookup")?;
+        }
+        .context("planning the lookup")?;
         let (current, idx) = crate::memory::consistent(kb)?;
         if std::sync::Arc::ptr_eq(&m, &current)
-            || crate::index::source_id(&m.k, &m.notes)? == crate::index::source_id(&current.k, &current.notes)?
+            || crate::index::source_id(&m.k, &m.notes)?
+                == crate::index::source_id(&current.k, &current.notes)?
         {
-            break if planned.known_at.is_some() {
-                crate::memory::Memory::retrieve_history(kb, &idx, &planned, cfg.bundle_budget_tokens)
+            let bundle = if planned.known_at.is_some() {
+                crate::memory::Memory::retrieve_history(
+                    kb,
+                    &idx,
+                    &planned,
+                    cfg.bundle_budget_tokens,
+                )
             } else {
                 current.retrieve_on(kb, &idx, &planned, cfg.bundle_budget_tokens)
-            }.context("retrieving evidence")?;
+            }
+            .context("retrieving evidence")?;
+            break (
+                bundle,
+                snapshot_revision(&current),
+                ask_scope(&current, &planned),
+            );
         }
         drop(idx);
         anyhow::ensure!(!retried, "memory changed during planning, retry");
         retried = true;
         m = current;
     };
-    let ans = verify(answer(model, question, &bundle).context("answering")?, &bundle);
-    Ok((ans, bundle))
+    let raw = if json_loop {
+        answer_json(kb, model, question, &bundle, scope.as_deref())?
+    } else {
+        answer(model, question, &bundle).context("answering")?
+    };
+    let current = Memory::shared(kb).context("checking answer freshness")?;
+    Ok(verify_fresh(
+        raw,
+        bundle,
+        &current,
+        &planned_rev,
+        scope.as_deref(),
+    ))
+}
+
+fn answer_json(
+    kb: &Kb,
+    model: &dyn Model,
+    question: &str,
+    bundle: &Bundle,
+    scope: Option<&str>,
+) -> Result<Answer> {
+    let memory = Memory::shared(kb)?;
+    let clock = SystemClock;
+    let cancel = AtomicBool::new(false);
+    let req = answer_request(question, bundle);
+    let mut budget = Budget::start(RequestShape::DeepAsk, &req.user, None, clock.now());
+    if !budget_open(&budget, &clock) {
+        bail!("investigation budget expired");
+    }
+    let projects = scope.map(|project| BTreeSet::from([project.to_string()]));
+    let mut session = Session::new(kb.clone(), None, projects, snapshot_revision(&memory));
+    let request = LoopRequest {
+        purpose: Purpose::Ask,
+        system: req.system,
+        user: req.user,
+        shape: RequestShape::DeepAsk,
+        temporal: memory.k.scoped_identity,
+        context_window: None,
+    };
+    match run_json(
+        model,
+        kb,
+        &memory,
+        &mut session,
+        &request,
+        &mut budget,
+        &clock,
+        &cancel,
+    ) {
+        Ok(result) if loop_complete(&result) => match result {
+            LoopResult::Answer(answer) => Ok(answer),
+            _ => bail!("investigation did not return an answer"),
+        },
+        Ok(LoopResult::Incomplete { reason }) => bail!("investigation incomplete: {reason}"),
+        Ok(_) => bail!("investigation did not finish"),
+        Err(LoopError::DirectRequired) => answer(model, question, bundle),
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// The text the CLI prints: the summary, then each claim with its flag and

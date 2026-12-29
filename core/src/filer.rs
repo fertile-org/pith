@@ -1,14 +1,20 @@
 //! The background filer: queue, batching, one batch through the model and
 //! the code gate, then state, views, index and a git commit.
 
+use crate::assertions::AssertionBody;
 use crate::config::Config;
 use crate::entities::Registry;
 use crate::extract::{self, BatchContext, ExtractOutput};
 use crate::git::{self, CommitOutcome};
 use crate::ids::{new_batch_id, BatchId, NoteId};
 use crate::inbox::{self, Note};
+use crate::investigation::{
+    budget_open, can_commit, loop_complete, run_json, snapshot_revision, Budget, Clock, LoopError,
+    LoopRequest, LoopResult, Purpose, RequestShape, Session, SystemClock,
+};
 use crate::kb::Kb;
 use crate::llm::{JsonRequest, Model, ModelError};
+use crate::memory::Memory;
 use crate::records::{CorrectionSource, FiledLine, Outcome, Record, Status};
 use crate::store::{self, Knowledge};
 use crate::validate::{validate_for_device, Validated};
@@ -16,8 +22,9 @@ use crate::{index, state, views};
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Duration, FixedOffset};
 use fs4::{FileExt, TryLockError};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs::{File, OpenOptions};
+use std::sync::atomic::AtomicBool;
 
 /// Wait before a note that failed `n` times in a row is tried again.
 const BACKOFF_SECS: [i64; 3] = [60, 600, 3600];
@@ -181,45 +188,414 @@ pub fn file_batch(
     batch: &[Note],
     now: DateTime<FixedOffset>,
 ) -> Result<BatchReport> {
-    let _lock = write_lock(kb)?;
-    let m = crate::memory::Memory::shared(kb)?;
-    file_batch_locked(kb, model, cfg, batch, now, &m)
+    file_batch_with(kb, model, cfg, batch, now, InferKind::Direct)
 }
 
-fn file_batch_locked(
+/// JSON investigation filing. Production [`file_batch`] stays on direct mode.
+pub fn file_batch_json(
     kb: &Kb,
     model: &dyn Model,
     cfg: &Config,
     batch: &[Note],
     now: DateTime<FixedOffset>,
-    m: &crate::memory::Memory,
+) -> Result<BatchReport> {
+    if !model.enforces_deadline() {
+        return file_batch(kb, model, cfg, batch, now);
+    }
+    let clock = SystemClock;
+    let cancel = AtomicBool::new(false);
+    file_batch_json_with(kb, model, cfg, batch, now, &clock, &cancel)
+}
+
+/// JSON filing with an injected clock, for deadline tests.
+pub fn file_batch_json_with(
+    kb: &Kb,
+    model: &dyn Model,
+    cfg: &Config,
+    batch: &[Note],
+    now: DateTime<FixedOffset>,
+    clock: &dyn Clock,
+    cancel: &AtomicBool,
+) -> Result<BatchReport> {
+    if !model.enforces_deadline() {
+        return file_batch(kb, model, cfg, batch, now);
+    }
+    if batch.is_empty() {
+        bail!("nothing to file");
+    }
+    let plan = {
+        let _lock = write_lock(kb)?;
+        snapshot_plan(kb, cfg, batch)?
+    };
+    let Some(plan) = plan else {
+        return Ok(nothing_done());
+    };
+    let user = extract::request(&plan.ctx).user;
+    let mut budget = Budget::start(RequestShape::MissingSupport, &user, None, clock.now());
+    file_plan(
+        kb,
+        model,
+        cfg,
+        plan,
+        now,
+        InferKind::Json,
+        Some(JsonBudget {
+            budget: &mut budget,
+            clock,
+            cancel,
+            shape: RequestShape::MissingSupport,
+        }),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum InferKind {
+    Direct,
+    Json,
+}
+
+struct FilingPlan {
+    batch: Vec<Note>,
+    digest: String,
+    decisions: BTreeSet<String>,
+    ctx: BatchContext,
+}
+
+enum InferOutcome {
+    Proposal(ExtractOutput),
+    Incomplete(String),
+    Model(ModelError),
+}
+
+fn file_batch_with(
+    kb: &Kb,
+    model: &dyn Model,
+    cfg: &Config,
+    batch: &[Note],
+    now: DateTime<FixedOffset>,
+    kind: InferKind,
 ) -> Result<BatchReport> {
     if batch.is_empty() {
         bail!("nothing to file");
     }
-    // Everything is judged against the state before this batch.
-    let reg = &m.reg;
-    let st = &m.st;
+    let plan = {
+        let _lock = write_lock(kb)?;
+        snapshot_plan(kb, cfg, batch)?
+    };
+    let Some(plan) = plan else {
+        return Ok(nothing_done());
+    };
+    file_plan(kb, model, cfg, plan, now, kind, None)
+}
+
+fn nothing_done() -> BatchReport {
+    BatchReport {
+        batch: new_batch_id(),
+        filed: 0,
+        no_facts: 0,
+        failed: Vec::new(),
+        unconfirmed: 0,
+        commit: CommitOutcome::NothingToCommit,
+    }
+}
+
+fn prior_decisions(k: &Knowledge) -> BTreeSet<String> {
+    k.assertions
+        .iter()
+        .filter(|a| matches!(a.body, AssertionBody::Decision { .. }))
+        .map(|a| a.id.to_string())
+        .collect()
+}
+
+fn canonical_match(planned: &Note, current: &[Note]) -> Option<Note> {
+    current
+        .iter()
+        .find(|note| note.id == planned.id && note.text.as_bytes() == planned.text.as_bytes())
+        .cloned()
+}
+
+fn already_complete(k: &Knowledge, note: &NoteId) -> bool {
+    k.filed
+        .iter()
+        .any(|line| line.note == *note && !is_failed(line))
+}
+
+fn waiting_notes(k: &Knowledge, notes: &[Note], planned: &[Note]) -> Vec<Note> {
+    planned
+        .iter()
+        .filter_map(|note| canonical_match(note, notes))
+        .filter(|note| !already_complete(k, &note.id))
+        .collect()
+}
+
+fn snapshot_plan(kb: &Kb, cfg: &Config, batch: &[Note]) -> Result<Option<FilingPlan>> {
+    let m = Memory::shared(kb)?;
+    let waiting = waiting_notes(&m.k, &m.notes, batch);
+    if waiting.is_empty() {
+        return Ok(None);
+    }
+    let (ctx, _) = m.filing_search(kb, &waiting, cfg)?;
+    Ok(Some(FilingPlan {
+        digest: snapshot_revision(&m),
+        decisions: prior_decisions(&m.k),
+        batch: waiting,
+        ctx,
+    }))
+}
+
+fn retain_waiting(mut out: ExtractOutput, waiting: &[Note]) -> ExtractOutput {
+    out.notes
+        .retain(|entry| waiting.iter().any(|note| note.id == entry.note));
+    first_entries(out)
+}
+
+fn infer_direct(model: &dyn Model, req: &JsonRequest) -> InferOutcome {
+    match ask(model, req) {
+        Ok(out) => InferOutcome::Proposal(first_entries(out)),
+        Err(err) => InferOutcome::Model(err),
+    }
+}
+
+fn project_grant(project: Option<String>) -> Option<BTreeSet<String>> {
+    project.map(|id| BTreeSet::from([id]))
+}
+
+fn infer_json(
+    kb: &Kb,
+    model: &dyn Model,
+    memory: &Memory,
+    batch: &[Note],
+    req: &JsonRequest,
+    budget: &mut Budget,
+    clock: &dyn Clock,
+    cancel: &AtomicBool,
+    shape: RequestShape,
+) -> InferOutcome {
+    if !budget_open(budget, clock) {
+        return InferOutcome::Incomplete("investigation budget expired".into());
+    }
+    let mut session = Session::new(
+        kb.clone(),
+        None,
+        project_grant(crate::memory::filing_project(memory, batch)),
+        snapshot_revision(memory),
+    );
+    let request = LoopRequest {
+        purpose: Purpose::Filing,
+        system: req.system.clone(),
+        user: req.user.clone(),
+        shape,
+        temporal: memory.k.scoped_identity,
+        context_window: None,
+    };
+    match run_json(
+        model,
+        kb,
+        memory,
+        &mut session,
+        &request,
+        budget,
+        clock,
+        cancel,
+    ) {
+        Ok(result) if loop_complete(&result) => match result {
+            LoopResult::Proposal(proposal) => InferOutcome::Proposal(first_entries(proposal)),
+            other => InferOutcome::Incomplete(format!("unexpected loop result: {other:?}")),
+        },
+        Ok(LoopResult::Incomplete { reason }) => InferOutcome::Incomplete(reason),
+        Ok(_) => InferOutcome::Incomplete("investigation did not finish".into()),
+        Err(LoopError::DirectRequired) => infer_direct(model, req),
+        Err(err) => InferOutcome::Incomplete(err.to_string()),
+    }
+}
+
+fn infer_once(
+    kb: &Kb,
+    model: &dyn Model,
+    memory: &Memory,
+    batch: &[Note],
+    req: &JsonRequest,
+    kind: InferKind,
+    json: Option<&mut JsonBudget<'_>>,
+) -> InferOutcome {
+    match (kind, json) {
+        (InferKind::Json, Some(state)) => infer_json(
+            kb,
+            model,
+            memory,
+            batch,
+            req,
+            state.budget,
+            state.clock,
+            state.cancel,
+            state.shape,
+        ),
+        _ => infer_direct(model, req),
+    }
+}
+
+struct JsonBudget<'a> {
+    budget: &'a mut Budget,
+    clock: &'a dyn Clock,
+    cancel: &'a AtomicBool,
+    shape: RequestShape,
+}
+
+fn file_plan(
+    kb: &Kb,
+    model: &dyn Model,
+    cfg: &Config,
+    mut plan: FilingPlan,
+    now: DateTime<FixedOffset>,
+    kind: InferKind,
+    mut json: Option<JsonBudget<'_>>,
+) -> Result<BatchReport> {
+    let mut stale_retries = 0;
+    loop {
+        let memory = Memory::load(kb)?;
+        let req = extract::request(&plan.ctx);
+        let outcome = infer_once(kb, model, &memory, &plan.batch, &req, kind, json.as_mut());
+        let complete = matches!(outcome, InferOutcome::Proposal(_));
+
+        let _lock = write_lock(kb)?;
+        let current = Memory::shared(kb)?;
+        let waiting = waiting_notes(&current.k, &current.notes, &plan.batch);
+        let current_digest = snapshot_revision(&current);
+        let decisions_hold = prior_decisions(&current.k) == plan.decisions;
+        let still_waiting = !waiting.is_empty();
+        if !still_waiting {
+            return Ok(nothing_done());
+        }
+        let budget_ok = json
+            .as_ref()
+            .is_none_or(|state| budget_open(state.budget, state.clock));
+        if !can_commit(
+            &plan.digest,
+            &current_digest,
+            complete && budget_ok,
+            still_waiting,
+        ) || !decisions_hold
+            || waiting.len() != plan.batch.len()
+        {
+            drop(_lock);
+            if stale_retries == 0 && still_waiting {
+                stale_retries += 1;
+                let refreshed = {
+                    let _lock = write_lock(kb)?;
+                    snapshot_plan(kb, cfg, &waiting)?
+                };
+                let Some(next) = refreshed else {
+                    return Ok(nothing_done());
+                };
+                plan = next;
+                continue;
+            }
+            if !complete || !budget_ok {
+                let reason = match &outcome {
+                    InferOutcome::Incomplete(reason) => reason.clone(),
+                    InferOutcome::Model(err) => err.to_string(),
+                    InferOutcome::Proposal(_) => "investigation budget expired".into(),
+                };
+                let _lock = write_lock(kb)?;
+                return record_pending_failure(kb, &waiting, now, &reason, 1);
+            }
+            return Ok(nothing_done());
+        }
+
+        match outcome {
+            InferOutcome::Model(err) => {
+                return record_pending_failure(kb, &waiting, now, &err.to_string(), 1);
+            }
+            InferOutcome::Incomplete(reason) => {
+                return record_pending_failure(kb, &waiting, now, &reason, 1);
+            }
+            InferOutcome::Proposal(first) => {
+                return commit_proposal(
+                    kb,
+                    model,
+                    cfg,
+                    &current,
+                    waiting,
+                    retain_waiting(first, &plan.batch),
+                    now,
+                    kind,
+                    json.as_mut(),
+                    plan.digest.clone(),
+                    plan.decisions.clone(),
+                    _lock,
+                );
+            }
+        }
+    }
+}
+
+fn record_pending_failure(
+    kb: &Kb,
+    waiting: &[Note],
+    now: DateTime<FixedOffset>,
+    reason: &str,
+    attempts: u32,
+) -> Result<BatchReport> {
+    let current = Memory::shared(kb)?;
+    let waiting = waiting_notes(&current.k, &current.notes, waiting);
+    if waiting.is_empty() {
+        return Ok(nothing_done());
+    }
+    let id = new_batch_id();
+    let filed: Vec<FiledLine> = waiting
+        .iter()
+        .map(|n| FiledLine {
+            note: n.id.clone(),
+            batch: id.clone(),
+            outcome: Outcome::Failed {
+                reason: reason.to_string(),
+                attempts,
+            },
+            at: now,
+        })
+        .collect();
+    store::append_batch(kb, &id, &[], &[], &filed, now)?;
+    let failed = waiting
+        .iter()
+        .map(|n| (n.id.clone(), reason.to_string()))
+        .collect();
+    finish(kb, &current, &waiting, id, 0, 0, failed, 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_proposal(
+    kb: &Kb,
+    model: &dyn Model,
+    cfg: &Config,
+    before: &Memory,
+    batch: Vec<Note>,
+    first: ExtractOutput,
+    now: DateTime<FixedOffset>,
+    kind: InferKind,
+    json: Option<&mut JsonBudget<'_>>,
+    planned: String,
+    decisions: BTreeSet<String>,
+    _lock: File,
+) -> Result<BatchReport> {
+    // Validation runs only under the final lease, against the reloaded snapshot.
+    let (ctx, _) = before.filing_search(kb, &batch, cfg)?;
     let id = new_batch_id();
     let by = model.label();
-    let line = |note: &Note, outcome: Outcome| FiledLine { note: note.id.clone(), batch: id.clone(), outcome, at: now };
+    let v1 = validate_for_device(
+        first,
+        &ctx,
+        &before.reg,
+        &before.st,
+        &by,
+        &id,
+        now,
+        Some(&kb.device),
+    );
 
-    let (ctx, _) = m.filing_search(kb, batch, cfg)?;
-    let first = match ask(model, &extract::request(&ctx)) {
-        Ok(out) => first_entries(out),
-        Err(e) => {
-            let filed: Vec<FiledLine> =
-                batch.iter().map(|n| line(n, Outcome::Failed { reason: e.to_string(), attempts: 1 })).collect();
-            store::append_batch(kb, &id, &[], &[], &filed, now)?;
-            let failed = batch.iter().map(|n| (n.id.clone(), e.to_string())).collect();
-            return finish(kb, m, batch, id, 0, 0, failed, 0);
-        }
-    };
-    let v1 = validate_for_device(first, &ctx, reg, st, &by, &id, now, Some(&kb.device));
-
-    let needs_retry: Vec<&Note> = batch
+    let needs_retry: Vec<Note> = batch
         .iter()
         .filter(|n| kept(&v1, &n.id) == 0 && !v1.no_facts.contains(&n.id))
+        .cloned()
         .collect();
     let mut records = v1.records.clone();
     let mut entities = v1.entities.clone();
@@ -229,20 +605,64 @@ fn file_batch_locked(
         let reasons: Vec<(NoteId, String)> = needs_retry
             .iter()
             .flat_map(|n| {
-                let why: Vec<(NoteId, String)> =
-                    v1.rejected.iter().filter(|(r, _)| *r == n.id).cloned().collect();
+                let why: Vec<(NoteId, String)> = v1
+                    .rejected
+                    .iter()
+                    .filter(|(r, _)| *r == n.id)
+                    .cloned()
+                    .collect();
                 if why.is_empty() {
-                    vec![(n.id.clone(), "no usable facts in the answer for this note".to_string())]
+                    vec![(
+                        n.id.clone(),
+                        "no usable facts in the answer for this note".to_string(),
+                    )]
                 } else {
                     why
                 }
             })
             .collect();
-        let subset: Vec<Note> = needs_retry.iter().map(|n| (*n).clone()).collect();
-        let (ctx2, _) = m.filing_search(kb, &subset, cfg)?;
-        match ask(model, &retry_request(&ctx2, &reasons)) {
-            Ok(out) => {
-                v2 = validate_for_device(first_entries(out), &ctx2, reg, st, &by, &id, now, Some(&kb.device));
+        let (ctx2, _) = before.filing_search(kb, &needs_retry, cfg)?;
+        let retry_req = retry_request(&ctx2, &reasons);
+        drop(_lock);
+        let repair_memory = Memory::load(kb)?;
+        let repair = infer_once(
+            kb,
+            model,
+            &repair_memory,
+            &batch,
+            &retry_req,
+            kind,
+            json,
+        );
+        let _lock = write_lock(kb)?;
+        let current = Memory::shared(kb)?;
+        let waiting = waiting_notes(&current.k, &current.notes, &batch);
+        if waiting.is_empty() {
+            return Ok(nothing_done());
+        }
+        let repair_complete = matches!(repair, InferOutcome::Proposal(_));
+        if !can_commit(
+            &planned,
+            &snapshot_revision(&current),
+            true,
+            !waiting.is_empty(),
+        ) || prior_decisions(&current.k) != decisions
+        {
+            return Ok(nothing_done());
+        }
+        match repair {
+            InferOutcome::Proposal(out) if repair_complete => {
+                let (ctx_now, _) = current.filing_search(kb, &waiting, cfg)?;
+                v2 = validate_for_device(
+                    retain_waiting(out, &waiting),
+                    &ctx_now,
+                    &current.reg,
+                    &current.st,
+                    &by,
+                    &id,
+                    now,
+                    Some(&kb.device),
+                );
                 records.extend(v2.records.iter().cloned());
                 for e in &v2.entities {
                     if !entities.iter().any(|x| x.op == e.op) {
@@ -250,10 +670,61 @@ fn file_batch_locked(
                     }
                 }
             }
-            Err(e) => retry_failure = Some(e.to_string()),
+            InferOutcome::Proposal(_) => {}
+            InferOutcome::Model(err) => {
+                retry_failure = Some(err.to_string());
+            }
+            InferOutcome::Incomplete(err) => {
+                retry_failure = Some(err);
+            }
         }
+        return write_validated(
+            kb,
+            &current,
+            &waiting,
+            id,
+            now,
+            v1,
+            v2,
+            records,
+            entities,
+            retry_failure,
+        );
     }
 
+    write_validated(
+        kb,
+        before,
+        &batch,
+        id,
+        now,
+        v1,
+        v2,
+        records,
+        entities,
+        retry_failure,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_validated(
+    kb: &Kb,
+    m: &Memory,
+    batch: &[Note],
+    id: BatchId,
+    now: DateTime<FixedOffset>,
+    v1: Validated,
+    v2: Validated,
+    records: Vec<Record>,
+    entities: Vec<crate::entities::EntityRecord>,
+    retry_failure: Option<String>,
+) -> Result<BatchReport> {
+    let line = |note: &Note, outcome: Outcome| FiledLine {
+        note: note.id.clone(),
+        batch: id.clone(),
+        outcome,
+        at: now,
+    };
     let (mut filed_n, mut no_facts_n) = (0, 0);
     let mut failed: Vec<(NoteId, String)> = Vec::new();
     let mut lines = Vec::new();
@@ -279,11 +750,18 @@ fn file_batch_locked(
                 }
             }
             if reasons.is_empty() {
-                reasons.push(retry_failure.clone().unwrap_or_else(|| "no usable facts in the model's answer".into()));
+                reasons.push(
+                    retry_failure
+                        .clone()
+                        .unwrap_or_else(|| "no usable facts in the model's answer".into()),
+                );
             }
             let reason = reasons.join("; ");
             failed.push((n.id.clone(), reason.clone()));
-            Outcome::Failed { reason, attempts: 2 }
+            Outcome::Failed {
+                reason,
+                attempts: 2,
+            }
         };
         lines.push(line(n, outcome));
     }
@@ -385,31 +863,43 @@ pub fn run_once(
     force: bool,
     now: DateTime<FixedOffset>,
 ) -> Result<Option<BatchReport>> {
-    let _lock = write_lock(kb)?;
-    let notes = inbox::read_all(kb)?;
-    let k = store::load_with_notes(kb, &notes)?;
-    let waiting = unfiled(kb, &k, &notes, now);
-    // A note that already failed is filed on its own, so one poison note cannot
-    // keep failing the notes that arrived with it.
-    let has_failed = |n: &Note| k.filed.iter().any(|l| l.note == n.id && is_failed(l));
-    let (retries, waiting): (Vec<Note>, Vec<Note>) = waiting.into_iter().partition(|n| has_failed(n));
-    let batch = if force {
-        let mut b = waiting;
-        b.truncate(cfg.batch_max.max(1));
-        (!b.is_empty()).then_some(b)
-    } else {
-        ready_batch(&waiting, now, cfg)
+    let batch = {
+        let _lock = write_lock(kb)?;
+        let notes = inbox::read_all(kb)?;
+        let k = store::load_with_notes(kb, &notes)?;
+        let waiting = unfiled(kb, &k, &notes, now);
+        // A note that already failed is filed on its own, so one poison note cannot
+        // keep failing the notes that arrived with it.
+        let has_failed = |n: &Note| k.filed.iter().any(|l| l.note == n.id && is_failed(l));
+        let (retries, waiting): (Vec<Note>, Vec<Note>) =
+            waiting.into_iter().partition(|n| has_failed(n));
+        let batch = if force {
+            let mut b = waiting;
+            b.truncate(cfg.batch_max.max(1));
+            (!b.is_empty()).then_some(b)
+        } else {
+            ready_batch(&waiting, now, cfg)
+        };
+        batch.or_else(|| {
+            retries
+                .into_iter()
+                .min_by(|a, b| {
+                    a.captured_at
+                        .cmp(&b.captured_at)
+                        .then_with(|| a.id.cmp(&b.id))
+                })
+                .map(|n| vec![n])
+        })
     };
-    let batch = batch.or_else(|| {
-        retries
-            .into_iter()
-            .min_by(|a, b| a.captured_at.cmp(&b.captured_at).then_with(|| a.id.cmp(&b.id)))
-            .map(|n| vec![n])
-    });
-    batch.map(|b| {
-        let m = crate::memory::Memory::observe(kb, notes, k)?;
-        file_batch_locked(kb, model, cfg, &b, now, &m)
-    }).transpose()
+    let Some(batch) = batch else {
+        return Ok(None);
+    };
+    let report = file_batch(kb, model, cfg, &batch, now)?;
+    if report.filed == 0 && report.no_facts == 0 && report.failed.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(report))
+    }
 }
 
 /// Hold `.pith/worker.lock` for as long as the returned file lives.

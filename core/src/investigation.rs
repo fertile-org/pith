@@ -1,5 +1,6 @@
 //! Adaptive investigation. Task 4.1 exposes the scoped read dispatcher.
 //! Task 4.2 bounds the JSON loop by evidence, requests and elapsed time.
+//! Task 4.3 rechecks evidence and pending notes before committing results.
 
 pub mod tools;
 
@@ -29,6 +30,22 @@ fn reserve(left: (usize, usize), calls: usize, tokens: usize) -> Option<(usize, 
         return None;
     }
     Some((left.0.checked_sub(calls)?, left.1.checked_sub(tokens)?))
+}
+
+/// A proposal may be stored only when the snapshot is unchanged, the loop
+/// finished, and the notes are still waiting.
+pub(crate) fn can_commit(planned: &str, current: &str, complete: bool, still_waiting: bool) -> bool {
+    planned == current && complete && still_waiting
+}
+
+/// True when the loop produced a final answer or proposal.
+pub fn loop_complete(result: &LoopResult) -> bool {
+    matches!(result, LoopResult::Answer(_) | LoopResult::Proposal(_))
+}
+
+/// Remaining deadline is still open.
+pub fn budget_open(budget: &Budget, clock: &dyn Clock) -> bool {
+    clock.now() < budget.deadline
 }
 
 /// Conservative token bound: UTF-8 bytes.
@@ -572,5 +589,12 @@ mod tests {
         assert_eq!(extra_rounds(RequestShape::Conflicting), 2);
         assert_eq!(extra_rounds(RequestShape::MultiTopicMeeting), 4);
         assert_eq!(extra_rounds(RequestShape::DeepAsk), 5);
+    }
+
+    #[test]
+    fn stale_proposal() {
+        assert!(!can_commit("a","b",true,true));
+        assert!(!can_commit("a","a",false,true));
+        assert!(!can_commit("a","a",true,false));
     }
 }

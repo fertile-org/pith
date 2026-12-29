@@ -1352,3 +1352,384 @@ fn quoted_tool_results_keep_injection_as_data() {
         other => panic!("{other:?}"),
     }
 }
+
+fn filing_proposal(note: &pith_core::inbox::Note, item: &str) -> Value {
+    json!({
+        "kind": "proposal",
+        "proposal": {"notes":[{
+            "note": note.id,
+            "no_facts": false,
+            "corrections": [],
+            "facts": [{
+                "type": "item",
+                "op": "create",
+                "item": item,
+                "text": note.text,
+                "quote": note.text
+            }]
+        }]}
+    })
+}
+
+#[test]
+fn expired_budget_cannot_commit() {
+    let (_dir, kb) = common::setup();
+    let note = pith_core::inbox::append(&kb, "Create BUDGET-1 the budget item", at()).unwrap();
+    rebuild(&kb);
+    let clock = ManualClock::new();
+    struct Expire<'a> {
+        clock: &'a ManualClock,
+        reply: Value,
+    }
+    impl Model for Expire<'_> {
+        fn complete_json(&self, _: &JsonRequest) -> Result<Value, ModelError> {
+            self.clock.advance(Duration::from_secs(91));
+            Ok(self.reply.clone())
+        }
+        fn complete_json_until(
+            &self,
+            req: &JsonRequest,
+            remaining: Duration,
+            cancel: Option<&AtomicBool>,
+        ) -> Result<Value, ModelError> {
+            if remaining.is_zero() {
+                return Err(ModelError::Timeout);
+            }
+            let _ = cancel;
+            self.complete_json(req)
+        }
+        fn label(&self) -> String {
+            "expire".into()
+        }
+        fn enforces_deadline(&self) -> bool {
+            true
+        }
+    }
+    let model = Expire {
+        clock: &clock,
+        reply: filing_proposal(&note, "BUDGET-1"),
+    };
+    let cancel = AtomicBool::new(false);
+    let report = pith_core::filer::file_batch_json_with(
+        &kb,
+        &model,
+        &pith_core::config::Config::default(),
+        std::slice::from_ref(&note),
+        at(),
+        &clock,
+        &cancel,
+    )
+    .unwrap();
+    let k = store::load(&kb).unwrap();
+    assert!(
+        k.records.iter().all(|r| !matches!(r, Record::Fact(_))),
+        "{:?} {report:?}",
+        k.records
+    );
+}
+
+#[test]
+fn incomplete_loop_cannot_commit_a_partial_proposal() {
+    let (_dir, kb) = common::setup();
+    let note = pith_core::inbox::append(&kb, "Create PARTIAL-1 the partial item", at()).unwrap();
+    rebuild(&kb);
+    let reads = json!({
+        "kind": "reads",
+        "calls": [{"id": "r1", "op": "search_memory", "limit": 4, "text": "partial", "intent": "filing"}]
+    });
+    let model = Script::new(vec![reads.clone(), reads.clone(), reads.clone(), reads]);
+    let report = pith_core::filer::file_batch_json(
+        &kb,
+        &model,
+        &pith_core::config::Config::default(),
+        std::slice::from_ref(&note),
+        at(),
+    )
+    .unwrap();
+    let k = store::load(&kb).unwrap();
+    assert!(
+        k.records.iter().all(|r| !matches!(r, Record::Fact(_))),
+        "{:?} {report:?}",
+        k.records
+    );
+}
+
+#[test]
+fn scripted_json_loop_and_fixed_retrieval_both_answer_from_filed_evidence() {
+    let (_dir, kb) = common::setup();
+    let (item, fact, _) = file_item(
+        &kb,
+        "project/topup",
+        "Topup",
+        "Payment retry",
+        "Topup payment retry is blocked",
+    );
+    rebuild(&kb);
+    let memory = Memory::load(&kb).unwrap();
+    let idx = Index::checked(&kb, &memory.k, &memory.notes).unwrap();
+    let plan = pith_core::ask::QueryPlan {
+        entities: vec!["Payment retry".into()],
+        types: vec!["item".into()],
+        from: None,
+        to: None,
+        known_at: None,
+        effective_on: None,
+        mode: pith_core::ask::Mode::Current,
+        terms: vec![],
+    };
+    let bundle = memory.retrieve_on(&kb, &idx, &plan, 6_000).unwrap();
+    assert!(
+        bundle
+            .items
+            .iter()
+            .any(|row| row.id == fact || row.id.contains(&item) || row.text.contains("blocked")),
+        "{:?}",
+        bundle.items
+    );
+
+    struct Fixed;
+    impl Model for Fixed {
+        fn complete_json(&self, req: &JsonRequest) -> Result<Value, ModelError> {
+            if req.schema.to_string().contains("\"claims\"") {
+                Ok(json!({
+                    "summary": "Payment retry is blocked",
+                    "claims": [],
+                    "suggested_view": "",
+                    "data": {}
+                }))
+            } else {
+                Ok(
+                    json!({"entities": ["Payment retry"], "types": ["item"], "mode": "current", "terms": []}),
+                )
+            }
+        }
+        fn label(&self) -> String {
+            "fixed".into()
+        }
+    }
+    let (fixed, _) = pith_core::ask::ask(
+        &kb,
+        &Fixed,
+        &pith_core::config::Config::default(),
+        "What is the status of Payment retry?",
+        at(),
+    )
+    .unwrap();
+    assert!(fixed.summary.contains("blocked"), "{fixed:?}");
+
+    struct JsonAsk;
+    impl Model for JsonAsk {
+        fn complete_json(&self, req: &JsonRequest) -> Result<Value, ModelError> {
+            if req.user.contains("quoted_results") {
+                Ok(json!({"kind":"answer","answer":{
+                    "summary": "Payment retry is blocked",
+                    "claims": [],
+                    "suggested_view": "",
+                    "data": {}
+                }}))
+            } else {
+                Ok(
+                    json!({"entities": ["Payment retry"], "types": ["item"], "mode": "current", "terms": []}),
+                )
+            }
+        }
+        fn label(&self) -> String {
+            "json-ask".into()
+        }
+        fn enforces_deadline(&self) -> bool {
+            true
+        }
+    }
+    let (json_ans, _) = pith_core::ask::ask_json(
+        &kb,
+        &JsonAsk,
+        &pith_core::config::Config::default(),
+        "What is the status of Payment retry?",
+        at(),
+    )
+    .unwrap();
+    assert_eq!(json_ans.summary, fixed.summary);
+}
+
+fn gift_search_reads(intent: &str) -> Value {
+    json!({
+        "kind": "reads",
+        "calls": [{
+            "id": "r1",
+            "op": "search_memory",
+            "limit": 8,
+            "text": "Gift cards shipped SECRET-GIFT-EXCERPT",
+            "intent": intent
+        }]
+    })
+}
+
+fn quoted_payload(req: &JsonRequest) -> Option<String> {
+    let value: Value = serde_json::from_str(&req.user).ok()?;
+    let quoted = value.get("quoted_results")?;
+    if quoted.as_array().is_some_and(|rows| !rows.is_empty()) {
+        Some(quoted.to_string())
+    } else {
+        None
+    }
+}
+
+fn assert_topup_quote_hides_gift(quoted: &str, gift_item: &str) {
+    assert!(
+        !quoted.contains("SECRET-GIFT-EXCERPT"),
+        "Gift excerpt leaked into Topup JSON follow-up: {quoted}"
+    );
+    assert!(
+        !quoted.contains(gift_item),
+        "Gift item leaked into Topup JSON follow-up: {quoted}"
+    );
+    assert!(
+        !quoted.contains("project/gift"),
+        "Gift project leaked into Topup JSON follow-up: {quoted}"
+    );
+}
+
+fn assert_requests_hide_gift(requests: &[String], gift_item: &str) {
+    assert!(
+        !requests.is_empty(),
+        "JSON investigation never called the model"
+    );
+    for request in requests {
+        assert_topup_quote_hides_gift(request, gift_item);
+    }
+}
+
+fn seed_topup_and_gift(kb: &Kb) -> (String, String) {
+    fs::write(kb.facts_root().join("FORMAT"), "2\n").unwrap();
+    let (topup_item, _, _) = file_item(
+        kb,
+        "project/topup",
+        "Topup",
+        "Payment retry",
+        "Topup payment retry is blocked",
+    );
+    let (gift_item, _, _) = file_item(
+        kb,
+        "project/gift",
+        "Gift",
+        "Gift cards",
+        "Gift cards shipped SECRET-GIFT-EXCERPT",
+    );
+    rebuild(kb);
+    (topup_item, gift_item)
+}
+
+#[test]
+fn topup_json_filing_follow_up_hides_gift_evidence() {
+    let (_dir, kb) = common::setup();
+    let (_topup_item, gift_item) = seed_topup_and_gift(&kb);
+    let pending =
+        pith_core::inbox::append(&kb, "Topup voucher retry is still blocked", at()).unwrap();
+    rebuild(&kb);
+    struct Probe {
+        note: pith_core::inbox::Note,
+        requests: Mutex<Vec<String>>,
+        quoted: Mutex<Option<String>>,
+    }
+    impl Model for Probe {
+        fn complete_json(&self, req: &JsonRequest) -> Result<Value, ModelError> {
+            self.requests.lock().unwrap().push(req.user.clone());
+            if let Some(quoted) = quoted_payload(req) {
+                *self.quoted.lock().unwrap() = Some(quoted);
+                return Ok(filing_proposal(&self.note, "VOUCHER-RETRY"));
+            }
+            Ok(gift_search_reads("filing"))
+        }
+        fn label(&self) -> String {
+            "topup-filing-scope".into()
+        }
+        fn enforces_deadline(&self) -> bool {
+            true
+        }
+    }
+    let model = Probe {
+        note: pending.clone(),
+        requests: Mutex::new(Vec::new()),
+        quoted: Mutex::new(None),
+    };
+    let _ = pith_core::filer::file_batch_json(
+        &kb,
+        &model,
+        &pith_core::config::Config::default(),
+        std::slice::from_ref(&pending),
+        at(),
+    )
+    .unwrap();
+    let requests = model.requests.lock().unwrap().clone();
+    assert!(
+        requests.iter().any(|request| request.contains("quoted_results")),
+        "JSON filing never entered the investigation loop: {requests:?}"
+    );
+    for request in &requests {
+        if let Ok(value) = serde_json::from_str::<Value>(request) {
+            if let Some(quoted) = value.get("quoted_results") {
+                assert_topup_quote_hides_gift(&quoted.to_string(), &gift_item);
+            }
+        }
+    }
+    let quoted = model.quoted.lock().unwrap().clone();
+    if let Some(quoted) = quoted {
+        assert_topup_quote_hides_gift(&quoted, &gift_item);
+    }
+}
+
+#[test]
+fn topup_json_ask_follow_up_hides_gift_evidence() {
+    let (_dir, kb) = common::setup();
+    let (_topup_item, gift_item) = seed_topup_and_gift(&kb);
+    struct Probe {
+        requests: Mutex<Vec<String>>,
+        quoted: Mutex<Option<String>>,
+    }
+    impl Model for Probe {
+        fn complete_json(&self, req: &JsonRequest) -> Result<Value, ModelError> {
+            self.requests.lock().unwrap().push(req.user.clone());
+            if let Some(quoted) = quoted_payload(req) {
+                *self.quoted.lock().unwrap() = Some(quoted);
+                return Ok(json!({"kind":"answer","answer":{
+                    "summary": "Payment retry is blocked",
+                    "claims": [],
+                    "suggested_view": "",
+                    "data": {}
+                }}));
+            }
+            if req.user.contains("quoted_results") {
+                return Ok(gift_search_reads("current"));
+            }
+            Ok(json!({
+                "entities": ["Payment retry"],
+                "types": ["item"],
+                "mode": "current",
+                "terms": []
+            }))
+        }
+        fn label(&self) -> String {
+            "topup-ask-scope".into()
+        }
+        fn enforces_deadline(&self) -> bool {
+            true
+        }
+    }
+    let model = Probe {
+        requests: Mutex::new(Vec::new()),
+        quoted: Mutex::new(None),
+    };
+    let _ = pith_core::ask::ask_json(
+        &kb,
+        &model,
+        &pith_core::config::Config::default(),
+        "What is the status of Payment retry?",
+        at(),
+    );
+    let requests = model.requests.lock().unwrap().clone();
+    assert_requests_hide_gift(&requests, &gift_item);
+    let quoted = model.quoted.lock().unwrap().clone();
+    if let Some(quoted) = quoted {
+        assert_topup_quote_hides_gift(&quoted, &gift_item);
+    }
+}

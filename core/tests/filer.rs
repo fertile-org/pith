@@ -8,10 +8,14 @@ use pith_core::index::Index;
 use pith_core::inbox::{self, Note};
 use pith_core::ids::NoteId;
 use pith_core::llm::replay::Replay;
+use pith_core::llm::{JsonRequest, Model, ModelError};
+use pith_core::questions;
 use pith_core::records::{Outcome, Record};
 use pith_core::store;
-use serde_json::json;
+use serde_json::{json, Value};
+use std::fs::OpenOptions;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn three_note_reply(n: &[Note]) -> serde_json::Value {
     json!({"notes":[
@@ -417,4 +421,191 @@ fn failed_details_reason_and_retry() {
     let all = inbox::read_all(&kb).unwrap();
     assert!(filer::unfiled(&kb, &k, &all, second_at + secs(599)).is_empty());
     assert_eq!(filer::unfiled(&kb, &k, &all, second_at + secs(600)).len(), 1);
+}
+
+fn reply_for(notes: &[Note], item: &str) -> Value {
+    json!({"notes": notes.iter().map(|n| json!({
+        "note": n.id,
+        "no_facts": false,
+        "corrections": [],
+        "facts": [{
+            "type": "item",
+            "op": "create",
+            "item": item,
+            "text": n.text,
+            "quote": n.text
+        }]
+    })).collect::<Vec<_>>()})
+}
+
+struct LockFree<'a> {
+    kb: &'a pith_core::kb::Kb,
+    notes: Vec<Note>,
+    item: &'static str,
+}
+
+impl Model for LockFree<'_> {
+    fn complete_json(&self, _: &JsonRequest) -> Result<Value, ModelError> {
+        let lease = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(self.kb.pith_dir().join("write.lock"))
+            .unwrap();
+        fs4::FileExt::try_lock(&lease).expect("writer must be free during inference");
+        fs4::FileExt::unlock(&lease).unwrap();
+        Ok(reply_for(&self.notes, self.item))
+    }
+    fn label(&self) -> String {
+        "lock-free".into()
+    }
+}
+
+#[test]
+fn filing_releases_the_writer_during_inference() {
+    let (_dir, kb) = setup();
+    let notes = vec![add(&kb, "Ship the voucher retry", t0())];
+    let model = LockFree {
+        kb: &kb,
+        notes: notes.clone(),
+        item: "VOUCHER-1",
+    };
+    let report =
+        filer::file_batch(&kb, &model, &Config::default(), &notes, t0() + secs(600)).unwrap();
+    assert_eq!(report.filed, 1);
+}
+
+#[test]
+fn two_workers_racing_the_same_notes_have_one_winner() {
+    let (_dir, kb) = setup();
+    let notes = vec![add(&kb, "Ship the voucher retry", t0())];
+    let cfg = Config::default();
+    let now = t0() + secs(600);
+    struct Race {
+        notes: Vec<Note>,
+    }
+    impl Model for Race {
+        fn complete_json(&self, _: &JsonRequest) -> Result<Value, ModelError> {
+            Ok(reply_for(&self.notes, "VOUCHER-1"))
+        }
+        fn label(&self) -> String {
+            "race".into()
+        }
+    }
+    let model = Race {
+        notes: notes.clone(),
+    };
+    let results: Vec<_> = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..2)
+            .map(|_| s.spawn(|| filer::run_once(&kb, &model, &cfg, true, now).unwrap()))
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert_eq!(
+        results.iter().filter(|r| r.is_some()).count(),
+        1,
+        "{results:?}"
+    );
+    let k = store::load(&kb).unwrap();
+    let filed: Vec<_> = k.filed.iter().filter(|l| l.note == notes[0].id).collect();
+    assert_eq!(filed.len(), 1, "{:?}", k.filed);
+    assert_eq!(filed[0].outcome, Outcome::Filed);
+}
+
+#[test]
+fn already_filed_notes_are_left_alone() {
+    let (dir, kb) = setup();
+    let notes = three_notes(&kb);
+    let rec = dir.path().join("rec");
+    let first = file(
+        &kb,
+        &rec,
+        &notes,
+        three_note_reply(&notes),
+        t0() + secs(600),
+    );
+    assert_eq!(first.filed, 3);
+    let before = store::load(&kb).unwrap();
+    let again = filer::file_batch(
+        &kb,
+        &Replay::from_dir(&rec),
+        &Config::default(),
+        &notes,
+        t0() + secs(700),
+    )
+    .unwrap();
+    assert_eq!(again.filed, 0);
+    assert!(again.failed.is_empty());
+    let after = store::load(&kb).unwrap();
+    assert_eq!(after.records, before.records);
+    assert_eq!(after.filed.len(), before.filed.len());
+}
+
+struct UndoDuringInfer<'a> {
+    kb: &'a pith_core::kb::Kb,
+    batch: pith_core::ids::BatchId,
+    note: Note,
+    calls: AtomicUsize,
+}
+
+impl Model for UndoDuringInfer<'_> {
+    fn complete_json(&self, _: &JsonRequest) -> Result<Value, ModelError> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            questions::undo_batch(self.kb, &self.batch, t0() + secs(800)).unwrap();
+            return Ok(reply_for(std::slice::from_ref(&self.note), "STALE-1"));
+        }
+        Ok(reply_for(std::slice::from_ref(&self.note), "FRESH-1"))
+    }
+    fn label(&self) -> String {
+        "undo-during".into()
+    }
+}
+
+#[test]
+fn concurrent_undo_during_inference_drops_the_stale_proposal() {
+    let (dir, kb) = setup();
+    let first = add(&kb, "Create KEEP-1 the keep item", t0());
+    let rec = dir.path().join("rec");
+    let filed = file(
+        &kb,
+        &rec,
+        std::slice::from_ref(&first),
+        json!({"notes":[{"note": first.id, "no_facts": false, "corrections": [], "facts": [
+            {"type":"item","op":"create","item":"KEEP-1","text":"keep item","quote":"KEEP-1 the keep item"}
+        ]}]}),
+        t0() + secs(600),
+    );
+    let pending = add(&kb, "Create the follow-up item", t0() + secs(1));
+    let model = UndoDuringInfer {
+        kb: &kb,
+        batch: filed.batch,
+        note: pending.clone(),
+        calls: AtomicUsize::new(0),
+    };
+    let report = filer::file_batch(
+        &kb,
+        &model,
+        &Config::default(),
+        &[pending],
+        t0() + secs(900),
+    )
+    .unwrap();
+    let k = store::load(&kb).unwrap();
+    let items: Vec<String> = k
+        .records
+        .iter()
+        .filter_map(|r| match r {
+            Record::Fact(f) => match &f.body {
+                pith_core::records::FactBody::Item { item, .. } => Some(item.to_string()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !items.iter().any(|id| id.contains("stale")),
+        "{items:?} {report:?}"
+    );
+    assert!(model.calls.load(Ordering::SeqCst) >= 1);
 }

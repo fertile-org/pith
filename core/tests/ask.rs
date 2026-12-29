@@ -557,3 +557,277 @@ fn ask_replans_once_and_releases_locks_for_inference() {
         }
     }
 }
+
+#[test]
+fn verify_fresh_rejects_inactive_out_of_scope_and_undelivered_citations() {
+    let (_dir, kb) = filed_kb();
+    let memory = pith_core::memory::Memory::load(&kb).unwrap();
+    let planned = pith_core::investigation::snapshot_revision(&memory);
+    let fact = memory
+        .k
+        .records
+        .iter()
+        .find_map(|r| match r {
+            Record::Fact(f)
+                if matches!(
+                    &f.body,
+                    FactBody::Item {
+                        op: ItemOp::Assign,
+                        ..
+                    }
+                ) =>
+            {
+                Some(f.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    let delivered = bundle(vec![item(
+        fact.id.as_str(),
+        "Alex owns ABC-1",
+        Some("Alex will fix"),
+        None,
+        true,
+    )]);
+    let cited = answer(vec![("Alex owns it", vec![fact.id.as_str()])]);
+    let (ok, _) = ask::verify_fresh(cited.clone(), delivered.clone(), &memory, &planned, None);
+    assert_eq!(ok.claims[0].flag, None);
+
+    let missing = answer(vec![("Alex owns it", vec!["f_not_delivered"])]);
+    let (bad, partial) = ask::verify_fresh(missing, delivered.clone(), &memory, &planned, None);
+    assert_eq!(bad.claims[0].flag, Some(Flag::Unsupported));
+    assert!(partial.truncated.is_some());
+
+    let retract = Record::Correction(Correction {
+        id: new_fact_id(),
+        batch: BatchId::new("b_retract"),
+        op: CorrectionOp::Retract {
+            fact: fact.id.clone(),
+        },
+        source: CorrectionSource::Owner,
+        status: Status::Confirmed,
+        resolves: None,
+        at: t0() + secs(900),
+    });
+    store::append_batch(
+        &kb,
+        &BatchId::new("b_retract"),
+        &[retract],
+        &[],
+        &[],
+        t0() + secs(900),
+    )
+    .unwrap();
+    let after = pith_core::memory::Memory::load(&kb).unwrap();
+    let (stale, bundle) = ask::verify_fresh(cited, delivered, &after, &planned, None);
+    assert_eq!(stale.claims[0].flag, Some(Flag::Unsupported));
+    assert!(stale.summary_flag.is_some());
+    assert!(bundle.truncated.is_some());
+}
+
+#[test]
+fn ask_marks_partial_when_a_cited_fact_is_retracted_during_answering() {
+    let (_dir, kb) = filed_kb();
+    let k = store::load(&kb).unwrap();
+    let fact = k
+        .records
+        .iter()
+        .find_map(|r| match r {
+            Record::Fact(f)
+                if matches!(
+                    &f.body,
+                    FactBody::Item {
+                        op: ItemOp::Create,
+                        ..
+                    }
+                ) =>
+            {
+                Some(f.id.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    struct RetractCite<'a> {
+        kb: &'a Kb,
+        fact: FactId,
+    }
+    impl Model for RetractCite<'_> {
+        fn complete_json(&self, req: &JsonRequest) -> Result<Value, ModelError> {
+            if req.schema.to_string().contains("\"claims\"") {
+                let c = Record::Correction(Correction {
+                    id: new_fact_id(),
+                    batch: BatchId::new("b_live"),
+                    op: CorrectionOp::Retract {
+                        fact: self.fact.clone(),
+                    },
+                    source: CorrectionSource::Owner,
+                    status: Status::Confirmed,
+                    resolves: None,
+                    at: t0() + secs(20),
+                });
+                store::append_batch(
+                    self.kb,
+                    &BatchId::new("b_live"),
+                    &[c],
+                    &[],
+                    &[],
+                    t0() + secs(20),
+                )
+                .unwrap();
+                return Ok(json!({
+                    "summary": "ABC-1 is open",
+                    "claims": [{"text": "ABC-1 is open", "cites": [self.fact.as_str()]}],
+                    "suggested_view": "",
+                    "data": {}
+                }));
+            }
+            Ok(json!({"entities": ["ABC-1"], "types": ["item"], "mode": "history", "terms": []}))
+        }
+        fn label(&self) -> String {
+            "retract-cite".into()
+        }
+    }
+    let (ans, bundle) = ask::ask(
+        &kb,
+        &RetractCite { kb: &kb, fact },
+        &Config::default(),
+        "ABC-1?",
+        t0() + secs(30),
+    )
+    .unwrap();
+    assert!(
+        ans.claims.iter().any(|c| c.flag == Some(Flag::Unsupported))
+            || ans.summary_flag.is_some()
+            || bundle.truncated.is_some(),
+        "{ans:?} {bundle:?}"
+    );
+}
+
+#[test]
+fn out_of_scope_citation_is_rejected() {
+    let (_dir, kb) = setup();
+    std::fs::write(kb.root.join("facts/FORMAT"), "2\n").unwrap();
+    let topup_note = add(&kb, "Topup payment retry is blocked", t0());
+    let gift_note = add(&kb, "Gift cards shipped", t0() + secs(1));
+    let topup = pith_core::ids::EntityId::new("project/topup");
+    let gift = pith_core::ids::EntityId::new("project/gift");
+    let topup_item =
+        pith_core::entities::entity_id(pith_core::entities::EntityKind::Item, "Payment retry");
+    let gift_item =
+        pith_core::entities::entity_id(pith_core::entities::EntityKind::Item, "Gift cards");
+    let topup_fact = pith_core::ids::new_fact_id();
+    let gift_fact = pith_core::ids::new_fact_id();
+    let batch = pith_core::ids::new_batch_id();
+    store::append_batch(
+        &kb,
+        &batch,
+        &[
+            Record::Fact(Fact {
+                id: topup_fact.clone(),
+                note: topup_note.id.clone(),
+                batch: batch.clone(),
+                body: FactBody::Item {
+                    op: ItemOp::Create,
+                    item: topup_item,
+                    project: Some(topup.clone()),
+                    to_status: Some(ItemStatus::Open),
+                    to: None,
+                    due: None,
+                    text: Some("blocked".into()),
+                },
+                when: None,
+                when_text: None,
+                quote: "Topup payment retry is blocked".into(),
+                speaker: None,
+                status: Status::Confirmed,
+                doubts: vec![],
+                by: "model".into(),
+                at: t0(),
+            }),
+            Record::Fact(Fact {
+                id: gift_fact.clone(),
+                note: gift_note.id.clone(),
+                batch: batch.clone(),
+                body: FactBody::Item {
+                    op: ItemOp::Create,
+                    item: gift_item,
+                    project: Some(gift.clone()),
+                    to_status: Some(ItemStatus::Open),
+                    to: None,
+                    due: None,
+                    text: Some("shipped".into()),
+                },
+                when: None,
+                when_text: None,
+                quote: "Gift cards shipped".into(),
+                speaker: None,
+                status: Status::Confirmed,
+                doubts: vec![],
+                by: "model".into(),
+                at: t0(),
+            }),
+        ],
+        &[
+            pith_core::entities::EntityRecord {
+                batch: batch.clone(),
+                op: pith_core::entities::EntityOp::Create {
+                    id: topup,
+                    kind: pith_core::entities::EntityKind::Project,
+                    name: "Topup".into(),
+                },
+                status: Status::Confirmed,
+                at: t0(),
+            },
+            pith_core::entities::EntityRecord {
+                batch: batch.clone(),
+                op: pith_core::entities::EntityOp::Create {
+                    id: gift,
+                    kind: pith_core::entities::EntityKind::Project,
+                    name: "Gift".into(),
+                },
+                status: Status::Confirmed,
+                at: t0(),
+            },
+        ],
+        &[
+            FiledLine {
+                note: topup_note.id,
+                batch: batch.clone(),
+                outcome: Outcome::Filed,
+                at: t0(),
+            },
+            FiledLine {
+                note: gift_note.id,
+                batch: batch.clone(),
+                outcome: Outcome::Filed,
+                at: t0(),
+            },
+        ],
+        t0(),
+    )
+    .unwrap();
+    filer::rebuild(&kb).unwrap();
+    let memory = pith_core::memory::Memory::load(&kb).unwrap();
+    let planned = pith_core::investigation::snapshot_revision(&memory);
+    let delivered = bundle(vec![
+        item(
+            topup_fact.as_str(),
+            "Topup blocked",
+            Some("Topup payment retry is blocked"),
+            None,
+            true,
+        ),
+        item(
+            gift_fact.as_str(),
+            "Gift shipped",
+            Some("Gift cards shipped"),
+            None,
+            true,
+        ),
+    ]);
+    let cited = answer(vec![("Gift shipped", vec![gift_fact.as_str()])]);
+    let (ans, partial) =
+        ask::verify_fresh(cited, delivered, &memory, &planned, Some("project/topup"));
+    assert_eq!(ans.claims[0].flag, Some(Flag::Unsupported));
+    assert!(partial.truncated.is_some());
+}

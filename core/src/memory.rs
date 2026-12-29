@@ -284,7 +284,7 @@ impl Memory {
     }
 }
 
-fn filing_project(memory: &Memory, batch: &[Note]) -> Option<String> {
+pub(crate) fn filing_project(memory: &Memory, batch: &[Note]) -> Option<String> {
     let mut projects = BTreeSet::new();
     for note in batch {
         for project in crate::evidence::named_projects(&memory.reg, &fold(&note.text)) {
