@@ -59,6 +59,16 @@ impl Connector {
         bound_reply(text)?;
         extract_json(text)
     }
+
+    /// Native memory launch stays unavailable until this connector/version is verified.
+    pub fn native_memory_launch_available(&self) -> bool {
+        crate::investigation::native::launch_available(self.inner.id(), self.inner.version())
+    }
+
+    /// Direct Ask and filing stay on JSON. Unknown versions also stay on JSON.
+    pub fn memory_transport(&self) -> coppice_connectors::MemoryTransport {
+        crate::investigation::native::transport_for(self.inner.id(), self.inner.version())
+    }
 }
 
 impl Model for Connector {

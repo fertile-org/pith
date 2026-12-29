@@ -1,7 +1,10 @@
 //! Adaptive investigation. Task 4.1 exposes the scoped read dispatcher.
 //! Task 4.2 bounds the JSON loop by evidence, requests and elapsed time.
 //! Task 4.3 rechecks evidence and pending notes before committing results.
+//! Task 4.4 gates the internal MCP adapter. Native launch stays unavailable
+//! until a connector/version is verified; JSON remains the default transport.
 
+pub mod native;
 pub mod tools;
 
 use crate::ask::Answer;
@@ -17,6 +20,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub use crate::memory::snapshot_revision;
+pub use native::{launch_available, retry_other_transport, transport_for, Adapter};
 pub use tools::{dispatch, dispatch_json, parse_call, Session, ToolCall, ToolError, ToolResult};
 
 pub const MAX_TOOL_CALLS: usize = 12;

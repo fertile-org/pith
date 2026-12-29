@@ -96,6 +96,11 @@ impl ConnectorModel {
         }
     }
 
+    /// Unknown or unverified versions stay on JSON memory reads.
+    pub fn memory_reads_use_json(&self) -> bool {
+        catalog::memory_reads_use_json(self.id, self.version.as_deref())
+    }
+
     /// Sends `prompt` and returns the agent's final reply text. Read-only: the
     /// agent runs in a fresh scratch directory that is removed afterwards.
     pub fn complete(&self, prompt: &str) -> Result<String, ConnectorError> {

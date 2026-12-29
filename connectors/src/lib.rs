@@ -14,6 +14,7 @@ pub mod env_hygiene;
 pub mod error;
 pub mod kilo_code;
 pub mod line_reader;
+pub mod memory_adapter;
 pub mod model;
 pub mod model_flag;
 pub mod opencode;
@@ -26,6 +27,10 @@ pub mod sign_in;
 pub use error::ConnectorError;
 pub use model::ConnectorModel;
 
+pub use memory_adapter::{
+    native_launch_available, retry_other_transport, transport_for, verified as native_memory_verified,
+    Transport as MemoryTransport,
+};
 pub use run_contract::{
     version_at_least, version_token, LaunchSubst, PermissionMode, PinnedFlag, PromptPlace,
     RunContract, ThinkingFlag,

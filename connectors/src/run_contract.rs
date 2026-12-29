@@ -540,6 +540,12 @@ fn insert_after_dash_p(argv: Vec<String>, prompt: &str) -> Vec<String> {
     out
 }
 
+/// Native memory MCP never adds a public listener or global config flags.
+/// Unverified connectors keep an empty native argv and stay on JSON.
+pub fn native_memory_launch_args() -> &'static [&'static str] {
+    &[]
+}
+
 /// First version-shaped token in a `--version` line, such as `2.1.292`.
 pub fn version_token(raw: &str) -> Option<&str> {
     for token in raw.split_whitespace() {

@@ -5,8 +5,8 @@ use pith_core::entities::{entity_id, EntityKind, EntityOp, EntityRecord};
 use pith_core::ids::{new_assertion_id, new_batch_id, new_fact_id, EntityId, FactId};
 use pith_core::index::{self, Index};
 use pith_core::investigation::{
-    dispatch_json, run_json, snapshot_revision, Budget, Clock, LoopError, LoopRequest, LoopResult,
-    ManualClock, Purpose, RequestShape, Session, ToolError, ToolResult,
+    dispatch_json, launch_available, run_json, snapshot_revision, Adapter, Budget, Clock, LoopError,
+    LoopRequest, LoopResult, ManualClock, Purpose, RequestShape, Session, ToolError, ToolResult,
 };
 use pith_core::kb::Kb;
 use pith_core::llm::{JsonRequest, Model, ModelError};
@@ -1732,4 +1732,182 @@ fn topup_json_ask_follow_up_hides_gift_evidence() {
     if let Some(quoted) = quoted {
         assert_topup_quote_hides_gift(&quoted, &gift_item);
     }
+}
+
+fn native_frame(id: i64, method: &str, params: Value) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": params
+    })
+    .to_string()
+}
+
+fn native_init(adapter: &mut Adapter<'_>) -> Value {
+    serde_json::from_str(&adapter.handle(&native_frame(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2024-11-05"}),
+    )))
+    .unwrap()
+}
+
+fn search_call(id: &str, text: &str) -> Value {
+    json!({
+        "id": id,
+        "limit": 8,
+        "text": text,
+        "intent": "discovery"
+    })
+}
+
+#[test]
+fn json_and_native_modes_return_matching_evidence_and_limits() {
+    let (_dir, kb) = common::setup();
+    file_item(
+        &kb,
+        "project/topup",
+        "Topup",
+        "Payment retry",
+        "Topup payment retry is blocked on the voucher screen",
+    );
+    rebuild(&kb);
+    let memory = Memory::load(&kb).unwrap();
+    let idx = Index::checked(&kb, &memory.k, &memory.notes).unwrap();
+    let clock = ManualClock::new();
+    let call = json!({
+        "id": "r1",
+        "op": "search_memory",
+        "limit": 8,
+        "text": "payment retry",
+        "intent": "discovery"
+    });
+
+    let mut json_session = Session::new(kb.clone(), None, None, snapshot_revision(&memory));
+    let json_result = dispatch_json(&mut json_session, &memory, &idx, &call).unwrap();
+    let json_value = serde_json::to_value(&json_result).unwrap();
+    let mut json_budget = Budget::start(RequestShape::MissingSupport, "", None, clock.now());
+    json_budget.calls_left -= 1;
+    json_budget.evidence_left -= json_value.to_string().len();
+
+    let mut native_session = Session::new(kb.clone(), None, None, snapshot_revision(&memory));
+    let mut native_budget = Budget::start(RequestShape::MissingSupport, "", None, clock.now());
+    let mut adapter = Adapter::open(
+        &mut native_session,
+        &memory,
+        &idx,
+        &mut native_budget,
+        &clock,
+    );
+    let init = native_init(&mut adapter);
+    assert_eq!(init["result"]["protocolVersion"], "2024-11-05", "{init}");
+    let listed: Value = serde_json::from_str(&adapter.handle(&native_frame(
+        2,
+        "tools/list",
+        json!({}),
+    )))
+    .unwrap();
+    assert!(listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tool| tool["name"] == "search_memory"));
+    let reply: Value = serde_json::from_str(&adapter.handle(&native_frame(
+        3,
+        "tools/call",
+        json!({
+            "name": "search_memory",
+            "arguments": search_call("r1", "payment retry")
+        }),
+    )))
+    .unwrap();
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert_eq!(reply["result"]["structuredContent"], json_value);
+    let (calls_left, evidence_left) = adapter.limits();
+    assert_eq!(calls_left, json_budget.calls_left);
+    assert_eq!(evidence_left, json_budget.evidence_left);
+    adapter.teardown();
+}
+
+#[test]
+fn topup_scoped_native_search_hides_gift_evidence() {
+    let (_dir, kb) = common::setup();
+    let (_topup_item, gift_item) = seed_topup_and_gift(&kb);
+    let memory = Memory::load(&kb).unwrap();
+    let idx = Index::checked(&kb, &memory.k, &memory.notes).unwrap();
+    let clock = ManualClock::new();
+    let mut session = Session::new(
+        kb.clone(),
+        None,
+        Some(BTreeSet::from(["project/topup".into()])),
+        snapshot_revision(&memory),
+    );
+    let mut budget = Budget::start(RequestShape::MissingSupport, "", None, clock.now());
+    let mut adapter = Adapter::open(&mut session, &memory, &idx, &mut budget, &clock);
+    native_init(&mut adapter);
+    let reply = adapter.handle(&native_frame(
+        2,
+        "tools/call",
+        json!({
+            "name": "search_memory",
+            "arguments": search_call("r1", "Gift cards shipped")
+        }),
+    ));
+    assert!(
+        !reply.contains("SECRET-GIFT-EXCERPT") && !reply.contains(&gift_item),
+        "{reply}"
+    );
+    adapter.teardown();
+}
+
+#[test]
+fn mixed_session_kb_native_remains_denied() {
+    let (_dir_a, kb_a) = common::setup();
+    file_item(
+        &kb_a,
+        "project/topup",
+        "Topup",
+        "Session item",
+        "Session item stays in the first knowledge base",
+    );
+    rebuild(&kb_a);
+
+    let (_dir_b, kb_b) = common::setup();
+    let secret = "Other secret item should stay in the second knowledge base";
+    file_item(&kb_b, "project/gift", "Gift", "Secret item", secret);
+    rebuild(&kb_b);
+
+    let memory_b = Memory::load(&kb_b).unwrap();
+    let idx_b = Index::checked(&kb_b, &memory_b.k, &memory_b.notes).unwrap();
+    let clock = ManualClock::new();
+    let mut session = Session::new(kb_a.clone(), None, None, snapshot_revision(&memory_b));
+    let mut budget = Budget::start(RequestShape::MissingSupport, "", None, clock.now());
+    let mut adapter = Adapter::open(&mut session, &memory_b, &idx_b, &mut budget, &clock);
+    native_init(&mut adapter);
+    let reply = adapter.handle(&native_frame(
+        2,
+        "tools/call",
+        json!({
+            "name": "search_memory",
+            "arguments": search_call("r1", "Secret item")
+        }),
+    ));
+    assert!(!reply.contains(secret), "{reply}");
+    let parsed: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(parsed["result"]["isError"], true, "{reply}");
+    adapter.teardown();
+}
+
+#[test]
+fn native_launch_stays_unavailable_without_a_verified_connector() {
+    assert!(!launch_available("grok", Some("1.0.62")));
+    assert!(!launch_available("cursor", Some("2026.10.22-27dcf5f")));
+    assert!(!launch_available("codex", Some("0.163.0")));
+    assert!(!launch_available("opencode", Some("2.0.20")));
+    assert!(!coppice_connectors::native_launch_available());
+    assert_eq!(
+        pith_core::investigation::transport_for("claude-code", Some("2.1.318")),
+        coppice_connectors::MemoryTransport::Json
+    );
 }
