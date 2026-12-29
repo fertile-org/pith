@@ -1027,7 +1027,7 @@ pub fn ask(
             break if planned.known_at.is_some() {
                 crate::memory::Memory::retrieve_history(kb, &idx, &planned, cfg.bundle_budget_tokens)
             } else {
-                current.retrieve(&idx, &planned, cfg.bundle_budget_tokens)
+                current.retrieve_on(kb, &idx, &planned, cfg.bundle_budget_tokens)
             }.context("retrieving evidence")?;
         }
         drop(idx);

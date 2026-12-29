@@ -951,8 +951,19 @@ fn format_one_current_ask_and_item_page_stay_unchanged() {
             .retrieve(&idx, &current_plan("Payment retry"), 8_000)
             .unwrap()
     };
-    assert_eq!(bundle.items.len(), 1, "{bundle:?}");
-    assert_eq!(bundle.items[0].id, format!("row:{item}"));
+    assert!(
+        bundle
+            .items
+            .iter()
+            .any(|row| row.id == format!("row:{item}")),
+        "{bundle:?}"
+    );
+    assert!(
+        bundle.items.iter().any(|row| {
+            row.kind == "note" && row.text.contains("Payment retry is blocked.")
+        }),
+        "format-1 Current Ask omitted validated search evidence: {bundle:?}"
+    );
     let rendered = page(&kb, &item);
     assert!(!rendered.contains("## Plans"), "{rendered}");
 }

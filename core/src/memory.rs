@@ -1,7 +1,7 @@
 use crate::{
-    ask::{self, Bundle, QueryPlan},
+    ask::{self, Bundle, BundleItem, QueryPlan},
     config::Config,
-    entities::{Entity, Registry},
+    entities::{Entity, EntityKind, Registry, Resolution},
     extract::{self, BatchContext},
     inbox::{self, Note},
     index::Index,
@@ -19,6 +19,8 @@ use std::{
 };
 
 mod cache;
+pub mod retrieval;
+pub use retrieval::{Evidence, Intent, SearchPage, SearchRequest};
 
 pub(crate) fn verified_digest(snapshot: &Arc<Memory>) -> Option<Vec<u8>> {
     cache::verified_digest(snapshot)
@@ -149,6 +151,31 @@ impl Memory {
         extract::gather(&self.k, &self.notes, batch, &self.reg, &self.st, cfg)
     }
 
+    /// Filing uses the shared search path and keeps gather evidence.
+    pub fn filing_search(
+        &self,
+        kb: &Kb,
+        batch: &[Note],
+        cfg: &Config,
+    ) -> Result<(BatchContext, retrieval::SearchPage)> {
+        let ctx = self.filing(batch, cfg);
+        let project = filing_project(self, batch);
+        let page = self.search(kb, retrieval::filing_request(batch, project.clone(), 6_000))?;
+        Ok((
+            extract::with_search_evidence(
+                ctx,
+                &page,
+                &self.notes,
+                &self.st.facts,
+                batch,
+                project.as_deref(),
+                &self.reg,
+                &self.st,
+            ),
+            page,
+        ))
+    }
+
     pub fn memory_entries(
         &self,
         filter: &crate::feedback::MemoryFilter,
@@ -200,33 +227,190 @@ impl Memory {
     }
     pub fn retrieve(&self, idx: &Index, plan: &QueryPlan, budget: usize) -> Result<Bundle> {
         anyhow::ensure!(plan.known_at.is_none(), "use Memory::retrieve_history for a recorded-time cutoff");
-        self.retrieve_snapshot(idx, plan, budget)
+        self.retrieve_snapshot(None, idx, plan, budget)
+    }
+
+    pub fn retrieve_on(&self, kb: &Kb, idx: &Index, plan: &QueryPlan, budget: usize) -> Result<Bundle> {
+        anyhow::ensure!(plan.known_at.is_none(), "use Memory::retrieve_history for a recorded-time cutoff");
+        self.retrieve_snapshot(Some(kb), idx, plan, budget)
     }
 
     pub fn retrieve_history(kb: &Kb, idx: &Index, plan: &QueryPlan, budget: usize) -> Result<Bundle> {
         let cutoff = plan.known_at.ok_or_else(|| anyhow::anyhow!("historical retrieval requires known_at"))?;
-        Self::known_at(kb, cutoff)?.retrieve_snapshot(idx, plan, budget)
+        Self::known_at(kb, cutoff)?.retrieve_snapshot(Some(kb), idx, plan, budget)
     }
 
-    fn retrieve_snapshot(&self, idx: &Index, plan: &QueryPlan, budget: usize) -> Result<Bundle> {
-        if !self.k.scoped_identity && plan.known_at.is_none() && plan.effective_on.is_none() {
-            return ask::try_retrieve(idx, &self.st, &self.reg, plan, &self.waiting(), budget);
-        }
-        let snapshot;
-        let state = if let Some(day) = plan.effective_on {
-            snapshot = state::compute_on(&self.k, &self.notes, &self.reg, day);
-            &snapshot
+    fn retrieve_snapshot(&self, kb: Option<&Kb>, idx: &Index, plan: &QueryPlan, budget: usize) -> Result<Bundle> {
+        let bundle = if !self.k.scoped_identity && plan.known_at.is_none() && plan.effective_on.is_none() {
+            ask::try_retrieve(idx, &self.st, &self.reg, plan, &self.waiting(), budget)?
         } else {
-            &self.st
+            let snapshot;
+            let state = if let Some(day) = plan.effective_on {
+                snapshot = state::compute_on(&self.k, &self.notes, &self.reg, day);
+                &snapshot
+            } else {
+                &self.st
+            };
+            // A current SQLite projection cannot supply past winners or corrections.
+            let waiting = if plan.known_at.is_some() || plan.effective_on.is_some() {
+                Vec::new()
+            } else {
+                self.waiting()
+            };
+            ask::try_retrieve_temporal(idx, state, &self.reg, plan, &waiting, budget, &self.k, &self.notes)?
         };
-        // A current SQLite projection cannot supply past winners or corrections.
-        let waiting = if plan.known_at.is_some() || plan.effective_on.is_some() {
-            Vec::new()
-        } else {
-            self.waiting()
+        let intent = match plan.mode {
+            ask::Mode::History => retrieval::Intent::History,
+            ask::Mode::Search => retrieval::Intent::Discovery,
+            ask::Mode::Current => retrieval::Intent::Current,
         };
-        ask::try_retrieve_temporal(idx, state, &self.reg, plan, &waiting, budget, &self.k, &self.notes)
+        let text = plan.terms.iter().chain(plan.entities.iter()).cloned().collect::<Vec<_>>().join(" ");
+        let project = ask_project(self, plan);
+        let page = retrieval::search(
+            self,
+            kb,
+            Some(idx),
+            &retrieval::ask_request(
+                intent,
+                if text.is_empty() { plan.entities.join(" ") } else { text },
+                plan.entities.clone(),
+                project.clone(),
+                plan.effective_on.map(|day| day.to_string()),
+                plan.known_at.map(|at| at.to_rfc3339()),
+                budget,
+            ),
+        )?;
+        Ok(merge_search_evidence(bundle, &page, self, budget, project.as_deref()))
     }
+}
+
+fn filing_project(memory: &Memory, batch: &[Note]) -> Option<String> {
+    let mut projects = BTreeSet::new();
+    for note in batch {
+        for project in crate::evidence::named_projects(&memory.reg, &fold(&note.text)) {
+            projects.insert(memory.reg.canon(&project).to_string());
+        }
+    }
+    (projects.len() == 1).then(|| projects.into_iter().next().expect("one project"))
+}
+
+fn ask_project(memory: &Memory, plan: &QueryPlan) -> Option<String> {
+    if !matches!(plan.mode, ask::Mode::Current | ask::Mode::History) {
+        return None;
+    }
+    let mut projects = BTreeSet::new();
+    for name in &plan.entities {
+        match memory.reg.resolve(EntityKind::Project, name) {
+            Resolution::Known(id) => {
+                projects.insert(memory.reg.canon(&id).to_string());
+            }
+            Resolution::Ambiguous { candidates, .. } => {
+                for id in candidates {
+                    if memory
+                        .reg
+                        .get(&id)
+                        .is_some_and(|entity| entity.kind == EntityKind::Project)
+                    {
+                        projects.insert(memory.reg.canon(&id).to_string());
+                    }
+                }
+            }
+            Resolution::New(_) => {}
+        }
+        match memory.reg.resolve(EntityKind::Item, name) {
+            Resolution::Known(id) => {
+                if let Some(project) = state::item_project(&memory.st, &id, &memory.reg) {
+                    projects.insert(project.to_string());
+                }
+            }
+            Resolution::Ambiguous { candidates, .. } => {
+                for id in candidates {
+                    if let Some(project) = state::item_project(&memory.st, &id, &memory.reg) {
+                        projects.insert(project.to_string());
+                    }
+                }
+            }
+            Resolution::New(_) => {}
+        }
+    }
+    (projects.len() == 1).then(|| projects.into_iter().next().expect("one project"))
+}
+
+/// Add validated note and fact search rows after the existing retrieve path.
+/// Entity and state hits stay out so a search score cannot authorize identity.
+fn merge_search_evidence(
+    mut bundle: Bundle,
+    page: &retrieval::SearchPage,
+    memory: &Memory,
+    budget: usize,
+    project: Option<&str>,
+) -> Bundle {
+    let mut seen: HashSet<String> = bundle.items.iter().map(|item| item.id.clone()).collect();
+    let budget_chars = budget.saturating_mul(3);
+    for row in &page.rows {
+        if project.is_some_and(|wanted| !retrieval::evidence_in_project(memory, row, wanted)) {
+            continue;
+        }
+        let Some(item) = search_bundle_item(row, memory) else {
+            continue;
+        };
+        if !seen.insert(item.id.clone()) {
+            continue;
+        }
+        bundle.items.push(item);
+        if bundle_chars(&bundle) > budget_chars {
+            if let Some(dropped) = bundle.items.pop() {
+                seen.remove(&dropped.id);
+            }
+        }
+    }
+    bundle
+}
+
+fn search_bundle_item(row: &retrieval::Evidence, memory: &Memory) -> Option<BundleItem> {
+    if row.id.starts_with("entity:")
+        || row.id.starts_with("state:")
+        || row.id.starts_with("edge:")
+    {
+        return None;
+    }
+    if let Some(fact_id) = row
+        .id
+        .strip_prefix("fact:")
+        .or_else(|| row.id.starts_with("f_").then_some(row.id.as_str()))
+    {
+        let fact = memory.st.facts.get(&crate::ids::FactId::new(fact_id))?;
+        return Some(ask::fact_item(fact, &memory.reg));
+    }
+    let note_id = row
+        .id
+        .strip_prefix("note:")
+        .or_else(|| row.id.starts_with("n_").then_some(row.id.as_str()))?;
+    let note = memory.notes.iter().find(|note| note.id.as_str() == note_id)?;
+    Some(BundleItem {
+        id: note.id.to_string(),
+        kind: "note".into(),
+        text: cap_note(&note.text),
+        quote: None,
+        date: Some(note.captured_at.date_naive()),
+        confirmed: false,
+        facts: vec![],
+        fields: None,
+    })
+}
+
+fn cap_note(text: &str) -> String {
+    const NOTE_CAP: usize = 2000;
+    if text.chars().count() <= NOTE_CAP {
+        return text.to_string();
+    }
+    let mut capped: String = text.chars().take(NOTE_CAP).collect();
+    capped.push('…');
+    capped
+}
+
+fn bundle_chars(bundle: &Bundle) -> usize {
+    serde_json::to_string(bundle).map_or(0, |text| text.chars().count())
 }
 
 pub(crate) fn ranked<'a>(reg: &'a Registry, text: &str) -> Vec<&'a Entity> {

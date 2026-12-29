@@ -6,14 +6,12 @@ pub mod personal;
 
 use chrono::{DateTime, Duration, FixedOffset};
 use pith_core::config::Config;
-use pith_core::entities::Registry;
 use pith_core::extract::{self, BatchContext};
 use pith_core::filer::{self, BatchReport};
 use pith_core::inbox::{self, Note};
 use pith_core::kb::Kb;
 use pith_core::llm::replay::{Recorder, Replay};
 use pith_core::llm::{JsonRequest, Model, ModelError};
-use pith_core::{state, store};
 use serde_json::Value;
 use std::path::Path;
 use std::process::Command;
@@ -51,11 +49,11 @@ pub fn add(kb: &Kb, text: &str, at: DateTime<FixedOffset>) -> Note {
 
 /// The extraction context the filer will build for `batch` right now.
 pub fn ctx(kb: &Kb, batch: &[Note]) -> BatchContext {
-    let notes = inbox::read_all(kb).unwrap();
-    let k = store::load(kb).unwrap();
-    let reg = Registry::from_knowledge(&k);
-    let st = state::compute(&k, &notes, &reg);
-    extract::gather(&k, &notes, batch, &reg, &st, &Config::default())
+    pith_core::memory::Memory::load(kb)
+        .unwrap()
+        .filing_search(kb, batch, &Config::default())
+        .unwrap()
+        .0
 }
 
 struct Canned(Value);

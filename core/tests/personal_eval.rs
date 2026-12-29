@@ -1418,3 +1418,86 @@ fn compare_modes() {
     );
     println!("Synthetic evaluation logs: {}", out.keep().display());
 }
+
+#[test]
+fn held_out_search_compares_lexical_and_shared_modes() {
+    let mut lexical_hits = 0usize;
+    let mut search_hits = 0usize;
+    let mut n = 0usize;
+    for (split, case) in personal::dataset() {
+        if split != "held_out" || case.ambiguity != "paraphrase" {
+            continue;
+        }
+        if n >= 8 {
+            break;
+        }
+        n += 1;
+        let fixture = Fixture::seed(&case);
+        filer::rebuild(&fixture.kb).unwrap();
+        let snapshot = Memory::load(&fixture.kb).unwrap();
+        let lexical = lexical_control(&case, &fixture);
+        let page = snapshot
+            .search(
+                &fixture.kb,
+                pith_core::memory::SearchRequest {
+                    intent: if case.intent == "filing" {
+                        pith_core::memory::Intent::Filing
+                    } else {
+                        pith_core::memory::Intent::Current
+                    },
+                    text: case.text.clone(),
+                    anchors: Vec::new(),
+                    allowed_ids: None,
+                    project: None,
+                    effective_on: None,
+                    known_at: None,
+                    limit: 16,
+                    remaining_tokens: 6_000,
+                },
+            )
+            .unwrap();
+        let relevant: BTreeSet<_> = case
+            .relevant
+            .iter()
+            .filter_map(|key| {
+                fixture
+                    .sources
+                    .get(key)
+                    .map(|source| source.item.to_string())
+            })
+            .collect();
+        if lexical
+            .ids
+            .iter()
+            .any(|id| relevant.iter().any(|item| id.contains(item)))
+            || lexical.sources.iter().any(|id| {
+                case.relevant.iter().any(|key| {
+                    fixture.sources.get(key).is_some_and(|source| {
+                        id.contains(source.note.as_str()) || id.contains(source.fact.as_str())
+                    })
+                })
+            })
+        {
+            lexical_hits += 1;
+        }
+        if page.rows.iter().any(|row| {
+            relevant.contains(&row.canonical_id)
+                || row.source_ids.iter().any(|id| {
+                    case.relevant.iter().any(|key| {
+                        fixture.sources.get(key).is_some_and(|source| {
+                            id == source.note.as_str() || id == source.fact.as_str()
+                        })
+                    })
+                })
+        }) {
+            search_hits += 1;
+        }
+    }
+    assert!(n > 0, "held-out paraphrase cases missing");
+    println!(
+        "held-out paraphrase sample n={n} lexical_hits={lexical_hits} search_hits={search_hits}"
+    );
+    if search_hits < lexical_hits {
+        println!("semantic/shared search did not beat lexical on this small sample; keeping lexical fallback");
+    }
+}

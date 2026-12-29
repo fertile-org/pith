@@ -528,6 +528,97 @@ pub fn gather(
     BatchContext { notes, temporal: k.scoped_identity, entities: matched.into_values().collect(), open_items, recent, today, tz }
 }
 
+/// Keep gather evidence and add fused search notes so they reach the extraction
+/// request. Search hits are source evidence, not identity.
+pub fn with_search_evidence(
+    mut ctx: BatchContext,
+    page: &crate::memory::SearchPage,
+    all_notes: &[Note],
+    facts: &BTreeMap<FactId, Fact>,
+    batch: &[Note],
+    project: Option<&str>,
+    reg: &Registry,
+    state: &State,
+) -> BatchContext {
+    let batch_ids: BTreeSet<_> = batch.iter().map(|note| note.id.clone()).collect();
+    let mut seen: BTreeSet<_> = ctx.recent.iter().map(|(note, _)| note.id.clone()).collect();
+    for row in &page.rows {
+        let Some(note_id) = search_note_id(row, facts) else {
+            continue;
+        };
+        if batch_ids.contains(&note_id) || !seen.insert(note_id.clone()) {
+            continue;
+        }
+        let Some(note) = all_notes.iter().find(|note| note.id == note_id) else {
+            continue;
+        };
+        if project.is_some_and(|wanted| {
+            note_belongs_only_elsewhere(note, facts, state, reg, wanted)
+        }) {
+            continue;
+        }
+        let note_facts: Vec<Fact> = facts
+            .values()
+            .filter(|fact| fact.note == note.id)
+            .cloned()
+            .collect();
+        ctx.recent.push((note.clone(), note_facts));
+    }
+    ctx
+}
+
+fn search_note_id(row: &crate::memory::Evidence, facts: &BTreeMap<FactId, Fact>) -> Option<NoteId> {
+    if let Some(id) = row.id.strip_prefix("note:") {
+        return Some(NoteId::new(id));
+    }
+    if row.id.starts_with("n_") {
+        return Some(NoteId::new(&row.id));
+    }
+    if let Some(fact_id) = row.id.strip_prefix("fact:") {
+        return facts
+            .get(&FactId::new(fact_id))
+            .map(|fact| fact.note.clone());
+    }
+    if row.id.starts_with("f_") {
+        return facts
+            .get(&FactId::new(&row.id))
+            .map(|fact| fact.note.clone());
+    }
+    None
+}
+
+fn note_belongs_only_elsewhere(
+    note: &Note,
+    facts: &BTreeMap<FactId, Fact>,
+    state: &State,
+    reg: &Registry,
+    wanted: &str,
+) -> bool {
+    let mut projects = BTreeSet::new();
+    let mut filed = false;
+    for fact in facts.values().filter(|fact| fact.note == note.id) {
+        filed = true;
+        if let Some(project) = fact_project(fact, state, reg) {
+            projects.insert(project);
+        }
+    }
+    filed && projects.len() == 1 && projects.iter().next().is_some_and(|found| found != wanted)
+}
+
+fn fact_project(fact: &Fact, state: &State, reg: &Registry) -> Option<String> {
+    match &fact.body {
+        crate::records::FactBody::Item { item, project, .. } => project
+            .as_ref()
+            .map(|id| reg.canon(id).to_string())
+            .or_else(|| crate::state::item_project(state, item, reg).map(|id| id.to_string())),
+        crate::records::FactBody::Decision { project, .. }
+        | crate::records::FactBody::Shipped { project, .. } => {
+            project.as_ref().map(|id| reg.canon(id).to_string())
+        }
+        _ => None,
+    }
+}
+
 fn schema(temporal: bool) -> Value {
     let mut fact = json!({
         "type": "object",

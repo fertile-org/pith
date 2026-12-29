@@ -204,7 +204,7 @@ fn file_batch_locked(
     let by = model.label();
     let line = |note: &Note, outcome: Outcome| FiledLine { note: note.id.clone(), batch: id.clone(), outcome, at: now };
 
-    let ctx = m.filing(batch, cfg);
+    let (ctx, _) = m.filing_search(kb, batch, cfg)?;
     let first = match ask(model, &extract::request(&ctx)) {
         Ok(out) => first_entries(out),
         Err(e) => {
@@ -239,7 +239,7 @@ fn file_batch_locked(
             })
             .collect();
         let subset: Vec<Note> = needs_retry.iter().map(|n| (*n).clone()).collect();
-        let ctx2 = m.filing(&subset, cfg);
+        let (ctx2, _) = m.filing_search(kb, &subset, cfg)?;
         match ask(model, &retry_request(&ctx2, &reasons)) {
             Ok(out) => {
                 v2 = validate_for_device(first_entries(out), &ctx2, reg, st, &by, &id, now, Some(&kb.device));
