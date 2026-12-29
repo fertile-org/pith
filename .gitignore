@@ -1,6 +1,8 @@
 target/
 fixtures/private/
 .superpowers/
+.pith/
+*.onnx
 app/node_modules/
 app/dist/
 app/src-tauri/gen/

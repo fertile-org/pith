@@ -8,6 +8,9 @@ license.workspace = true
 name = "pith"
 path = "src/main.rs"
 
+[features]
+semantic = ["pith-core/semantic"]
+
 [dependencies]
 anyhow = "1"
 chrono = "0.4.46"
