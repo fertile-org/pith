@@ -954,3 +954,43 @@ pub fn run_worker(kb: &Kb, model: &dyn Model, cfg: &Config) -> Result<()> {
         std::thread::sleep(std::time::Duration::from_secs(backoff.max(POLL_SECS)));
     }
 }
+
+/// Same loop as [`run_worker`], but reloads config and the connector each poll
+/// so onboarding and Settings take effect without restarting Pith.
+pub fn run_worker_live(kb: &Kb) -> Result<()> {
+    let _lock = acquire_worker_lock(kb)?;
+    let mut backoff = 0;
+    loop {
+        match Config::load_from(&Config::path()).and_then(|cfg| {
+            let model = crate::llm::model_from_config(&cfg)?;
+            Ok((model, cfg))
+        }) {
+            Ok((model, cfg)) => match run_once(kb, model.as_ref(), &cfg, false, chrono::Local::now().fixed_offset()) {
+                Ok(Some(r)) => {
+                    backoff = 0;
+                    println!(
+                    "filed {} notes, {} without facts, {} failed ({:?})",
+                    r.filed,
+                    r.no_facts,
+                    r.failed.len(),
+                    r.commit
+                    );
+                    let _ = crate::jobs::drain(kb, 8);
+                }
+                Ok(None) => {
+                    backoff = 0;
+                    let _ = crate::jobs::after_sync(kb);
+                }
+                Err(e) => {
+                    eprintln!("pith worker: {e:#}");
+                    backoff = next_error_backoff(backoff);
+                }
+            },
+            Err(e) => {
+                eprintln!("pith worker: {e:#}");
+                backoff = next_error_backoff(backoff);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(backoff.max(POLL_SECS)));
+    }
+}

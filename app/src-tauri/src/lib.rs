@@ -1,7 +1,7 @@
 mod hotkey;
 mod worker;
 
-use crate::worker::launch_worker;
+use crate::worker::FilingWorker;
 use anyhow::{Context, Result};
 use coppice_connectors::probe::{self, ProbeEnv};
 use coppice_connectors::sign_in::{self, Readiness};
@@ -35,7 +35,7 @@ struct AppState {
 
 struct Inner {
     kb: Option<Kb>,
-    worker_attempted: bool,
+    filing: FilingWorker,
     worker_running: bool,
     worker_error: Option<String>,
     connector: ConnectorStatus,
@@ -321,7 +321,7 @@ impl AppState {
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 kb: None,
-                worker_attempted: false,
+                filing: FilingWorker::default(),
                 worker_running: false,
                 worker_error: None,
                 connector: ConnectorStatus::NotFound,
@@ -620,22 +620,33 @@ fn kick_probe(app: AppHandle, inner: Arc<Mutex<Inner>>) {
 }
 
 fn ensure_worker(inner: &Arc<Mutex<Inner>>, kb: &Kb) {
+    // launch_worker waits up to a second; do not hold the state lock across it.
+    let already = {
+        let guard = inner.lock().expect("state");
+        guard.filing.running || guard.filing.starting
+    };
+    if already {
+        return;
+    }
     {
         let mut guard = inner.lock().expect("state");
-        if guard.worker_attempted {
+        if guard.filing.running || guard.filing.starting {
             return;
         }
-        guard.worker_attempted = true;
+        guard.filing.starting = true;
     }
-    let (running, error) = launch_worker(kb);
-    if let Some(message) = &error {
-        eprintln!("pith worker: {message}");
-    }
+    let mut filing = FilingWorker {
+        running: false,
+        starting: false,
+        error: None,
+    };
+    filing.ensure(kb);
     let mut guard = inner.lock().expect("state");
-    guard.worker_running = running;
-    guard.worker_error = error.clone();
-    guard.last.worker_running = running;
-    guard.last.worker_error = error;
+    guard.filing = filing;
+    guard.worker_running = guard.filing.running;
+    guard.worker_error = guard.filing.error.clone();
+    guard.last.worker_running = guard.worker_running;
+    guard.last.worker_error = guard.worker_error.clone();
 }
 
 fn save_kb_path(root: &Path) -> Result<()> {
@@ -1221,6 +1232,21 @@ async fn config_save(app: AppHandle, state: State<'_, AppState>, config: Config)
     if let Ok(mut guard) = state.inner.lock() {
         guard.external.revoke();
     }
+    // Filing used to keep the connector from process start. Retry a stopped
+    // worker now that the new connector is saved; a running worker reloads
+    // config on the next poll.
+    if let Ok(kb) = open_kb(&state) {
+        let inner = Arc::clone(&state.inner);
+        block({
+            let kb = kb.clone();
+            move || {
+                ensure_worker(&inner, &kb);
+                Ok(())
+            }
+        })
+        .await?;
+        emit_status(&app, &state.inner);
+    }
     // The probe finishes, then emits (do not emit stale pre-probe status).
     kick_probe(app.clone(), Arc::clone(&state.inner));
     Ok(())
@@ -1247,7 +1273,7 @@ fn restart_app(app: AppHandle) {
 #[tauri::command]
 async fn connector_models(id: String) -> Result<Vec<String>, String> {
     block(move || {
-        let connector = coppice_connectors::ConnectorModel::new(&id, None, Duration::from_secs(15))?;
+        let connector = coppice_connectors::ConnectorModel::new(&id, None, Duration::from_secs(30))?;
         Ok(connector.models()?)
     }).await
 }
