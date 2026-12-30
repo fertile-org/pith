@@ -17,7 +17,7 @@ Read the [design](../specs/2026-12-22-personal-memory-design.md), [Phase 0 repor
 | Milestone | Phase 0 observation at 100k | Exit test |
 | --- | --- | --- |
 | 1A · Shared reads | Filing surfaced 1/8 titles. Fixed Ask found 3/8 source pairs. | Same answers, IDs, citations and small request bytes through the new API. No duplicate pre-batch load in a worker iteration. |
-| 1B · Bounded context | Planner user JSON was 2,688,971 bytes for “Topup voucher”. | At most 64 names and 8,192 serialized bytes for the names array. At most 8,512 user bytes on the fixed short query. Both completed Topup items reach filing outside the recent window. |
+| 1B · Bounded context | Planner user JSON was 2,688,971 bytes for “Harbor voucher”. | At most 64 names and 8,192 serialized bytes for the names array. At most 8,512 user bytes on the fixed short query. Both completed Harbor items reach filing outside the recent window. |
 | 1C · SQLite | 488 ms median full rebuild. | One-item edit changes only affected rows. A no-op writes no content rows. Search, filters and checkpoint survive rollback and match clean rebuild. |
 | 1D · State | 141 ms median in-memory registry + state computation. | Unchanged reads reuse a snapshot. Updating one existing item folds only that item's history. Every optimized result equals replay. |
 
@@ -60,7 +60,7 @@ use pith_core::{config::Config, entities::Registry, inbox, memory::Memory, state
 #[test]
 fn snapshot_matches_replay() {
     let (_dir, kb) = setup();
-    let n = add(&kb, "Topup voucher", t0());
+    let n = add(&kb, "Harbor voucher", t0());
     let m = Memory::load(&kb).unwrap();
     let notes = inbox::read_all(&kb).unwrap();
     let k = store::load(&kb).unwrap();
@@ -217,7 +217,7 @@ fn bounded_planner() {
         op: EntityOp::Alias { id, alias: "Kiểm kê cuối".into() },
     });
     let reg = Registry::from_knowledge(&k);
-    for (query, required) in [("Topup voucher", "Topup voucher UI"),
+    for (query, required) in [("Harbor voucher", "Harbor voucher UI"),
                               ("Kiểm kê cuối", "Review inventory 999")] {
         let req = ask::plan_request(query, &reg, t0().date_naive());
         let v: serde_json::Value = serde_json::from_str(&req.user).unwrap();
@@ -283,7 +283,7 @@ pub(crate) fn planner_names<'a>(reg: &'a Registry, text: &str) -> Vec<&'a str> {
 fn planner_limits_encoded_bytes() {
     let mut k = Knowledge::default();
     for i in 0..40 {
-        let name = format!("Topup {} {i}", "ế\"".repeat(120));
+        let name = format!("Harbor {} {i}", "ế\"".repeat(120));
         k.entities.push(EntityRecord {
             batch: BatchId::new("long"), at: t0(), status: Status::Confirmed,
             op: EntityOp::Create { id: entity_id(EntityKind::Item, &name),
@@ -291,7 +291,7 @@ fn planner_limits_encoded_bytes() {
         });
     }
     let reg = Registry::from_knowledge(&k);
-    let request = || ask::plan_request("Topup", &reg, t0().date_naive()).user;
+    let request = || ask::plan_request("Harbor", &reg, t0().date_naive()).user;
     let first = request();
     assert_eq!(first, request());
     let v: serde_json::Value = serde_json::from_str(&first).unwrap();
@@ -316,7 +316,7 @@ fn older_project_items() {
     let st = state::compute(&k, &notes, &reg);
     let mut n = notes[29].clone();
     n.id = NoteId::new("n_update");
-    n.text = "Topup voucher feature stopped by compliance".into();
+    n.text = "Harbor voucher feature stopped by compliance".into();
     let c = extract::gather(&k, &notes, &[n], &reg, &st, &Config::default());
     let has = |i: usize| c.entities.iter().any(|e| e.name == notes[i].text);
     assert!(has(0) && has(1));
@@ -354,7 +354,7 @@ if k.filed.len() > RECENT_NOTES {
 }
 ```
 
-- [ ] Preserve `validate::supported` and the verbatim-quote gate. A candidate is discovery context. Never silently merge or assign a parent. Run `cargo test -p pith-core --test memory_baseline --test validate --test questions --test eval`. Require the literal control, both in-project titles and no Gift match. Do not assert that a multilingual paraphrase now succeeds.
+- [ ] Preserve `validate::supported` and the verbatim-quote gate. A candidate is discovery context. Never silently merge or assign a parent. Run `cargo test -p pith-core --test memory_baseline --test validate --test questions --test eval`. Require the literal control, both in-project titles and no Meadow match. Do not assert that a multilingual paraphrase now succeeds.
 - [ ] Benchmark selector CPU separately in D4. This first selector bounds output but still scans the registry. Commit `Include completed same-project candidates in filing context`.
 
 ## 1C · Transactional incremental indexing
@@ -1112,13 +1112,13 @@ fn foundation_cost() {
         let old = Memory::from_parts(notes.clone(),k.clone());
         index::rebuild(&kb,&k,&notes,&old.st).unwrap();
         let start = Instant::now();
-        let req = ask::plan_request("Topup voucher",&old.reg,t0().date_naive());
+        let req = ask::plan_request("Harbor voucher",&old.reg,t0().date_naive());
         let planner_us = start.elapsed().as_micros();
         assert!(req.user.len() <= 8512);
         let mut f = old.st.facts[&FactId::new("f_00000000")].clone();
         let mut n = notes[0].clone();
         n.id = NoteId::new("n_changed");
-        n.text = "Topup voucher UI blocked".into();
+        n.text = "Harbor voucher UI blocked".into();
         n.captured_at = notes.last().unwrap().captured_at + secs(1);
         f.id = FactId::new("f_changed");
         f.batch = BatchId::new("b_changed");

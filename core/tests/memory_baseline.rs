@@ -56,7 +56,7 @@ fn stable_history() {
 }
 
 fn history(size: usize) -> (Vec<Note>, Knowledge) {
-    history_with_sorting(size, "Topup voucher sorting")
+    history_with_sorting(size, "Harbor voucher sorting")
 }
 
 fn history_with_sorting(size: usize, sorting: &str) -> (Vec<Note>, Knowledge) {
@@ -66,10 +66,10 @@ fn history_with_sorting(size: usize, sorting: &str) -> (Vec<Note>, Knowledge) {
     let mut projects = BTreeSet::new();
     for i in 0..size {
         let (project, title) = match i {
-            0 => ("Topup", "Topup voucher UI".to_owned()),
-            1 => ("Topup", sorting.to_owned()),
-            2 => ("Gift", "Gift voucher UI".to_owned()),
-            3 => ("Topup", "Topup login".to_owned()),
+            0 => ("Harbor", "Harbor voucher UI".to_owned()),
+            1 => ("Harbor", sorting.to_owned()),
+            2 => ("Meadow", "Meadow voucher UI".to_owned()),
+            3 => ("Harbor", "Harbor login".to_owned()),
             4 => ("Travel", "Duyệt chi phí công tác".to_owned()),
             5 => ("Travel", "Đặt vé máy bay".to_owned()),
             _ if i % 2 == 0 => ("Ops", format!("Kiểm tra báo cáo {i}")),
@@ -180,15 +180,15 @@ fn bilingual_probe() {
 
 fn cases() -> Vec<(&'static str, &'static str, Vec<usize>, Vec<usize>)> {
     vec![
-        ("literal", "Topup voucher UI", vec![0], vec![2]),
-        ("topic", "Topup voucher", vec![0, 1], vec![2, 3]),
+        ("literal", "Harbor voucher UI", vec![0], vec![2]),
+        ("topic", "Harbor voucher", vec![0, 1], vec![2, 3]),
         (
             "filing",
-            "Topup voucher feature stopped by compliance",
+            "Harbor voucher feature stopped by compliance",
             vec![0, 1],
             vec![2],
         ),
-        ("mixed", "Voucher Topup bị chặn", vec![0, 1], vec![2]),
+        ("mixed", "Voucher Harbor bị chặn", vec![0, 1], vec![2]),
         (
             "cross_language",
             "business trip expense approval",
@@ -256,16 +256,16 @@ fn measure(size: usize) {
     let bytes = std::fs::metadata(kb.pith_dir().join("index.sqlite"))
         .unwrap()
         .len();
-    let planner_bytes = ask::plan_request("Topup voucher", &reg, t0().date_naive())
+    let planner_bytes = ask::plan_request("Harbor voucher", &reg, t0().date_naive())
         .user
         .len();
     let idx = Index::open(&kb).unwrap();
     let start = Instant::now();
-    assert!(!lookup(&idx, &st, &reg, "Topup voucher").is_empty());
+    assert!(!lookup(&idx, &st, &reg, "Harbor voucher").is_empty());
     let first_us = start.elapsed().as_micros();
     let mut times = Vec::new();
     for term in [
-        "Topup voucher",
+        "Harbor voucher",
         "inventory",
         "báo cáo",
         "chi phí",
@@ -311,7 +311,7 @@ fn bounded_planner() {
     });
     let reg = Registry::from_knowledge(&k);
     for (query, required) in [
-        ("Topup voucher", "Topup voucher UI"),
+        ("Harbor voucher", "Harbor voucher UI"),
         ("Kiểm kê cuối", "Review inventory 999"),
     ] {
         let req = ask::plan_request(query, &reg, t0().date_naive());
@@ -327,7 +327,7 @@ fn bounded_planner() {
 fn planner_limits_encoded_bytes() {
     let mut k = Knowledge::default();
     for i in 0..40 {
-        let name = format!("Topup {} {i}", "ế\"".repeat(120));
+        let name = format!("Harbor {} {i}", "ế\"".repeat(120));
         k.entities.push(EntityRecord {
             batch: BatchId::new("long"),
             at: t0(),
@@ -340,7 +340,7 @@ fn planner_limits_encoded_bytes() {
         });
     }
     let reg = Registry::from_knowledge(&k);
-    let request = || ask::plan_request("Topup", &reg, t0().date_naive()).user;
+    let request = || ask::plan_request("Harbor", &reg, t0().date_naive()).user;
     let first = request();
     assert_eq!(first, request());
     let v: serde_json::Value = serde_json::from_str(&first).unwrap();
@@ -355,7 +355,7 @@ fn older_project_items() {
     let st = state::compute(&k, &notes, &reg);
     let mut n = notes[29].clone();
     n.id = NoteId::new("n_update");
-    n.text = "Topup voucher feature stopped by compliance".into();
+    n.text = "Harbor voucher feature stopped by compliance".into();
     let c = extract::gather(&k, &notes, &[n], &reg, &st, &Config::default());
     let has = |i: usize| c.entities.iter().any(|e| e.name == notes[i].text);
     assert!(has(0) && has(1));
@@ -365,7 +365,7 @@ fn older_project_items() {
 
 #[test]
 fn older_project_items_plural_requires_project_and_topic_in_one_note() {
-    let title = "Sorting vouchers on miniapp Topup";
+    let title = "Sorting vouchers on miniapp Harbor";
     let (notes, k) = history_with_sorting(30, title);
     let reg = Registry::from_knowledge(&k);
     let st = state::compute(&k, &notes, &reg);
@@ -384,8 +384,8 @@ fn older_project_items_plural_requires_project_and_topic_in_one_note() {
             .iter()
             .any(|e| e.name == title)
     };
-    assert!(includes(&["Topup voucher feature stopped by compliance"]));
-    assert!(!includes(&["Topup", "Gift voucher"]));
+    assert!(includes(&["Harbor voucher feature stopped by compliance"]));
+    assert!(!includes(&["Harbor", "Meadow voucher"]));
 }
 
 #[test]
@@ -400,8 +400,8 @@ fn older_project_items_limit_preserves_explicit_mentions() {
             ..notes[58].clone()
         },
         Note {
-            id: NoteId::new("n_topup"),
-            text: "Topup voucher UI".into(),
+            id: NoteId::new("n_harbor"),
+            text: "Harbor voucher UI".into(),
             ..notes[59].clone()
         },
     ];
@@ -422,7 +422,7 @@ fn older_project_items_rank_within_project_even_without_project_in_title() {
     let st = state::compute(&k, &notes, &reg);
     let input = Note {
         id: NoteId::new("n_crowded"),
-        text: "Topup voucher feature stopped by compliance, review inventory".into(),
+        text: "Harbor voucher feature stopped by compliance, review inventory".into(),
         ..notes[179].clone()
     };
     // More than 64 Ops titles match both "review" and "inventory".
@@ -445,13 +445,13 @@ fn foundation_cost() {
         let old = Memory::from_parts(notes.clone(),k.clone());
         index::rebuild(&kb,&k,&notes,&old.st).unwrap();
         let start = Instant::now();
-        let req = ask::plan_request("Topup voucher",&old.reg,t0().date_naive());
+        let req = ask::plan_request("Harbor voucher",&old.reg,t0().date_naive());
         let planner_us = start.elapsed().as_micros();
         assert!(req.user.len() <= 8512);
         let mut f = old.st.facts[&FactId::new("f_00000000")].clone();
         let mut n = notes[0].clone();
         n.id = NoteId::new("n_changed");
-        n.text = "Topup voucher UI blocked".into();
+        n.text = "Harbor voucher UI blocked".into();
         n.captured_at = notes.last().unwrap().captured_at + secs(1);
         f.id = FactId::new("f_changed");
         f.batch = BatchId::new("b_changed");
@@ -612,7 +612,7 @@ fn phase2_speed() {
             "format":format,
             "shape":{
                 "notes_per_completed_batch":50,
-                "projects":["Topup","Gift","Travel","Ops"],
+                "projects":["Harbor","Meadow","Travel","Ops"],
                 "feature_parents":4,
                 "alias_every":50,
                 "link_every":20,
@@ -717,7 +717,7 @@ fn measure_phase2(size: usize, format: u32, prep_limit: Duration) {
         id: NoteId::new("n_20261212_speedfiling1"),
         device: kb.device.clone(),
         captured_at: t0() + secs(300_000),
-        text: "Topup voucher feature stopped by compliance".into(),
+        text: "Harbor voucher feature stopped by compliance".into(),
     };
     let start = Instant::now();
     let filing_mem = Memory::shared(&kb).unwrap();
@@ -871,7 +871,7 @@ fn prepare_store(
     limit: Duration,
 ) -> Option<Prepared> {
     const BATCH: usize = 50;
-    let projects = ["Topup", "Gift", "Travel", "Ops"];
+    let projects = ["Harbor", "Meadow", "Travel", "Ops"];
     let mut aliases = 0;
     let mut links = 0;
     let mut confirmed_links = 0;
@@ -1069,10 +1069,10 @@ fn prepare_store(
             return None;
         }
         let (project, title) = match i {
-            0 => ("Topup", "Topup voucher UI".to_owned()),
-            1 => ("Topup", "Topup voucher sorting".to_owned()),
-            2 => ("Gift", "Gift voucher UI".to_owned()),
-            3 => ("Topup", "Topup login".to_owned()),
+            0 => ("Harbor", "Harbor voucher UI".to_owned()),
+            1 => ("Harbor", "Harbor voucher sorting".to_owned()),
+            2 => ("Meadow", "Meadow voucher UI".to_owned()),
+            3 => ("Harbor", "Harbor login".to_owned()),
             4 => ("Travel", "Duyệt chi phí công tác".to_owned()),
             5 => ("Travel", "Đặt vé máy bay".to_owned()),
             _ if i % 2 == 0 => ("Ops", format!("Kiểm tra báo cáo {i}")),

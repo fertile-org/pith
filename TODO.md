@@ -21,3 +21,11 @@ Related costs that still grow with history:
 
 - Each refresh still rereads the note and fact files.
 - Every format 2 save still rereads the whole history to check the change.
+
+## Default path still unmeasured
+
+Recorded 2026-12-29 with the format 2 default. See `docs/superpowers/reports/default-path-decisions.md`.
+
+- Native Harbor walkthrough and a real-model run.
+- Official 100,000-note AC-power capture and warm-retrieval gates.
+- Semantic ranking, summaries, extra Ask/filing rounds, discoveries, and external access stay off until a later decision.

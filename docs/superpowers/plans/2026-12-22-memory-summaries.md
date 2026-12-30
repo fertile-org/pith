@@ -42,7 +42,7 @@ fn grounded(cites: &[&str], delivered_originals: &[&str]) -> bool {
 - [ ] Use entity or project plus time window as scope. Start with an extractive renderer for recent state, milestones, unresolved conflict and conditional next actions. Keep observed, planned, inferred and disputed sentences separate. All factual clauses require active original support. An optional generator may select and group approved fact IDs via `Model::complete_json`. Render authoritative values and dates in Rust. No summary-to-summary support. Avoid sending new content to a provider without explicit generation settings.
 
 ```json
-{"scope":"project/topup","window":["2026-12-01","2026-12-31"],"sentences":[{"role":"observed","cites":["f_stop"]},{"role":"conditional","cites":["a_restart"]}]}
+{"scope":"project/harbor","window":["2026-12-01","2026-12-31"],"sentences":[{"role":"observed","cites":["f_stop"]},{"role":"conditional","cites":["a_restart"]}]}
 ```
 
 - [ ] Build the eligible source list from original notes, verified facts and direct sourced assertions. Resolve through to original notes before counting corroboration. Validate project, date, status, negation, excerpts and numbers. Reject fabricated references, missing counterevidence and unsupported generalizations. Test two summaries of one note count once, and Jan 1 never appears as a completed restart.

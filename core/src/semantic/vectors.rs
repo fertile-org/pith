@@ -614,10 +614,10 @@ CREATE VIRTUAL TABLE vectors USING vec0(generation_id INTEGER PARTITION KEY,
             let mut reader = VectorReader::create_at(&dir.path().join("semantic.sqlite")).unwrap();
             reader.put_generation(&spec("g1"), true).unwrap();
             reader
-                .put_passage("g1", &passage("gift-a", "gift", unit(0, 0.05)))
+                .put_passage("g1", &passage("meadow-a", "meadow", unit(0, 0.05)))
                 .unwrap();
             reader
-                .put_passage("g1", &passage("topup-a", "topup", unit(1, 0.0)))
+                .put_passage("g1", &passage("harbor-a", "harbor", unit(1, 0.0)))
                 .unwrap();
             let query = unit(0, 0.0);
             let knn = reader.nearest("g1", &query, None, 2).unwrap();

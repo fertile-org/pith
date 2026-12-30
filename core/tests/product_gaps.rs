@@ -540,12 +540,12 @@ fn current_ask_hides_retracted_undone_overtaken_and_other_project_plans() {
     file_item(
         &kb,
         &dir.path().join("other"),
-        "Beta: Gift cards will restart on 2027-01-01 after approval.",
+        "Beta: Meadow cards will restart on 2027-01-01 after approval.",
         at("2026-12-22T12:00:00+07:00"),
         json!({
-            "type": "item", "op": "create", "item": "Gift cards", "project": "Beta",
+            "type": "item", "op": "create", "item": "Meadow cards", "project": "Beta",
             "to_status": "blocked",
-            "quote": "Gift cards will restart on 2027-01-01 after approval.",
+            "quote": "Meadow cards will restart on 2027-01-01 after approval.",
             "event": {
                 "role": "planned", "basis": "explicit", "when": "2027-01-01",
                 "date_text": "2027-01-01", "condition": "after approval"
@@ -556,7 +556,7 @@ fn current_ask_hides_retracted_undone_overtaken_and_other_project_plans() {
     assert!(plan_visible(&alpha, quote), "{alpha:?}");
     assert!(
         !alpha.items.iter().any(|item| item.quote.as_deref()
-            == Some("Gift cards will restart on 2027-01-01 after approval.")),
+            == Some("Meadow cards will restart on 2027-01-01 after approval.")),
         "other project plan leaked: {alpha:?}"
     );
 
@@ -684,15 +684,15 @@ fn item_page_hides_retracted_undone_overtaken_and_other_project_plans() {
     file_item(
         &kb,
         &dir.path().join("other"),
-        "Beta: Gift cards are blocked.",
+        "Beta: Meadow cards are blocked.",
         at("2026-12-22T12:00:00+07:00"),
         json!({
-            "type": "item", "op": "create", "item": "Gift cards", "project": "Beta",
-            "to_status": "blocked", "quote": "Gift cards are blocked."
+            "type": "item", "op": "create", "item": "Meadow cards", "project": "Beta",
+            "to_status": "blocked", "quote": "Meadow cards are blocked."
         }),
     );
     let memory = Memory::load(&kb).unwrap();
-    let gift_id = memory
+    let meadow_id = memory
         .st
         .items
         .keys()
@@ -700,7 +700,7 @@ fn item_page_hides_retracted_undone_overtaken_and_other_project_plans() {
             memory
                 .reg
                 .get(id)
-                .is_some_and(|entity| entity.name == "Gift cards")
+                .is_some_and(|entity| entity.name == "Meadow cards")
         })
         .cloned()
         .unwrap();
@@ -709,10 +709,10 @@ fn item_page_hides_retracted_undone_overtaken_and_other_project_plans() {
         "live plan must appear before retraction: {}",
         page(&kb, &item)
     );
-    let gift_page = page(&kb, &gift_id);
-    assert!(!gift_page.contains(quote), "{gift_page}");
+    let meadow_page = page(&kb, &meadow_id);
+    assert!(!meadow_page.contains(quote), "{meadow_page}");
     assert!(
-        !page(&kb, &item).contains("Gift cards"),
+        !page(&kb, &item).contains("Meadow cards"),
         "{}",
         page(&kb, &item)
     );
@@ -794,7 +794,7 @@ fn seed_linked_feature() -> (
     EntityId,
     EntityId,
 ) {
-    let case = common::personal::topup();
+    let case = common::personal::harbor();
     let f = common::personal::Fixture::seed_with_format(&case, 2);
     let parent = case.parent.as_ref().unwrap();
     let update = add(&f.kb, &case.text, case.at);
@@ -804,12 +804,12 @@ fn seed_linked_feature() -> (
         &update,
         vec![
             json!({
-                "type": "item", "op": "status", "item": parent, "project": "Topup",
-                "to_status": case.status, "quote": "Topup voucher feature is stopped by compliance",
+                "type": "item", "op": "status", "item": parent, "project": "Harbor",
+                "to_status": case.status, "quote": "Harbor voucher feature is stopped by compliance",
                 "event": { "role": "observed", "basis": case.basis, "reason": "stopped by compliance" }
             }),
             json!({
-                "type": "item", "op": "status", "item": parent, "project": "Topup",
+                "type": "item", "op": "status", "item": parent, "project": "Harbor",
                 "to_status": "in_progress",
                 "quote": "we will continue to run it again in 1/1/2027 after unblock",
                 "event": {
@@ -823,8 +823,8 @@ fn seed_linked_feature() -> (
     let feature = item_of(&memory, &update);
     let ui = f.sources["ui"].item.clone();
     let sort = f.sources["sort"].item.clone();
-    let gift = f.sources["gift"].item.clone();
-    (f, feature, ui, sort, gift)
+    let meadow = f.sources["meadow"].item.clone();
+    (f, feature, ui, sort, meadow)
 }
 
 fn confirm_links(kb: &pith_core::kb::Kb, when: DateTime<FixedOffset>) {
@@ -854,12 +854,12 @@ fn follow_up_ids(
 
 #[test]
 fn follow_up_topic_children_pull_confirmed_parent() {
-    let (f, feature, ui, sort, gift) = seed_linked_feature();
+    let (f, feature, ui, sort, meadow) = seed_linked_feature();
     let kb = &f.kb;
     confirm_links(kb, at("2026-12-22T10:00:01+07:00"));
     let visible = follow_up_ids(
         kb,
-        common::personal::topup().follow_up.as_ref().unwrap(),
+        common::personal::harbor().follow_up.as_ref().unwrap(),
         at("2026-12-23T10:00:00+07:00"),
     );
     assert!(
@@ -871,22 +871,22 @@ fn follow_up_topic_children_pull_confirmed_parent() {
         "topic-found children must pull the confirmed parent: {visible:?}"
     );
     assert!(
-        !visible.contains(&gift),
+        !visible.contains(&meadow),
         "other project must stay out: {visible:?}"
     );
 }
 
 #[test]
 fn follow_up_does_not_pull_parent_through_unconfirmed_or_excluded_links() {
-    let (f, feature, ui, sort, gift) = seed_linked_feature();
+    let (f, feature, ui, sort, meadow) = seed_linked_feature();
     let kb = &f.kb;
-    let follow = common::personal::topup().follow_up.unwrap();
+    let follow = common::personal::harbor().follow_up.unwrap();
     let unconfirmed = follow_up_ids(kb, &follow, at("2026-12-23T10:00:00+07:00"));
     assert!(
         !unconfirmed.contains(&feature),
         "unconfirmed link must not pull the parent: {unconfirmed:?}"
     );
-    assert!(!unconfirmed.contains(&gift), "{unconfirmed:?}");
+    assert!(!unconfirmed.contains(&meadow), "{unconfirmed:?}");
 
     confirm_links(kb, at("2026-12-22T10:00:01+07:00"));
     let memory = Memory::load(kb).unwrap();
@@ -926,12 +926,13 @@ fn follow_up_does_not_pull_parent_through_unconfirmed_or_excluded_links() {
         !excluded.contains(&feature),
         "excluded link must not pull the parent: {excluded:?}"
     );
-    assert!(!excluded.contains(&gift), "{excluded:?}");
+    assert!(!excluded.contains(&meadow), "{excluded:?}");
 }
 
 #[test]
 fn format_one_current_ask_and_item_page_stay_unchanged() {
     let (dir, kb) = setup();
+    common::format_one(&kb);
     let note = file_item(
         &kb,
         &dir.path().join("f1"),
@@ -2098,12 +2099,12 @@ fn a_plan_on_another_item_or_project_does_not_move() {
     file_item(
         &kb,
         &dir.path().join("other-item"),
-        "Alpha: Gift cards will restart on 2027-02-01 after approval.",
+        "Alpha: Meadow cards will restart on 2027-02-01 after approval.",
         at("2026-12-24T10:00:00+07:00"),
         json!({
-            "type": "item", "op": "create", "item": "Gift cards", "project": "Alpha",
+            "type": "item", "op": "create", "item": "Meadow cards", "project": "Alpha",
             "to_status": "blocked",
-            "quote": "Gift cards will restart on 2027-02-01 after approval.",
+            "quote": "Meadow cards will restart on 2027-02-01 after approval.",
             "event": {
                 "role": "planned", "basis": "explicit", "when": "2027-02-01",
                 "date_text": "2027-02-01", "condition": "after approval"

@@ -67,7 +67,19 @@ fn reserved_space(shortcut: Shortcut, prefs: &plist::Value) -> bool {
         })
 }
 
+#[cfg(target_os = "macos")]
+fn emoji_space(shortcut: Shortcut) -> bool {
+    use tauri_plugin_global_shortcut::{Code, Modifiers};
+    shortcut.key == Code::Space
+        && shortcut.mods.contains(Modifiers::CONTROL)
+        && shortcut.mods.contains(Modifiers::SUPER)
+}
+
 fn register(app: &AppHandle, shortcut: Shortcut) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    if emoji_space(shortcut) {
+        return Err("macOS uses Control-Command-Space for emoji. Choose another shortcut.".into());
+    }
     #[cfg(target_os = "macos")]
     if shortcut.key == tauri_plugin_global_shortcut::Code::Space {
         let path = super::home_dir().join("Library/Preferences/com.apple.symbolichotkeys.plist");
@@ -189,7 +201,7 @@ mod tests {
 
     #[test]
     fn failed_switch_preserves_previous_binding() {
-        let old = parse("Ctrl+Alt+P").unwrap();
+        let old = parse("Ctrl+Alt+Super+N").unwrap();
         let next = parse("Ctrl+Alt+Q").unwrap();
         let active = RefCell::new(vec![old]);
         for conflict in [true, false] {
@@ -233,5 +245,8 @@ mod tests {
             parse("Ctrl+Option+Cmd+Space").unwrap(),
             &prefs
         ));
+        assert!(emoji_space(parse("Ctrl+Alt+Super+Space").unwrap()));
+        assert!(emoji_space(parse("Ctrl+Super+Space").unwrap()));
+        assert!(!emoji_space(parse("Ctrl+Alt+Super+N").unwrap()));
     }
 }

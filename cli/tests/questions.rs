@@ -26,7 +26,7 @@ fn questions_reads_one_choice_per_question() {
         body: FactBody::Item {
             op: ItemOp::Assign,
             item: EntityId::new("item/abc-1506"),
-            to: Some(EntityId::new("person/nhật-quân")),
+            to: Some(EntityId::new("person/nhật-khoa")),
             to_status: None,
             due: None,
             project: None,
@@ -34,7 +34,7 @@ fn questions_reads_one_choice_per_question() {
         },
         when: None,
         when_text: None,
-        quote: "Quân takes ABC-1506".into(),
+        quote: "Khoa takes ABC-1506".into(),
         speaker: None,
         status: Status::Unconfirmed,
         doubts: vec![Doubt::AmbiguousEntity],
@@ -42,7 +42,7 @@ fn questions_reads_one_choice_per_question() {
         at,
     };
     let ents = [
-        ent("person/nhật-quân", EntityKind::Person, "Nhật Quân"),
+        ent("person/nhật-khoa", EntityKind::Person, "Nhật Khoa"),
         ent("item/abc-1506", EntityKind::Item, "ABC-1506"),
     ];
     store::append_batch(&kb, &BatchId::new("b0"), &[], &ents, &[], at).unwrap();
@@ -58,11 +58,11 @@ fn questions_reads_one_choice_per_question() {
     let out = c.wait_with_output().unwrap();
     assert!(out.status.success());
     let text = String::from_utf8(out.stdout).unwrap();
-    assert!(text.contains("Is \"Quân\" the same as Nhật Quân?"), "{text}");
+    assert!(text.contains("Is \"Khoa\" the same as Nhật Khoa?"), "{text}");
     assert!(text.contains("1) Yes"), "{text}");
 
     let reg = Registry::from_knowledge(&store::load(&kb).unwrap());
-    assert_eq!(reg.resolve(EntityKind::Person, "Quân"), Resolution::Known(EntityId::new("person/nhật-quân")));
+    assert_eq!(reg.resolve(EntityKind::Person, "Khoa"), Resolution::Known(EntityId::new("person/nhật-khoa")));
 }
 
 #[test]
@@ -270,13 +270,13 @@ fn identity_preview_discloses_scoped_alias_loss() {
     let at = DateTime::parse_from_rfc3339("2026-12-11T09:00:00+07:00").unwrap();
     let from = EntityId::new("person/lan-tran");
     let into = EntityId::new("person/lan-nguyen");
-    let topup = EntityId::new("project/topup");
-    let gift = EntityId::new("project/gift");
+    let harbor = EntityId::new("project/harbor");
+    let meadow = EntityId::new("project/meadow");
     store::append_batch(&kb, &BatchId::new("b0"), &[], &[
         EntityRecord { batch: BatchId::new("b0"), at, status: Status::Confirmed,
-            op: EntityOp::Create { id: topup.clone(), kind: EntityKind::Project, name: "Topup".into() } },
+            op: EntityOp::Create { id: harbor.clone(), kind: EntityKind::Project, name: "Harbor".into() } },
         EntityRecord { batch: BatchId::new("b0"), at, status: Status::Confirmed,
-            op: EntityOp::Create { id: gift.clone(), kind: EntityKind::Project, name: "Gift".into() } },
+            op: EntityOp::Create { id: meadow.clone(), kind: EntityKind::Project, name: "Meadow".into() } },
         EntityRecord { batch: BatchId::new("b0"), at, status: Status::Confirmed,
             op: EntityOp::Create { id: from.clone(), kind: EntityKind::Person, name: "Lan Tran".into() } },
         EntityRecord { batch: BatchId::new("b0"), at, status: Status::Confirmed,
@@ -303,11 +303,11 @@ fn identity_preview_discloses_scoped_alias_loss() {
         feedback::save_assertion(&kb, &assertion).unwrap();
         assertion.id
     };
-    save_alias(&into, "Lan", &gift, "b_gift_lan");
-    save_alias(&into, "Lan", &topup, "b_topup_lan");
-    let source_lan = save_alias(&from, "Lan", &topup, "b_source_lan");
-    save_alias(&from, "LT", &topup, "b_source_lt");
-    let kept_lt = save_alias(&into, "LT", &topup, "b_kept_lt");
+    save_alias(&into, "Lan", &meadow, "b_meadow_lan");
+    save_alias(&into, "Lan", &harbor, "b_harbor_lan");
+    let source_lan = save_alias(&from, "Lan", &harbor, "b_source_lan");
+    save_alias(&from, "LT", &harbor, "b_source_lt");
+    let kept_lt = save_alias(&into, "LT", &harbor, "b_kept_lt");
 
     let before = Memory::load(&kb).unwrap();
     feedback::decide(&kb, &DecisionRequest {
@@ -334,7 +334,7 @@ fn identity_preview_discloses_scoped_alias_loss() {
     let impact: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let removed = impact["aliases_removed"].as_array().unwrap();
     assert!(removed.iter().any(|alias| alias.as_str().is_some_and(|value| value.contains("Lan"))),
-        "CLI preview must disclose Topup Lan loss even when Gift still has Lan: {impact}");
+        "CLI preview must disclose Harbor Lan loss even when Meadow still has Lan: {impact}");
     assert!(removed.iter().any(|alias| alias.as_str().is_some_and(|value| value.contains("LT"))),
         "CLI preview must disclose source-side LT lost to the kept exclusion: {impact}");
 }
@@ -352,14 +352,14 @@ fn identity_preview_reports_only_actual_scoped_alias_losses() {
     let at = DateTime::parse_from_rfc3339("2026-12-11T09:00:00+07:00").unwrap();
     let from = EntityId::new("person/lan-tran");
     let into = EntityId::new("person/lan-nguyen");
-    let topup = EntityId::new("project/topup");
-    let gift = EntityId::new("project/gift");
+    let harbor = EntityId::new("project/harbor");
+    let meadow = EntityId::new("project/meadow");
     let other = EntityId::new("project/other");
     store::append_batch(&kb, &BatchId::new("b0"), &[], &[
         EntityRecord { batch: BatchId::new("b0"), at, status: Status::Confirmed,
-            op: EntityOp::Create { id: topup.clone(), kind: EntityKind::Project, name: "Topup".into() } },
+            op: EntityOp::Create { id: harbor.clone(), kind: EntityKind::Project, name: "Harbor".into() } },
         EntityRecord { batch: BatchId::new("b0"), at, status: Status::Confirmed,
-            op: EntityOp::Create { id: gift.clone(), kind: EntityKind::Project, name: "Gift".into() } },
+            op: EntityOp::Create { id: meadow.clone(), kind: EntityKind::Project, name: "Meadow".into() } },
         EntityRecord { batch: BatchId::new("b0"), at, status: Status::Confirmed,
             op: EntityOp::Create { id: other.clone(), kind: EntityKind::Project, name: "Other".into() } },
         EntityRecord { batch: BatchId::new("b0"), at, status: Status::Confirmed,
@@ -388,9 +388,9 @@ fn identity_preview_reports_only_actual_scoped_alias_losses() {
         feedback::save_assertion(&kb, &assertion).unwrap();
         assertion.id
     };
-    save_alias(&into, "Lan", &gift, "b_gift_lan");
-    save_alias(&into, "Lan", &topup, "b_topup_lan");
-    let source_lan = save_alias(&from, "Lan", &topup, "b_source_lan");
+    save_alias(&into, "Lan", &meadow, "b_meadow_lan");
+    save_alias(&into, "Lan", &harbor, "b_harbor_lan");
+    let source_lan = save_alias(&from, "Lan", &harbor, "b_source_lan");
     let before = Memory::load(&kb).unwrap();
     feedback::decide(&kb, &DecisionRequest {
         expected_revision: before.decision_revision(),
@@ -407,13 +407,13 @@ fn identity_preview_reports_only_actual_scoped_alias_losses() {
     assert!(output.status.success(), "{output:?}");
     let impact: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let removed = impact["aliases_removed"].as_array().unwrap();
-    assert!(removed.iter().any(|alias| alias.as_str() == Some("Lan in Topup")),
-        "CLI preview must disclose the Topup-scoped loss: {impact}");
+    assert!(removed.iter().any(|alias| alias.as_str() == Some("Lan in Harbor")),
+        "CLI preview must disclose the Harbor-scoped loss: {impact}");
     assert!(!removed.iter().any(|alias| alias.as_str() == Some("Lan")),
-        "CLI preview must not report a bare Lan removal while Gift still has Lan: {impact}");
+        "CLI preview must not report a bare Lan removal while Meadow still has Lan: {impact}");
 
     let project = Command::new(env!("CARGO_BIN_EXE_pith"))
-        .args(["--kb", kb.root.to_str().unwrap(), "memory", "identity-preview", gift.as_str(), other.as_str()])
+        .args(["--kb", kb.root.to_str().unwrap(), "memory", "identity-preview", meadow.as_str(), other.as_str()])
         .output()
         .unwrap();
     assert!(project.status.success(), "{project:?}");
@@ -531,13 +531,13 @@ fn identity_preview_discloses_third_party_alias_loss() {
     std::fs::write(kb.facts_root().join("FORMAT"), "2\n").unwrap();
     let at = DateTime::parse_from_rfc3339("2026-12-11T09:00:00+07:00").unwrap();
     let person = EntityId::new("person/lan-nguyen");
-    let topup = EntityId::new("project/topup");
-    let gift = EntityId::new("project/gift");
+    let harbor = EntityId::new("project/harbor");
+    let meadow = EntityId::new("project/meadow");
     store::append_batch(&kb, &BatchId::new("b0"), &[], &[
         EntityRecord { batch: BatchId::new("b0"), at, status: Status::Confirmed,
-            op: EntityOp::Create { id: topup.clone(), kind: EntityKind::Project, name: "Topup".into() } },
+            op: EntityOp::Create { id: harbor.clone(), kind: EntityKind::Project, name: "Harbor".into() } },
         EntityRecord { batch: BatchId::new("b0"), at, status: Status::Confirmed,
-            op: EntityOp::Create { id: gift.clone(), kind: EntityKind::Project, name: "Gift".into() } },
+            op: EntityOp::Create { id: meadow.clone(), kind: EntityKind::Project, name: "Meadow".into() } },
         EntityRecord { batch: BatchId::new("b0"), at, status: Status::Confirmed,
             op: EntityOp::Create { id: person.clone(), kind: EntityKind::Person, name: "Lan Nguyen".into() } },
     ], &[], at).unwrap();
@@ -562,19 +562,19 @@ fn identity_preview_discloses_third_party_alias_loss() {
         feedback::save_assertion(&kb, &assertion).unwrap();
         assertion.id
     };
-    save_alias(&gift, "b_gift_lan");
-    let topup_alias = save_alias(&topup, "b_topup_lan");
+    save_alias(&meadow, "b_meadow_lan");
+    let harbor_alias = save_alias(&harbor, "b_harbor_lan");
     let before = Memory::load(&kb).unwrap();
     feedback::decide(&kb, &DecisionRequest {
         expected_revision: before.decision_revision(),
-        candidate_ids: vec![topup_alias.clone()],
-        forget: vec![topup_alias],
+        candidate_ids: vec![harbor_alias.clone()],
+        forget: vec![harbor_alias],
         exclude: true,
         ..Default::default()
     }, at).unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_pith"))
-        .args(["--kb", kb.root.to_str().unwrap(), "memory", "identity-preview", topup.as_str(), gift.as_str()])
+        .args(["--kb", kb.root.to_str().unwrap(), "memory", "identity-preview", harbor.as_str(), meadow.as_str()])
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
@@ -662,17 +662,17 @@ fn questions_cli_labels_retracted_excerpts_historical() {
     let kb = Kb::init(&dir.path().join("kb"), "Minh", &[]).unwrap();
     std::fs::write(kb.facts_root().join("FORMAT"), "2\n").unwrap();
     let at = DateTime::parse_from_rfc3339("2026-12-12T10:00:00+07:00").unwrap();
-    let topup = EntityId::new("project/topup");
+    let harbor = EntityId::new("project/harbor");
     let child = EntityId::new("item/payment-retry");
     let parent = EntityId::new("item/voucher-feature");
-    let seed_note = pith_core::inbox::append(&kb, "Payment retry and Voucher feature are in Topup.", at).unwrap();
+    let seed_note = pith_core::inbox::append(&kb, "Payment retry and Voucher feature are in Harbor.", at).unwrap();
     let item_fact = |fid: &str, id: &EntityId| Fact {
         id: FactId::new(fid),
         note: seed_note.id.clone(),
         batch: BatchId::new("b_seed"),
         body: FactBody::Item {
             op: ItemOp::Create, item: id.clone(), to: None, to_status: None, due: None,
-            project: Some(topup.clone()), text: None,
+            project: Some(harbor.clone()), text: None,
         },
         when: None, when_text: None, quote: seed_note.text.clone(), speaker: None,
         status: Status::Confirmed, doubts: vec![], by: "model".into(), at,
@@ -682,7 +682,7 @@ fn questions_cli_labels_retracted_excerpts_historical() {
         Record::Fact(item_fact("f_cli_parent", &parent)),
     ], &[
         EntityRecord { batch: BatchId::new("b_seed"), at, status: Status::Confirmed,
-            op: EntityOp::Create { id: topup.clone(), kind: EntityKind::Project, name: "Topup".into() } },
+            op: EntityOp::Create { id: harbor.clone(), kind: EntityKind::Project, name: "Harbor".into() } },
         EntityRecord { batch: BatchId::new("b_seed"), at, status: Status::Confirmed,
             op: EntityOp::Create { id: child.clone(), kind: EntityKind::Item, name: "Payment retry".into() } },
         EntityRecord { batch: BatchId::new("b_seed"), at, status: Status::Confirmed,
@@ -695,7 +695,7 @@ fn questions_cli_labels_retracted_excerpts_historical() {
         id: FactId::new("f_cli_first"), note: first_note.id.clone(), batch: BatchId::new("b_first"),
         body: FactBody::Item {
             op: ItemOp::Status, item: child.clone(), to: None,
-            to_status: Some(ItemStatus::Open), due: None, project: Some(topup.clone()), text: None,
+            to_status: Some(ItemStatus::Open), due: None, project: Some(harbor.clone()), text: None,
         },
         when: None, when_text: None, quote: first_note.text.clone(), speaker: None,
         status: Status::Confirmed, doubts: vec![], by: "model".into(), at: first_at,
@@ -710,7 +710,7 @@ fn questions_cli_labels_retracted_excerpts_historical() {
         id: FactId::new("f_cli_second"), note: second_note.id.clone(), batch: BatchId::new("b_second"),
         body: FactBody::Item {
             op: ItemOp::Status, item: child.clone(), to: None,
-            to_status: Some(ItemStatus::Open), due: None, project: Some(topup.clone()), text: None,
+            to_status: Some(ItemStatus::Open), due: None, project: Some(harbor.clone()), text: None,
         },
         when: None, when_text: None, quote: second_note.text.clone(), speaker: None,
         status: Status::Confirmed, doubts: vec![], by: "model".into(), at: second_at,
@@ -727,7 +727,7 @@ fn questions_cli_labels_retracted_excerpts_historical() {
         at: second_at,
         origin: AssertionOrigin::Inference,
         status: Status::Unconfirmed,
-        project: Some(topup.clone()),
+        project: Some(harbor.clone()),
         generated_from: None,
         body: AssertionBody::PartOf { from: child, to: parent },
         valid_from: None,

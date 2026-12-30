@@ -8,8 +8,9 @@ use crate::ids::EntityId;
 use crate::records::Status;
 use crate::store;
 use chrono::{Local, Timelike};
+use fs4::FileExt;
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 
 /// Canonical owner (`person/me`) as shown in Settings.
@@ -55,6 +56,7 @@ impl Kb {
         fs::create_dir_all(kb.inbox_dir())?;
         fs::create_dir_all(kb.facts_dir())?;
         fs::create_dir_all(kb.state_dir())?;
+        crate::knowledge_format::publish_default(root)?;
         fs::write(root.join(".gitignore"), ".pith/\n")?;
         fs::write(root.join("AGENTS.md"), AGENTS_TEMPLATE)?;
         kb.write_owner(&owner, aliases)?;
@@ -69,6 +71,7 @@ impl Kb {
         if !root.join("facts").is_dir() {
             bail!("{} is not a knowledge base (run `pith init`)", root.display());
         }
+        activate_unmarked_format(root)?;
         let device = load_or_create_device(root)?;
         let kb = Kb { root: root.to_path_buf(), device };
         fs::create_dir_all(kb.inbox_dir())?;
@@ -165,6 +168,36 @@ impl Kb {
         }
         store::append_batch(self, &batch, &[], &entities, &[], at)
     }
+}
+
+/// Unmarked knowledge bases are format 1 until open publishes the default.
+/// An explicit `FORMAT` of `1` stays format 1. Never remove the marker.
+fn activate_unmarked_format(root: &Path) -> Result<()> {
+    if !crate::knowledge_format::marker_missing(root)? {
+        return Ok(());
+    }
+    let kb = Kb {
+        root: root.to_path_buf(),
+        device: String::new(),
+    };
+    let _write = crate::filer::write_lock(&kb)?;
+    fs::create_dir_all(kb.pith_dir())?;
+    let inbox = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(kb.pith_dir().join("inbox.lock"))
+        .context("opening inbox lock")?;
+    FileExt::lock(&inbox).context("locking inbox")?;
+    let result = (|| -> Result<()> {
+        crate::knowledge_format::check(root)?;
+        if crate::knowledge_format::marker_missing(root)? {
+            crate::knowledge_format::publish_default(root)?;
+        }
+        Ok(())
+    })();
+    let _ = FileExt::unlock(&inbox);
+    result
 }
 
 fn load_or_create_device(root: &Path) -> Result<String> {

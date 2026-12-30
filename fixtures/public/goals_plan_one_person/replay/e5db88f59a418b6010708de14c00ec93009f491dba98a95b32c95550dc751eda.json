@@ -4,19 +4,19 @@
       "cites": [
         "row:item/setup-ci-cache"
       ],
-      "text": "Bảo owns the open item \"setup CI cache\", open since 2026-12-14. It has no due date, so your notes don't say whether it is planned for next week."
+      "text": "Huy owns the open item \"setup CI cache\", open since 2026-12-14. It has no due date, so your notes don't say whether it is planned for next week."
     },
     {
       "cites": [
         "row:item/giảm-build-time-xuống-dưới-10-phút"
       ],
-      "text": "Bảo also owns the open item \"giảm build time xuống dưới 10 phút\", open since 2026-12-09."
+      "text": "Huy also owns the open item \"giảm build time xuống dưới 10 phút\", open since 2026-12-09."
     },
     {
       "cites": [
         "row:item/migration-sang-postgres"
       ],
-      "text": "Bảo also owns the open item \"migration sang Postgres\", open since 2026-12-09."
+      "text": "Huy also owns the open item \"migration sang Postgres\", open since 2026-12-09."
     }
   ],
   "data": {
@@ -41,8 +41,8 @@
         "title": "migration sang Postgres"
       }
     ],
-    "owner": "Bảo"
+    "owner": "Huy"
   },
   "suggested_view": "state/items",
-  "summary": "Your notes don't say what Bảo is scheduled to set up next week, because none of the items has a due date. The notes do list open items owned by Bảo, including \"setup CI cache\". None of these items is confirmed."
+  "summary": "Your notes don't say what Huy is scheduled to set up next week, because none of the items has a due date. The notes do list open items owned by Huy, including \"setup CI cache\". None of these items is confirmed."
 }

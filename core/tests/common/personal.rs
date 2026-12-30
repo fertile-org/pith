@@ -16,7 +16,7 @@ use std::{
 };
 use tempfile::TempDir;
 
-const TOPUP: &str = include_str!("../../../fixtures/memory/v1/topup.json");
+const HARBOR: &str = include_str!("../../../fixtures/memory/v1/harbor.json");
 const DEV: &str = include_str!("../../../fixtures/memory/v1/dev.jsonl");
 const HELD_OUT: &str = include_str!("../../../fixtures/memory/v1/held_out.jsonl");
 
@@ -56,8 +56,8 @@ pub struct Case {
     pub forbidden_sources: Vec<String>,
 }
 
-pub fn topup() -> Case {
-    serde_json::from_str(TOPUP).unwrap()
+pub fn harbor() -> Case {
+    serde_json::from_str(HARBOR).unwrap()
 }
 
 pub fn dataset() -> impl Iterator<Item = (&'static str, Case)> {
@@ -88,9 +88,10 @@ impl Fixture {
         Self::seed_with_format(case, 1)
     }
 
-    /// Seed a disposable fixture. Format 2 writes `facts/FORMAT` before any
-    /// history so scoped identity and the event-clause gate apply from the
-    /// first batch. Format 1 leaves the default unmarked knowledge base.
+    /// Seed a disposable fixture. Format 2 keeps the default `facts/FORMAT`
+    /// written at init, before any history, so scoped identity and the
+    /// event-clause gate apply from the first batch. Format 1 writes an
+    /// explicit `FORMAT` of `1` because a missing marker is upgraded on open.
     pub fn seed_with_format(case: &Case, format: u32) -> Self {
         assert!(
             format == 1 || format == 2,
@@ -98,9 +99,7 @@ impl Fixture {
         );
         pith_core::ids::with_seed(427, || {
             let (dir, kb) = setup();
-            if format == 2 {
-                std::fs::write(kb.facts_root().join("FORMAT"), "2\n").unwrap();
-            }
+            std::fs::write(kb.facts_root().join("FORMAT"), format!("{format}\n")).unwrap();
             let history_at = t0()
                 .naive_local()
                 .and_local_timezone(*case.at.offset())
@@ -221,7 +220,7 @@ pub fn dataset_revision() -> String {
     use sha2::{Digest, Sha256};
 
     let mut digest = Sha256::new();
-    for data in [TOPUP, DEV, HELD_OUT] {
+    for data in [HARBOR, DEV, HELD_OUT] {
         digest.update((data.len() as u64).to_be_bytes());
         digest.update(data.as_bytes());
     }

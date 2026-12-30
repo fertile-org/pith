@@ -88,9 +88,11 @@ fn item_id(s: &str) -> EntityId {
 fn seed_projects_and_lan(kb: &Kb, format: u32) -> (EntityId, EntityId, EntityId) {
     if format == 2 {
         format_two(kb);
+    } else {
+        fs::write(kb.facts_root().join("FORMAT"), "1\n").unwrap();
     }
-    let topup = EntityId::new("project/topup");
-    let gift = EntityId::new("project/gift");
+    let harbor = EntityId::new("project/harbor");
+    let meadow = EntityId::new("project/meadow");
     let person = EntityId::new("person/lan-nguyen");
     let at = common::t0();
     let seed = new_batch_id();
@@ -106,14 +108,14 @@ fn seed_projects_and_lan(kb: &Kb, format: u32) -> (EntityId, EntityId, EntityId)
         &[],
         &[
             record(EntityOp::Create {
-                id: topup.clone(),
+                id: harbor.clone(),
                 kind: EntityKind::Project,
-                name: "Topup".into(),
+                name: "Harbor".into(),
             }),
             record(EntityOp::Create {
-                id: gift.clone(),
+                id: meadow.clone(),
                 kind: EntityKind::Project,
-                name: "Gift".into(),
+                name: "Meadow".into(),
             }),
             record(EntityOp::Create {
                 id: person.clone(),
@@ -136,7 +138,7 @@ fn seed_projects_and_lan(kb: &Kb, format: u32) -> (EntityId, EntityId, EntityId)
                 subject: person.clone(),
                 value: "Lan".into(),
             },
-            Some(topup.clone()),
+            Some(harbor.clone()),
         );
         feedback::save_assertion(kb, &alias).unwrap();
         let before = memory::Memory::load(kb).unwrap();
@@ -154,7 +156,7 @@ fn seed_projects_and_lan(kb: &Kb, format: u32) -> (EntityId, EntityId, EntityId)
         .unwrap();
         alias.id = new_assertion_id();
     }
-    (topup, gift, person)
+    (harbor, meadow, person)
 }
 
 fn validate_one(kb: &Kb, note: &Note, fact: Value) -> pith_core::validate::Validated {
@@ -192,20 +194,20 @@ fn stored_fact(out: &pith_core::validate::Validated) -> Option<&Fact> {
     })
 }
 
-fn clause_text(body: &str, sep: &str, order_gift_first: bool) -> (String, String) {
-    let gift = format!("Gift: {body}");
-    let topup = "Topup: cards shipped".to_string();
-    let note = if order_gift_first {
-        format!("{gift}{sep}{topup}")
+fn clause_text(body: &str, sep: &str, order_meadow_first: bool) -> (String, String) {
+    let meadow = format!("Meadow: {body}");
+    let harbor = "Harbor: cards shipped".to_string();
+    let note = if order_meadow_first {
+        format!("{meadow}{sep}{harbor}")
     } else {
-        format!("{topup}{sep}{gift}")
+        format!("{harbor}{sep}{meadow}")
     };
-    let gift_clause = if order_gift_first && (sep == ". " || sep == "! " || sep == "? ") {
-        format!("{gift}{}", sep.trim())
+    let meadow_clause = if order_meadow_first && (sep == ". " || sep == "! " || sep == "? ") {
+        format!("{meadow}{}", sep.trim())
     } else {
-        gift
+        meadow
     };
-    (note, gift_clause)
+    (note, meadow_clause)
 }
 
 #[test]
@@ -219,20 +221,20 @@ fn clause_and_scope_matrix() {
 
     for format in formats {
         let (_dir, kb) = common::setup();
-        let (_topup, gift, person) = seed_projects_and_lan(&kb, format);
+        let (_harbor, meadow, person) = seed_projects_and_lan(&kb, format);
         for sep in separators {
             for quote_kind in quotes {
                 for fact_type in facts {
-                    for gift_first in orders {
+                    for meadow_first in orders {
                         let body = match fact_type {
                             "item" => "assign cards to Lan",
                             "decision" => "ship the cards",
-                            "shipped" => "cards shipped from Gift",
+                            "shipped" => "cards shipped from Meadow",
                             "meeting" => "I met Lan",
                             "speaker" => "cards shipped",
                             _ => unreachable!(),
                         };
-                        let (plain, gift_clause) = clause_text(body, sep, gift_first);
+                        let (plain, meadow_clause) = clause_text(body, sep, meadow_first);
                         let note_text = if fact_type == "speaker" {
                             format!("[12/12/2026 10:00:00] Lan: {plain}")
                         } else {
@@ -245,21 +247,21 @@ fn clause_and_scope_matrix() {
                                 note_text.clone()
                             }
                         } else {
-                            gift_clause.clone()
+                            meadow_clause.clone()
                         };
                         let note = common::add(&kb, &note_text, common::t0() + common::secs(5));
                         let payload = match fact_type {
                             "item" => json!({
                                 "type": "item", "op": "assign", "item": "cards", "to": "Lan",
-                                "project": "Gift", "quote": quote
+                                "project": "Meadow", "quote": quote
                             }),
                             "decision" => json!({
                                 "type": "decision", "op": "make", "text": "ship the cards",
-                                "project": "Gift", "quote": quote
+                                "project": "Meadow", "quote": quote
                             }),
                             "shipped" => json!({
                                 "type": "shipped", "what": "cards",
-                                "project": "Gift", "quote": quote
+                                "project": "Meadow", "quote": quote
                             }),
                             "meeting" => json!({
                                 "type": "meeting", "meeting_kind": "chat", "attendees": ["Lan"],
@@ -272,7 +274,7 @@ fn clause_and_scope_matrix() {
                         };
                         let out = validate_one(&kb, &note, payload);
                         let cell = format!(
-                            "format={format} sep={sep:?} quote={quote_kind} fact={fact_type} gift_first={gift_first}"
+                            "format={format} sep={sep:?} quote={quote_kind} fact={fact_type} meadow_first={meadow_first}"
                         );
                         let event_reject = out
                             .rejected
@@ -296,16 +298,16 @@ fn clause_and_scope_matrix() {
                             "item" => {
                                 match &stored.body {
                                     FactBody::Item { project, to, .. } => {
-                                        if quote_kind == "full" && project.as_ref() == Some(&gift) {
-                                            failures.push(format!("{cell}: full quote stored Gift from mixed clauses: {project:?}"));
+                                        if quote_kind == "full" && project.as_ref() == Some(&meadow) {
+                                            failures.push(format!("{cell}: full quote stored Meadow from mixed clauses: {project:?}"));
                                         }
-                                        if quote_kind == "clause" && project.as_ref() != Some(&gift)
+                                        if quote_kind == "clause" && project.as_ref() != Some(&meadow)
                                         {
-                                            failures.push(format!("{cell}: Gift clause must store Gift, got {project:?}"));
+                                            failures.push(format!("{cell}: Meadow clause must store Meadow, got {project:?}"));
                                         }
                                         if format == 2 && to.as_ref() != Some(&person) {
                                             failures.push(format!(
-                                                "{cell}: Gift clause must resolve Lan, got {to:?}"
+                                                "{cell}: Meadow clause must resolve Lan, got {to:?}"
                                             ));
                                         }
                                         if format == 1 && to.as_ref() != Some(&person) {
@@ -323,9 +325,9 @@ fn clause_and_scope_matrix() {
                                     if quote_kind == "full" && project.is_some() {
                                         failures.push(format!("{cell}: full quote must give no project evidence, got {project:?}"));
                                     }
-                                    if quote_kind == "clause" && project.as_ref() != Some(&gift) {
+                                    if quote_kind == "clause" && project.as_ref() != Some(&meadow) {
                                         failures.push(format!(
-                                            "{cell}: Gift clause must store Gift, got {project:?}"
+                                            "{cell}: Meadow clause must store Meadow, got {project:?}"
                                         ));
                                     }
                                 }
@@ -337,9 +339,9 @@ fn clause_and_scope_matrix() {
                                     if quote_kind == "full" && project.is_some() {
                                         failures.push(format!("{cell}: full quote must give no project evidence, got {project:?}"));
                                     }
-                                    if quote_kind == "clause" && project.as_ref() != Some(&gift) {
+                                    if quote_kind == "clause" && project.as_ref() != Some(&meadow) {
                                         failures.push(format!(
-                                            "{cell}: Gift clause must store Gift, got {project:?}"
+                                            "{cell}: Meadow clause must store Meadow, got {project:?}"
                                         ));
                                     }
                                 }
@@ -349,7 +351,7 @@ fn clause_and_scope_matrix() {
                             "meeting" => match &stored.body {
                                 FactBody::Meeting { attendees, .. } => {
                                     if !attendees.contains(&person) {
-                                        failures.push(format!("{cell}: Lan must resolve under Gift, got {attendees:?}"));
+                                        failures.push(format!("{cell}: Lan must resolve under Meadow, got {attendees:?}"));
                                     }
                                 }
                                 other => failures
@@ -370,13 +372,13 @@ fn clause_and_scope_matrix() {
 
         let doctor = common::add(
             &kb,
-            "Gift: I met Dr. Lan\nTopup: cards shipped",
+            "Meadow: I met Dr. Lan\nHarbor: cards shipped",
             common::t0() + common::secs(6),
         );
         let out = validate_one(
             &kb,
             &doctor,
-            json!({"type":"meeting","meeting_kind":"chat","attendees":["Lan"],"quote":"Gift: I met Dr. Lan"}),
+            json!({"type":"meeting","meeting_kind":"chat","attendees":["Lan"],"quote":"Meadow: I met Dr. Lan"}),
         );
         match stored_fact(&out).map(|f| &f.body) {
             Some(FactBody::Meeting { attendees, .. }) if attendees.contains(&person) => {}
@@ -386,43 +388,43 @@ fn clause_and_scope_matrix() {
             )),
         }
 
-        let topup_note = common::add(
+        let harbor_note = common::add(
             &kb,
-            "Topup: I met Lan Nguyen",
+            "Harbor: I met Lan Nguyen",
             common::t0() + common::secs(7),
         );
         let out = validate_one(
             &kb,
-            &topup_note,
-            json!({"type":"meeting","meeting_kind":"chat","attendees":["Lan Nguyen"],"quote":"Topup: I met Lan Nguyen"}),
+            &harbor_note,
+            json!({"type":"meeting","meeting_kind":"chat","attendees":["Lan Nguyen"],"quote":"Harbor: I met Lan Nguyen"}),
         );
         match stored_fact(&out).map(|f| &f.body) {
             Some(FactBody::Meeting { attendees, .. }) if attendees.contains(&person) => {}
             other => failures.push(format!(
-                "format={format} canonical Lan Nguyen must still resolve in Topup, got {other:?}"
+                "format={format} canonical Lan Nguyen must still resolve in Harbor, got {other:?}"
             )),
         }
 
         if format == 2 {
-            let topup_alias = common::add(&kb, "Topup: I met Lan", common::t0() + common::secs(8));
+            let harbor_alias = common::add(&kb, "Harbor: I met Lan", common::t0() + common::secs(8));
             let out = validate_one(
                 &kb,
-                &topup_alias,
-                json!({"type":"meeting","meeting_kind":"chat","attendees":["Lan"],"quote":"Topup: I met Lan"}),
+                &harbor_alias,
+                json!({"type":"meeting","meeting_kind":"chat","attendees":["Lan"],"quote":"Harbor: I met Lan"}),
             );
             if let Some(FactBody::Meeting { attendees, .. }) = stored_fact(&out).map(|f| &f.body) {
                 if attendees.contains(&person) {
-                    failures.push("format=2 Topup exclusion must block alias Lan in Topup".into());
+                    failures.push("format=2 Harbor exclusion must block alias Lan in Harbor".into());
                 }
             }
         }
 
         // Full quote whose naming clause excludes the alias. Format 2 rejects
         // multi-clause quotes at the event gate, so person resolution is unreachable
-        // there. Format 1 has no scoped identity, so a Topup exclusion cannot apply.
+        // there. Format 1 has no scoped identity, so a Harbor exclusion cannot apply.
         let excluded_note = common::add(
             &kb,
-            "Topup: I met Lan\nGift: cards shipped",
+            "Harbor: I met Lan\nMeadow: cards shipped",
             common::t0() + common::secs(9),
         );
         let excluded_out = validate_one(
@@ -430,7 +432,7 @@ fn clause_and_scope_matrix() {
             &excluded_note,
             json!({
                 "type":"meeting","meeting_kind":"chat","attendees":["Lan"],
-                "quote":"Topup: I met Lan\nGift: cards shipped"
+                "quote":"Harbor: I met Lan\nMeadow: cards shipped"
             }),
         );
         let excluded_reject = excluded_out
@@ -465,31 +467,31 @@ fn clause_and_scope_matrix() {
 #[test]
 fn separator_month_and_initial_rows() {
     let separators = [
-        "Gift: fix shipped in May. Topup: meeting notes",
-        "Gift: fix shipped in Dec. Topup: meeting notes",
-        "Gift: we picked plan B. Topup: meeting notes",
+        "Meadow: fix shipped in May. Harbor: meeting notes",
+        "Meadow: fix shipped in Dec. Harbor: meeting notes",
+        "Meadow: we picked plan B. Harbor: meeting notes",
     ];
     let facts = ["item", "decision", "shipped", "meeting", "speaker"];
     let formats = [1u32, 2];
     let mut failures = Vec::new();
     for format in formats {
         let (_dir, kb) = common::setup();
-        let (topup, gift, _person) = seed_projects_and_lan(&kb, format);
+        let (harbor, meadow, _person) = seed_projects_and_lan(&kb, format);
         for note_text in separators {
             for fact_type in facts {
                 let note = common::add(&kb, note_text, common::t0() + common::secs(5));
                 let payload = match fact_type {
                     "item" => json!({
                         "type": "item", "op": "create", "item": "cards",
-                        "project": "Topup", "quote": note_text
+                        "project": "Harbor", "quote": note_text
                     }),
                     "decision" => json!({
                         "type": "decision", "op": "make", "text": "meeting notes",
-                        "project": "Topup", "quote": note_text
+                        "project": "Harbor", "quote": note_text
                     }),
                     "shipped" => json!({
                         "type": "shipped", "what": "cards",
-                        "project": "Topup", "quote": note_text
+                        "project": "Harbor", "quote": note_text
                     }),
                     "meeting" => json!({
                         "type": "meeting", "meeting_kind": "chat", "attendees": ["Lan"],
@@ -528,16 +530,16 @@ fn separator_month_and_initial_rows() {
                     | FactBody::Shipped { project, .. } => project.clone(),
                     _ => None,
                 };
-                if stored_project.as_ref() == Some(&topup) {
+                if stored_project.as_ref() == Some(&harbor) {
                     failures.push(format!(
-                        "{cell}: split sentences must not store Topup, got {stored_project:?}"
+                        "{cell}: split sentences must not store Harbor, got {stored_project:?}"
                     ));
                 }
             }
         }
         let dated = common::add(
             &kb,
-            "Gift: due Dec. 5 for the cards",
+            "Meadow: due Dec. 5 for the cards",
             common::t0() + common::secs(6),
         );
         let out = validate_one(
@@ -545,19 +547,19 @@ fn separator_month_and_initial_rows() {
             &dated,
             json!({
                 "type": "item", "op": "create", "item": "cards",
-                "project": "Gift", "quote": "Gift: due Dec. 5 for the cards"
+                "project": "Meadow", "quote": "Meadow: due Dec. 5 for the cards"
             }),
         );
         match stored_fact(&out).map(|f| &f.body) {
-            Some(FactBody::Item { project, .. }) if project.as_ref() == Some(&gift) => {}
+            Some(FactBody::Item { project, .. }) if project.as_ref() == Some(&meadow) => {}
             other => failures.push(format!(
-                "format={format} Dec. 5 must stay one clause and keep Gift, got {other:?} rejected={:?}",
+                "format={format} Dec. 5 must stay one clause and keep Meadow, got {other:?} rejected={:?}",
                 out.rejected
             )),
         }
         let initial = common::add(
             &kb,
-            "Gift: I met J. Smith",
+            "Meadow: I met J. Smith",
             common::t0() + common::secs(7),
         );
         let out = validate_one(
@@ -565,13 +567,13 @@ fn separator_month_and_initial_rows() {
             &initial,
             json!({
                 "type": "item", "op": "create", "item": "cards",
-                "project": "Gift", "quote": "Gift: I met J. Smith"
+                "project": "Meadow", "quote": "Meadow: I met J. Smith"
             }),
         );
         match stored_fact(&out).map(|f| &f.body) {
-            Some(FactBody::Item { project, .. }) if project.as_ref() == Some(&gift) => {}
+            Some(FactBody::Item { project, .. }) if project.as_ref() == Some(&meadow) => {}
             other => failures.push(format!(
-                "format={format} J. Smith must stay one clause and keep Gift, got {other:?} rejected={:?}",
+                "format={format} J. Smith must stay one clause and keep Meadow, got {other:?} rejected={:?}",
                 out.rejected
             )),
         }
@@ -587,8 +589,8 @@ fn separator_month_and_initial_rows() {
 fn filing_uses_clause_scope_for_tickets_mentions_and_topics() {
     let (_dir, kb) = common::setup();
     format_two(&kb);
-    let topup = EntityId::new("project/topup");
-    let gift = EntityId::new("project/gift");
+    let harbor = EntityId::new("project/harbor");
+    let meadow = EntityId::new("project/meadow");
     let ticket = EntityId::new("item/top-1");
     let person = EntityId::new("person/lan-nguyen");
     let retry = item_id("payment-retry");
@@ -600,7 +602,7 @@ fn filing_uses_clause_scope_for_tickets_mentions_and_topics() {
         status: Status::Confirmed,
         at,
     };
-    let seed_note = common::add(&kb, "Payment retry is in Gift.", at);
+    let seed_note = common::add(&kb, "Payment retry is in Meadow.", at);
     let mut retry_fact = fact(&seed, &seed_note);
     retry_fact.body = FactBody::Item {
         op: ItemOp::Create,
@@ -608,7 +610,7 @@ fn filing_uses_clause_scope_for_tickets_mentions_and_topics() {
         to: None,
         to_status: None,
         due: None,
-        project: Some(gift.clone()),
+        project: Some(meadow.clone()),
         text: None,
     };
     store::append_batch(
@@ -617,14 +619,14 @@ fn filing_uses_clause_scope_for_tickets_mentions_and_topics() {
         &[Record::Fact(retry_fact)],
         &[
             record(EntityOp::Create {
-                id: topup.clone(),
+                id: harbor.clone(),
                 kind: EntityKind::Project,
-                name: "Topup".into(),
+                name: "Harbor".into(),
             }),
             record(EntityOp::Create {
-                id: gift.clone(),
+                id: meadow.clone(),
                 kind: EntityKind::Project,
-                name: "Gift".into(),
+                name: "Meadow".into(),
             }),
             record(EntityOp::Create {
                 id: ticket.clone(),
@@ -656,7 +658,7 @@ fn filing_uses_clause_scope_for_tickets_mentions_and_topics() {
             subject: ticket.clone(),
             value: "Cards".into(),
         },
-        Some(topup.clone()),
+        Some(harbor.clone()),
     );
     feedback::save_assertion(&kb, &ticket_alias).unwrap();
     let mut lan_alias = owner(
@@ -665,7 +667,7 @@ fn filing_uses_clause_scope_for_tickets_mentions_and_topics() {
             subject: person.clone(),
             value: "Lan".into(),
         },
-        Some(topup.clone()),
+        Some(harbor.clone()),
     );
     feedback::save_assertion(&kb, &lan_alias).unwrap();
     let before = memory::Memory::load(&kb).unwrap();
@@ -686,25 +688,25 @@ fn filing_uses_clause_scope_for_tickets_mentions_and_topics() {
 
     let mixed = common::add(
         &kb,
-        "Gift: TOP-1 needs work with @Lan\nTopup: vouchers shipped",
+        "Meadow: TOP-1 needs work with @Lan\nHarbor: vouchers shipped",
         at + common::secs(2),
     );
     let ctx = common::ctx(&kb, std::slice::from_ref(&mixed));
     let ticket_hit = ctx.entities.iter().find(|e| e.id == ticket);
     assert!(
         ticket_hit.is_some_and(|e| !e.aliases.iter().any(|a| a == "Cards")),
-        "ticket key in the Gift clause must not export a Topup-only alias: {ticket_hit:?}"
+        "ticket key in the Meadow clause must not export a Harbor-only alias: {ticket_hit:?}"
     );
     assert!(
         ctx.entities.iter().any(|e| e.id == person),
-        "Gift @Lan must still export canonical Lan when Topup excludes that alias: {:?}",
+        "Meadow @Lan must still export canonical Lan when Harbor excludes that alias: {:?}",
         ctx.entities
     );
 
     for i in 0..21 {
         let note = common::add(
             &kb,
-            &format!("Filler note {i} about Gift"),
+            &format!("Filler note {i} about Meadow"),
             at + common::secs(10 + i),
         );
         let batch = new_batch_id();
@@ -720,13 +722,13 @@ fn filing_uses_clause_scope_for_tickets_mentions_and_topics() {
     }
     let topic = common::add(
         &kb,
-        "Gift: retry the payment\nTopup: vouchers shipped",
+        "Meadow: retry the payment\nHarbor: vouchers shipped",
         at + common::secs(40),
     );
     let topic_ctx = common::ctx(&kb, std::slice::from_ref(&topic));
     assert!(
         topic_ctx.entities.iter().any(|e| e.id == retry),
-        "topic expansion must use the Gift clause that shares a topic with Payment retry: {:?}",
+        "topic expansion must use the Meadow clause that shares a topic with Payment retry: {:?}",
         topic_ctx.entities
     );
 }
@@ -779,8 +781,8 @@ fn registry_live_aliases(m: &memory::Memory) -> BTreeSet<(Option<EntityId>, Enti
     for e in m.reg.all() {
         for project in [
             None,
-            Some(EntityId::new("project/topup")),
-            Some(EntityId::new("project/gift")),
+            Some(EntityId::new("project/harbor")),
+            Some(EntityId::new("project/meadow")),
         ] {
             for alias in m.reg.scoped_aliases(project.as_ref(), &e.id) {
                 out.insert((project.clone(), e.id.clone(), alias.to_string()));
@@ -988,7 +990,7 @@ fn assert_consumers_agree(kb: &Kb, m: &memory::Memory, label: &str) {
 fn seed_graph_kb() -> (tempfile::TempDir, Kb, EntityId, EntityId, EntityId) {
     let (dir, kb) = common::setup();
     format_two(&kb);
-    let topup = EntityId::new("project/topup");
+    let harbor = EntityId::new("project/harbor");
     let child = item_id("ui");
     let parent = item_id("voucher");
     let at = common::t0();
@@ -999,7 +1001,7 @@ fn seed_graph_kb() -> (tempfile::TempDir, Kb, EntityId, EntityId, EntityId) {
         status: Status::Confirmed,
         at,
     };
-    let seed_note = common::add(&kb, "UI and Voucher are in Topup.", at);
+    let seed_note = common::add(&kb, "UI and Voucher are in Harbor.", at);
     let item_fact = |id: &EntityId| {
         let mut f = fact(&seed, &seed_note);
         f.body = FactBody::Item {
@@ -1008,7 +1010,7 @@ fn seed_graph_kb() -> (tempfile::TempDir, Kb, EntityId, EntityId, EntityId) {
             to: None,
             to_status: None,
             due: None,
-            project: Some(topup.clone()),
+            project: Some(harbor.clone()),
             text: None,
         };
         Record::Fact(f)
@@ -1019,9 +1021,9 @@ fn seed_graph_kb() -> (tempfile::TempDir, Kb, EntityId, EntityId, EntityId) {
         &[item_fact(&child), item_fact(&parent)],
         &[
             record(EntityOp::Create {
-                id: topup.clone(),
+                id: harbor.clone(),
                 kind: EntityKind::Project,
-                name: "Topup".into(),
+                name: "Harbor".into(),
             }),
             record(EntityOp::Create {
                 id: child.clone(),
@@ -1034,16 +1036,16 @@ fn seed_graph_kb() -> (tempfile::TempDir, Kb, EntityId, EntityId, EntityId) {
                 name: "Voucher".into(),
             }),
             record(EntityOp::Create {
-                id: EntityId::new("project/gift"),
+                id: EntityId::new("project/meadow"),
                 kind: EntityKind::Project,
-                name: "Gift".into(),
+                name: "Meadow".into(),
             }),
         ],
         &[filing(&seed, &seed_note, Outcome::Filed)],
         at,
     )
     .unwrap();
-    (dir, kb, topup, child, parent)
+    (dir, kb, harbor, child, parent)
 }
 
 #[test]
@@ -1075,7 +1077,7 @@ fn liveness_sequences_agree_across_consumers() {
 }
 
 fn run_liveness_sequence(sequence: &str) {
-    let (_dir, kb, topup, child, parent) = seed_graph_kb();
+    let (_dir, kb, harbor, child, parent) = seed_graph_kb();
     let at = common::t0();
     let support_note = common::add(&kb, "UI is part of Voucher", at + common::secs(1));
     let support_batch = new_batch_id();
@@ -1086,7 +1088,7 @@ fn run_liveness_sequence(sequence: &str) {
         to: None,
         to_status: None,
         due: None,
-        project: Some(topup.clone()),
+        project: Some(harbor.clone()),
         text: None,
     };
     store::append_batch(
@@ -1108,7 +1110,7 @@ fn run_liveness_sequence(sequence: &str) {
             condition: None,
             reason: None,
         },
-        Some(topup.clone()),
+        Some(harbor.clone()),
     );
     event.origin = AssertionOrigin::Owner;
     event.status = Status::Confirmed;
@@ -1133,7 +1135,7 @@ fn run_liveness_sequence(sequence: &str) {
             from: child.clone(),
             to: parent.clone(),
         },
-        Some(topup.clone()),
+        Some(harbor.clone()),
     );
     link.origin = AssertionOrigin::Inference;
     link.status = Status::Unconfirmed;
@@ -1173,7 +1175,7 @@ fn run_liveness_sequence(sequence: &str) {
             subject: child.clone(),
             value: "tile".into(),
         },
-        Some(topup.clone()),
+        Some(harbor.clone()),
     );
     alias.origin = AssertionOrigin::Inference;
     alias.status = Status::Unconfirmed;
@@ -1218,7 +1220,7 @@ fn run_liveness_sequence(sequence: &str) {
             );
             assert!(
                 !m.reg
-                    .scoped_aliases(Some(&topup), &child)
+                    .scoped_aliases(Some(&harbor), &child)
                     .any(|a| a == "tile"),
                 "dependent alias must drop with the retracted link"
             );
@@ -1259,7 +1261,7 @@ fn run_liveness_sequence(sequence: &str) {
                             to: None,
                             to_status: None,
                             due: None,
-                            project: Some(topup.clone()),
+                            project: Some(harbor.clone()),
                             text: None,
                         },
                         when: None,
@@ -1304,7 +1306,7 @@ fn run_liveness_sequence(sequence: &str) {
             assert!(!m.st.graph.edges.contains_key(&link.id));
             assert!(
                 !m.reg
-                    .scoped_aliases(Some(&topup), &child)
+                    .scoped_aliases(Some(&harbor), &child)
                     .any(|a| a == "tile"),
                 "exclusion must drop dependent alias"
             );
@@ -1330,7 +1332,7 @@ fn run_liveness_sequence(sequence: &str) {
                     predecessor_heads: vec![],
                     exclusion: None,
                 },
-                Some(topup.clone()),
+                Some(harbor.clone()),
             );
             store::append_batch_with_assertions(
                 &kb,
@@ -1407,7 +1409,7 @@ fn run_liveness_sequence(sequence: &str) {
         }
         "cross_project_move" => {
             let batch = new_batch_id();
-            let note = common::add(&kb, "Move UI to Gift.", at + common::secs(6));
+            let note = common::add(&kb, "Move UI to Meadow.", at + common::secs(6));
             let mut link_fact = fact(&batch, &note);
             link_fact.body = FactBody::Item {
                 op: ItemOp::LinkProject,
@@ -1415,7 +1417,7 @@ fn run_liveness_sequence(sequence: &str) {
                 to: None,
                 to_status: None,
                 due: None,
-                project: Some(EntityId::new("project/gift")),
+                project: Some(EntityId::new("project/meadow")),
                 text: None,
             };
             store::append_batch(
@@ -1430,11 +1432,11 @@ fn run_liveness_sequence(sequence: &str) {
             let m = memory::Memory::load(&kb).unwrap();
             assert!(
                 !m.st.graph.edges.contains_key(&link.id),
-                "cross-project move drops the Topup edge"
+                "cross-project move drops the Harbor edge"
             );
             assert!(
                 !m.reg
-                    .scoped_aliases(Some(&topup), &child)
+                    .scoped_aliases(Some(&harbor), &child)
                     .any(|a| a == "tile"),
                 "dependent alias must drop after the cross-project move"
             );
@@ -1479,7 +1481,7 @@ fn run_liveness_sequence(sequence: &str) {
                     from: child.clone(),
                     to: b.clone(),
                 },
-                Some(topup.clone()),
+                Some(harbor.clone()),
             );
             let bc = owner(
                 &kb,
@@ -1487,7 +1489,7 @@ fn run_liveness_sequence(sequence: &str) {
                     from: b.clone(),
                     to: c.clone(),
                 },
-                Some(topup.clone()),
+                Some(harbor.clone()),
             );
             let mut ca = owner(
                 &kb,
@@ -1495,7 +1497,7 @@ fn run_liveness_sequence(sequence: &str) {
                     from: c.clone(),
                     to: child.clone(),
                 },
-                Some(topup.clone()),
+                Some(harbor.clone()),
             );
             feedback::save_assertion(&kb, &ab).unwrap();
             ca.batch = bc.batch.clone();
@@ -1508,7 +1510,7 @@ fn run_liveness_sequence(sequence: &str) {
                     subject: child.clone(),
                     value: "cycle-tile".into(),
                 },
-                Some(topup.clone()),
+                Some(harbor.clone()),
             );
             dep.origin = AssertionOrigin::Inference;
             dep.status = Status::Unconfirmed;
@@ -1549,7 +1551,7 @@ fn run_liveness_sequence(sequence: &str) {
             );
             assert!(
                 !m.reg
-                    .scoped_aliases(Some(&topup), &child)
+                    .scoped_aliases(Some(&harbor), &child)
                     .any(|a| a == "cycle-tile"),
                 "dependents of a quarantined edge must not stay live"
             );
@@ -1589,7 +1591,7 @@ fn run_liveness_sequence(sequence: &str) {
                         from: child.clone(),
                         to: id,
                     },
-                    Some(topup.clone()),
+                    Some(harbor.clone()),
                 );
                 next.replaces = vec![previous.clone()];
                 feedback::save_assertion(&kb, &next).unwrap();
@@ -1649,7 +1651,7 @@ fn run_liveness_sequence(sequence: &str) {
                     from: child.clone(),
                     to: other,
                 },
-                Some(topup.clone()),
+                Some(harbor.clone()),
             );
             successor.origin = AssertionOrigin::Inference;
             successor.status = Status::Unconfirmed;
@@ -1733,7 +1735,7 @@ fn row_view(entry: &MemoryEntry) -> (String, bool, bool, Option<EntityId>, Vec<(
 
 #[test]
 fn excerpts_and_last_change_follow_displayed_rows() {
-    let (_dir, kb, topup, child, parent) = seed_graph_kb();
+    let (_dir, kb, harbor, child, parent) = seed_graph_kb();
     let at = common::t0();
     let support_note = common::add(&kb, "UI is part of Voucher", at + common::secs(1));
     let support_batch = new_batch_id();
@@ -1744,7 +1746,7 @@ fn excerpts_and_last_change_follow_displayed_rows() {
         to: None,
         to_status: None,
         due: None,
-        project: Some(topup.clone()),
+        project: Some(harbor.clone()),
         text: None,
     };
     store::append_batch(
@@ -1762,7 +1764,7 @@ fn excerpts_and_last_change_follow_displayed_rows() {
             from: child.clone(),
             to: parent.clone(),
         },
-        Some(topup.clone()),
+        Some(harbor.clone()),
     );
     link.origin = AssertionOrigin::Inference;
     link.status = Status::Unconfirmed;
@@ -1874,7 +1876,7 @@ fn excerpts_and_last_change_follow_displayed_rows() {
                     to: None,
                     to_status: None,
                     due: None,
-                    project: Some(topup.clone()),
+                    project: Some(harbor.clone()),
                     text: None,
                 },
                 when: None,
@@ -1922,7 +1924,7 @@ fn excerpts_and_last_change_follow_displayed_rows() {
 }
 
 fn seed_supported_link() -> (tempfile::TempDir, Kb, EntityId, EntityId, EntityId, Fact, Assertion) {
-    let (dir, kb, topup, child, parent) = seed_graph_kb();
+    let (dir, kb, harbor, child, parent) = seed_graph_kb();
     let at = common::t0();
     let support_note = common::add(&kb, "UI is part of Voucher", at + common::secs(1));
     let support_batch = new_batch_id();
@@ -1933,7 +1935,7 @@ fn seed_supported_link() -> (tempfile::TempDir, Kb, EntityId, EntityId, EntityId
         to: None,
         to_status: None,
         due: None,
-        project: Some(topup.clone()),
+        project: Some(harbor.clone()),
         text: None,
     };
     store::append_batch(
@@ -1951,7 +1953,7 @@ fn seed_supported_link() -> (tempfile::TempDir, Kb, EntityId, EntityId, EntityId
             from: child.clone(),
             to: parent.clone(),
         },
-        Some(topup.clone()),
+        Some(harbor.clone()),
     );
     link.origin = AssertionOrigin::Inference;
     link.status = Status::Unconfirmed;
@@ -1982,7 +1984,7 @@ fn seed_supported_link() -> (tempfile::TempDir, Kb, EntityId, EntityId, EntityId
         at + common::secs(3),
     )
     .unwrap();
-    (dir, kb, topup, child, parent, support_fact, link)
+    (dir, kb, harbor, child, parent, support_fact, link)
 }
 
 fn replace_body(kb: &Kb, fact: &FactId, with: FactBody, at: chrono::DateTime<chrono::FixedOffset>) -> BatchId {
@@ -2013,7 +2015,7 @@ fn replace_body(kb: &Kb, fact: &FactId, with: FactBody, at: chrono::DateTime<chr
 
 #[test]
 fn replace_due_date_and_tags_keep_support() {
-    let (_dir, kb, topup, child, _parent, support_fact, link) = seed_supported_link();
+    let (_dir, kb, harbor, child, _parent, support_fact, link) = seed_supported_link();
     let at = common::t0();
     let due_batch = replace_body(
         &kb,
@@ -2024,7 +2026,7 @@ fn replace_due_date_and_tags_keep_support() {
             to: None,
             to_status: None,
             due: Some(When::Day(chrono::NaiveDate::from_ymd_opt(2026, 12, 20).unwrap())),
-            project: Some(topup.clone()),
+            project: Some(harbor.clone()),
             text: None,
         },
         at + common::secs(4),
@@ -2069,7 +2071,7 @@ fn replace_due_date_and_tags_keep_support() {
             from: child.clone(),
             to: item_id("voucher"),
         },
-        Some(topup.clone()),
+        Some(harbor.clone()),
     );
     tagged.origin = AssertionOrigin::Owner;
     tagged.status = Status::Confirmed;
@@ -2120,7 +2122,7 @@ fn replace_due_date_and_tags_keep_support() {
 
 #[test]
 fn unrelated_replace_does_not_source_alias() {
-    let (_dir, kb, topup, child, parent) = seed_graph_kb();
+    let (_dir, kb, harbor, child, parent) = seed_graph_kb();
     let at = common::t0();
     let voucher_note = common::add(&kb, "Voucher colour is blue", at + common::secs(1));
     let voucher_batch = new_batch_id();
@@ -2131,7 +2133,7 @@ fn unrelated_replace_does_not_source_alias() {
         to: None,
         to_status: None,
         due: None,
-        project: Some(topup.clone()),
+        project: Some(harbor.clone()),
         text: None,
     };
     store::append_batch(
@@ -2161,7 +2163,7 @@ fn unrelated_replace_does_not_source_alias() {
                         due: Some(When::Day(
                             chrono::NaiveDate::from_ymd_opt(2026, 12, 21).unwrap(),
                         )),
-                        project: Some(topup.clone()),
+                        project: Some(harbor.clone()),
                         text: None,
                     },
                     when: None,
@@ -2211,7 +2213,7 @@ enum ReplacedKind {
 struct ReplacedBelief {
     _dir: tempfile::TempDir,
     kb: Kb,
-    topup: EntityId,
+    harbor: EntityId,
     subject: EntityId,
     predecessor: AssertionId,
     successor: AssertionId,
@@ -2225,7 +2227,7 @@ fn seed_replaced_belief(kind: ReplacedKind) -> ReplacedBelief {
     let at = common::t0();
     match kind {
         ReplacedKind::Link => {
-            let (dir, kb, topup, child, _parent, _fact, link) = seed_supported_link();
+            let (dir, kb, harbor, child, _parent, _fact, link) = seed_supported_link();
             let board = item_id("board");
             let create = new_batch_id();
             store::append_batch(
@@ -2252,7 +2254,7 @@ fn seed_replaced_belief(kind: ReplacedKind) -> ReplacedBelief {
                     from: child.clone(),
                     to: board,
                 },
-                Some(topup.clone()),
+                Some(harbor.clone()),
             );
             successor.replaces = vec![link.id.clone()];
             let successor_batch = successor.batch.clone();
@@ -2260,7 +2262,7 @@ fn seed_replaced_belief(kind: ReplacedKind) -> ReplacedBelief {
             ReplacedBelief {
                 _dir: dir,
                 kb,
-                topup,
+                harbor,
                 subject: child,
                 predecessor: link.id,
                 successor: successor.id,
@@ -2271,7 +2273,7 @@ fn seed_replaced_belief(kind: ReplacedKind) -> ReplacedBelief {
             }
         }
         ReplacedKind::Alias | ReplacedKind::Subtype | ReplacedKind::Preference => {
-            let (dir, kb, topup, child, _parent) = seed_graph_kb();
+            let (dir, kb, harbor, child, _parent) = seed_graph_kb();
             let (predecessor_body, successor_body, predecessor_value, successor_value, subject) =
                 match kind {
                     ReplacedKind::Alias => (
@@ -2315,16 +2317,16 @@ fn seed_replaced_belief(kind: ReplacedKind) -> ReplacedBelief {
                     ),
                     ReplacedKind::Link => unreachable!(),
                 };
-            let predecessor = owner(&kb, predecessor_body, Some(topup.clone()));
+            let predecessor = owner(&kb, predecessor_body, Some(harbor.clone()));
             feedback::save_assertion(&kb, &predecessor).unwrap();
-            let mut successor = owner(&kb, successor_body, Some(topup.clone()));
+            let mut successor = owner(&kb, successor_body, Some(harbor.clone()));
             successor.replaces = vec![predecessor.id.clone()];
             let successor_batch = successor.batch.clone();
             feedback::save_assertion(&kb, &successor).unwrap();
             ReplacedBelief {
                 _dir: dir,
                 kb,
-                topup,
+                harbor,
                 subject,
                 predecessor: predecessor.id,
                 successor: successor.id,
@@ -2350,7 +2352,7 @@ fn belief_is_live(m: &memory::Memory, seed: &ReplacedBelief, id: &AssertionId) -
 
 fn alias_in_registry(m: &memory::Memory, seed: &ReplacedBelief, value: &str) -> bool {
     m.reg
-        .scoped_aliases(Some(&seed.topup), &seed.subject)
+        .scoped_aliases(Some(&seed.harbor), &seed.subject)
         .any(|alias| alias == value)
 }
 
@@ -2607,9 +2609,9 @@ fn thousand_batch_kb() -> (tempfile::TempDir, Kb) {
         &[EntityRecord {
             batch: seed.clone(),
             op: EntityOp::Create {
-                id: EntityId::new("project/topup"),
+                id: EntityId::new("project/harbor"),
                 kind: EntityKind::Project,
-                name: "Topup".into(),
+                name: "Harbor".into(),
             },
             status: Status::Confirmed,
             at,
@@ -2630,7 +2632,7 @@ fn thousand_batch_kb() -> (tempfile::TempDir, Kb) {
                 subject: EntityId::new("person/me"),
                 value: format!("pref-{i}"),
             },
-            Some(EntityId::new("project/topup")),
+            Some(EntityId::new("project/harbor")),
         );
         assertion.at = note.captured_at;
         assertion.origin = AssertionOrigin::Inference;
@@ -2675,14 +2677,14 @@ fn correction_kb(links: usize, replaces: usize, merges: usize) -> (tempfile::Tem
     let (dir, kb) = common::setup();
     format_two(&kb);
     let at = common::t0();
-    let topup = EntityId::new("project/topup");
+    let harbor = EntityId::new("project/harbor");
     let seed = new_batch_id();
     let mut entities = vec![EntityRecord {
         batch: seed.clone(),
         op: EntityOp::Create {
-            id: topup.clone(),
+            id: harbor.clone(),
             kind: EntityKind::Project,
-            name: "Topup".into(),
+            name: "Harbor".into(),
         },
         status: Status::Confirmed,
         at,
@@ -2712,7 +2714,7 @@ fn correction_kb(links: usize, replaces: usize, merges: usize) -> (tempfile::Tem
             to: None,
             to_status: None,
             due: None,
-            project: Some(topup.clone()),
+            project: Some(harbor.clone()),
             text: None,
         };
         facts.push(Record::Fact(child_fact.clone()));
@@ -2723,7 +2725,7 @@ fn correction_kb(links: usize, replaces: usize, merges: usize) -> (tempfile::Tem
             to: None,
             to_status: None,
             due: None,
-            project: Some(topup.clone()),
+            project: Some(harbor.clone()),
             text: None,
         };
         facts.push(Record::Fact(parent_fact));
@@ -2733,7 +2735,7 @@ fn correction_kb(links: usize, replaces: usize, merges: usize) -> (tempfile::Tem
                 from: child,
                 to: parent,
             },
-            Some(topup.clone()),
+            Some(harbor.clone()),
         );
         link.sources = vec![AssertionSource {
             note: seed_note.id.clone(),
@@ -2789,7 +2791,7 @@ fn correction_kb(links: usize, replaces: usize, merges: usize) -> (tempfile::Tem
                         due: Some(When::Day(
                             chrono::NaiveDate::from_ymd_opt(2026, 12, 20).unwrap(),
                         )),
-                        project: Some(topup.clone()),
+                        project: Some(harbor.clone()),
                         text: None,
                     },
                     when: None,

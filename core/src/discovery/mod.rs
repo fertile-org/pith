@@ -39,7 +39,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 const CONTROL_FILE: &str = "discovery-control.json";
-const TOPUP_CHECKIN: &str = "Has compliance cleared the Topup voucher restart?";
+const HARBOR_CHECKIN: &str = "Has compliance cleared the Harbor voucher restart?";
 
 fn kind(confirmed: bool, conditional: bool, requested: bool) -> Option<&'static str> {
     match (confirmed, conditional, requested) {
@@ -524,10 +524,10 @@ fn checkin_prompt(reg: &Registry, item: &EntityId, condition: &str) -> String {
     let name = item_name(reg, item);
     let folded = crate::text::fold(&name);
     let condition = crate::text::fold(condition);
-    if folded.contains("topup voucher")
+    if folded.contains("harbor voucher")
         && (condition.contains("unblock") || condition.contains("compliance"))
     {
-        TOPUP_CHECKIN.to_string()
+        HARBOR_CHECKIN.to_string()
     } else {
         format!("Has the condition cleared for {name}?")
     }
@@ -584,7 +584,7 @@ fn discoveries(
         {
             continue;
         }
-        if gift_leak(project.as_deref(), &question.prompt) {
+        if meadow_leak(project.as_deref(), &question.prompt) {
             continue;
         }
         let mut quotes = BTreeSet::new();
@@ -664,8 +664,8 @@ fn discoveries(
     Ok(out)
 }
 
-fn gift_leak(project: Option<&str>, prompt: &str) -> bool {
-    project == Some("project/topup") && crate::text::fold(prompt).contains("gift")
+fn meadow_leak(project: Option<&str>, prompt: &str) -> bool {
+    project == Some("project/harbor") && crate::text::fold(prompt).contains("meadow")
 }
 
 fn corroborating_search(

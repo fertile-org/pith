@@ -130,13 +130,13 @@ fn verify_marks_unconfirmed_source() {
 fn filed_kb() -> (tempfile::TempDir, Kb) {
     let (dir, kb) = setup();
     let notes = vec![
-        add(&kb, "Alex will fix ABC-1 the login bug by Friday", t0()),
+        add(&kb, "Alex is fixing ABC-1 the login bug by Friday", t0()),
         add(&kb, "Lan takes DEF-2 the export job, down 40% in latency", t0() + secs(1)),
     ];
     let reply = json!({"notes":[
         {"note": notes[0].id, "no_facts": false, "corrections": [], "facts": [
-            {"type":"item","op":"create","item":"ABC-1","text":"Fix the login bug","quote":"fix ABC-1 the login bug"},
-            {"type":"item","op":"assign","item":"ABC-1","to":"Alex","quote":"Alex will fix"}]},
+            {"type":"item","op":"create","item":"ABC-1","text":"Fix the login bug","quote":"fixing ABC-1 the login bug"},
+            {"type":"item","op":"assign","item":"ABC-1","to":"Alex","quote":"Alex is fixing"}]},
         {"note": notes[1].id, "no_facts": false, "corrections": [], "facts": [
             {"type":"item","op":"create","item":"DEF-2","text":"Export job","quote":"DEF-2 the export job"},
             {"type":"item","op":"assign","item":"DEF-2","to":"Lan","quote":"Lan takes DEF-2"}]}
@@ -312,13 +312,22 @@ fn ask_end_to_end_replay() {
     let today = now.date_naive();
     let l = load(&kb);
 
+    let mut plan_req = ask::plan_request(question, &l.reg, today);
+    plan_req.system.push_str(
+        "\nFor historical questions, known_at is the latest recorded time the owner wants to consider (RFC3339 or a local YYYY-MM-DD day). effective_on is the YYYY-MM-DD day to evaluate the effective history. Omit each unless asked. Use history for event sequences and current for the state as of a day.",
+    );
+    plan_req.schema["properties"]["known_at"] = json!({"type": "string"});
+    plan_req.schema["properties"]["effective_on"] = json!({"type": "string", "format": "date"});
     record(
         &rec,
-        &ask::plan_request(question, &l.reg, today),
+        &plan_req,
         json!({"entities": [], "types": ["item"], "mode": "current", "terms": []}),
     );
     let planned = plan(&[], &["item"], Mode::Current);
-    let b = ask::retrieve(&l.idx, &l.st, &l.reg, &planned, &[], Config::default().bundle_budget_tokens);
+    let memory = pith_core::memory::Memory::load(&kb).unwrap();
+    let b = memory
+        .retrieve_on(&kb, &l.idx, &planned, Config::default().bundle_budget_tokens)
+        .unwrap();
     record(
         &rec,
         &ask::answer_request(question, &b),
@@ -335,7 +344,8 @@ fn ask_end_to_end_replay() {
     );
 
     let (ans, used) = ask::ask(&kb, &Replay::from_dir(&rec), &Config::default(), question, now).unwrap();
-    assert_eq!(used.items.len(), 2);
+    assert!(used.items.iter().any(|item| item.id == "row:item/abc-1"), "{:?}", used.items);
+    assert!(used.items.iter().any(|item| item.id == "row:item/def-2"), "{:?}", used.items);
     assert!(ans.claims[0].cites.iter().all(|c| c.starts_with("row:")));
     assert_eq!(ans.claims[0].flag, Some(Flag::Unconfirmed));
     assert_eq!(ans.claims[2].flag, Some(Flag::Unsupported));
@@ -585,7 +595,7 @@ fn verify_fresh_rejects_inactive_out_of_scope_and_undelivered_citations() {
     let delivered = bundle(vec![item(
         fact.id.as_str(),
         "Alex owns ABC-1",
-        Some("Alex will fix"),
+        Some("Alex is fixing"),
         None,
         true,
     )]);
@@ -707,29 +717,29 @@ fn ask_marks_partial_when_a_cited_fact_is_retracted_during_answering() {
 fn out_of_scope_citation_is_rejected() {
     let (_dir, kb) = setup();
     std::fs::write(kb.root.join("facts/FORMAT"), "2\n").unwrap();
-    let topup_note = add(&kb, "Topup payment retry is blocked", t0());
-    let gift_note = add(&kb, "Gift cards shipped", t0() + secs(1));
-    let topup = pith_core::ids::EntityId::new("project/topup");
-    let gift = pith_core::ids::EntityId::new("project/gift");
-    let topup_item =
+    let harbor_note = add(&kb, "Harbor payment retry is blocked", t0());
+    let meadow_note = add(&kb, "Meadow cards shipped", t0() + secs(1));
+    let harbor = pith_core::ids::EntityId::new("project/harbor");
+    let meadow = pith_core::ids::EntityId::new("project/meadow");
+    let harbor_item =
         pith_core::entities::entity_id(pith_core::entities::EntityKind::Item, "Payment retry");
-    let gift_item =
-        pith_core::entities::entity_id(pith_core::entities::EntityKind::Item, "Gift cards");
-    let topup_fact = pith_core::ids::new_fact_id();
-    let gift_fact = pith_core::ids::new_fact_id();
+    let meadow_item =
+        pith_core::entities::entity_id(pith_core::entities::EntityKind::Item, "Meadow cards");
+    let harbor_fact = pith_core::ids::new_fact_id();
+    let meadow_fact = pith_core::ids::new_fact_id();
     let batch = pith_core::ids::new_batch_id();
     store::append_batch(
         &kb,
         &batch,
         &[
             Record::Fact(Fact {
-                id: topup_fact.clone(),
-                note: topup_note.id.clone(),
+                id: harbor_fact.clone(),
+                note: harbor_note.id.clone(),
                 batch: batch.clone(),
                 body: FactBody::Item {
                     op: ItemOp::Create,
-                    item: topup_item,
-                    project: Some(topup.clone()),
+                    item: harbor_item,
+                    project: Some(harbor.clone()),
                     to_status: Some(ItemStatus::Open),
                     to: None,
                     due: None,
@@ -737,7 +747,7 @@ fn out_of_scope_citation_is_rejected() {
                 },
                 when: None,
                 when_text: None,
-                quote: "Topup payment retry is blocked".into(),
+                quote: "Harbor payment retry is blocked".into(),
                 speaker: None,
                 status: Status::Confirmed,
                 doubts: vec![],
@@ -745,13 +755,13 @@ fn out_of_scope_citation_is_rejected() {
                 at: t0(),
             }),
             Record::Fact(Fact {
-                id: gift_fact.clone(),
-                note: gift_note.id.clone(),
+                id: meadow_fact.clone(),
+                note: meadow_note.id.clone(),
                 batch: batch.clone(),
                 body: FactBody::Item {
                     op: ItemOp::Create,
-                    item: gift_item,
-                    project: Some(gift.clone()),
+                    item: meadow_item,
+                    project: Some(meadow.clone()),
                     to_status: Some(ItemStatus::Open),
                     to: None,
                     due: None,
@@ -759,7 +769,7 @@ fn out_of_scope_citation_is_rejected() {
                 },
                 when: None,
                 when_text: None,
-                quote: "Gift cards shipped".into(),
+                quote: "Meadow cards shipped".into(),
                 speaker: None,
                 status: Status::Confirmed,
                 doubts: vec![],
@@ -771,9 +781,9 @@ fn out_of_scope_citation_is_rejected() {
             pith_core::entities::EntityRecord {
                 batch: batch.clone(),
                 op: pith_core::entities::EntityOp::Create {
-                    id: topup,
+                    id: harbor,
                     kind: pith_core::entities::EntityKind::Project,
-                    name: "Topup".into(),
+                    name: "Harbor".into(),
                 },
                 status: Status::Confirmed,
                 at: t0(),
@@ -781,9 +791,9 @@ fn out_of_scope_citation_is_rejected() {
             pith_core::entities::EntityRecord {
                 batch: batch.clone(),
                 op: pith_core::entities::EntityOp::Create {
-                    id: gift,
+                    id: meadow,
                     kind: pith_core::entities::EntityKind::Project,
-                    name: "Gift".into(),
+                    name: "Meadow".into(),
                 },
                 status: Status::Confirmed,
                 at: t0(),
@@ -791,13 +801,13 @@ fn out_of_scope_citation_is_rejected() {
         ],
         &[
             FiledLine {
-                note: topup_note.id,
+                note: harbor_note.id,
                 batch: batch.clone(),
                 outcome: Outcome::Filed,
                 at: t0(),
             },
             FiledLine {
-                note: gift_note.id,
+                note: meadow_note.id,
                 batch: batch.clone(),
                 outcome: Outcome::Filed,
                 at: t0(),
@@ -811,23 +821,23 @@ fn out_of_scope_citation_is_rejected() {
     let planned = pith_core::investigation::snapshot_revision(&memory);
     let delivered = bundle(vec![
         item(
-            topup_fact.as_str(),
-            "Topup blocked",
-            Some("Topup payment retry is blocked"),
+            harbor_fact.as_str(),
+            "Harbor blocked",
+            Some("Harbor payment retry is blocked"),
             None,
             true,
         ),
         item(
-            gift_fact.as_str(),
-            "Gift shipped",
-            Some("Gift cards shipped"),
+            meadow_fact.as_str(),
+            "Meadow shipped",
+            Some("Meadow cards shipped"),
             None,
             true,
         ),
     ]);
-    let cited = answer(vec![("Gift shipped", vec![gift_fact.as_str()])]);
+    let cited = answer(vec![("Meadow shipped", vec![meadow_fact.as_str()])]);
     let (ans, partial) =
-        ask::verify_fresh(cited, delivered, &memory, &planned, Some("project/topup"));
+        ask::verify_fresh(cited, delivered, &memory, &planned, Some("project/harbor"));
     assert_eq!(ans.claims[0].flag, Some(Flag::Unsupported));
     assert!(partial.truncated.is_some());
 }

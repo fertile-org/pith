@@ -167,12 +167,12 @@ def generate(split, count, start):
                     out.write(json.dumps(case, ensure_ascii=False, separators=(",", ":")) + "\n")
                     serial += 1
         if split == "dev":
-            topup = json.loads((ROOT / "topup.json").read_text(encoding="utf-8"))
-            topup.update(family="topup-compliance", language="english", intent="filing",
+            harbor = json.loads((ROOT / "harbor.json").read_text(encoding="utf-8"))
+            harbor.update(family="harbor-compliance", language="english", intent="filing",
                          ambiguity="scoped_homonym", automatic_target=None,
                          expected_questions=["part_of"], active_sources=["ui", "sort"],
-                         forbidden_sources=["gift"])
-            out.write(json.dumps(topup, ensure_ascii=False, separators=(",", ":")) + "\n")
+                         forbidden_sources=["meadow"])
+            out.write(json.dumps(harbor, ensure_ascii=False, separators=(",", ":")) + "\n")
 
 
 if __name__ == "__main__":

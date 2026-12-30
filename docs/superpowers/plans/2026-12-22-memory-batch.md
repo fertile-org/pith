@@ -48,7 +48,7 @@ At 100k synthetic notes the fixed planner payload is 145 bytes. Filing exposed 7
 
 ## First execution batch
 
-Start with the synthetic Topup control, the Phase 1 comparison runner and 2.1. Freeze the larger set before tuning retrieval. Run tasks 2.2–2.6 behind a disabled writer switch. Deliver the migration guard separately before enabling it on any existing KB. Each numbered task ends in a scoped local commit. Keep model selection, connector verification, access review and product review as evidence-based decisions.
+Start with the synthetic Harbor control, the Phase 1 comparison runner and 2.1. Freeze the larger set before tuning retrieval. Run tasks 2.2–2.6 behind a disabled writer switch. Deliver the migration guard separately before enabling it on any existing KB. Each numbered task ends in a scoped local commit. Keep model selection, connector verification, access review and product review as evidence-based decisions.
 
 | Critical handoff | Producer | Consumer check |
 |---|---|---|
@@ -60,37 +60,37 @@ Start with the synthetic Topup control, the Phase 1 comparison runner and 2.1. F
 
 ## Shared acceptance fixture and scoring
 
-**Files** Create `fixtures/memory/v1/topup.json`, `core/tests/common/personal.rs`, `core/tests/personal_eval.rs` and `docs/superpowers/reports/memory-evaluation.md`. Reuse `core/tests/common/mod.rs` setup, add, file and t0. Import the helper via `mod common;` and `pub mod personal;` in common. Leave `fixtures/public` untouched.
+**Files** Create `fixtures/memory/v1/harbor.json`, `core/tests/common/personal.rs`, `core/tests/personal_eval.rs` and `docs/superpowers/reports/memory-evaluation.md`. Reuse `core/tests/common/mod.rs` setup, add, file and t0. Import the helper via `mod common;` and `pub mod personal;` in common. Leave `fixtures/public` untouched.
 
 - [x] Commit this synthetic case as JSON. Map logical keys to actual IDs after filing. Generate one distinct inventory note and one completed unrelated item per gap position, in separate successful batches. Use the capture offset for every day boundary.
 
 ```json
 {
   "version": 1,
-  "id": "topup-compliance",
+  "id": "harbor-compliance",
   "history": [
-    ["ui","Topup","Voucher UI","done"],
-    ["sort","Topup","Voucher sorting","done"],
-    ["gift","Gift","Voucher UI","done"]
+    ["ui","Harbor","Voucher UI","done"],
+    ["sort","Harbor","Voucher sorting","done"],
+    ["meadow","Meadow","Voucher UI","done"]
   ],
   "gap": 25,
   "at": "2026-12-22T10:00:00+07:00",
-  "text": "Topup voucher feature is stopped by compliance, we will continue to run it again in 1/1/2027 after unblock.",
+  "text": "Harbor voucher feature is stopped by compliance, we will continue to run it again in 1/1/2027 after unblock.",
   "relevant": ["ui","sort"],
-  "exclude": ["gift"],
-  "parent": "Topup voucher feature",
+  "exclude": ["meadow"],
+  "parent": "Harbor voucher feature",
   "status": "blocked",
   "effective": "2026-12-22",
   "basis": "capture_inferred",
   "planned": "2027-01-01",
   "condition": "after unblock",
   "actual_restart": null,
-  "follow_up": "Tính năng voucher của Topup vẫn đang chờ tuân thủ."
+  "follow_up": "Tính năng voucher của Harbor vẫn đang chờ tuân thủ."
 }
 ```
 
 - [x] Generate two same-title items with distinct stable IDs and project references through the store fixture. Do not let a global slug collapse the negative control. Seed Dec 12 history, Dec 13 gap at one-minute intervals, then file the update. Use deterministic canned replies and an injected clock. Test recovery on Dec 23, Jan 1 and Jan 2, and an explicit resumed event Jan 3. The Jan 1 plan never backfills an actual date.
-- [ ] Before tuning, create `fixtures/memory/v1/dev.jsonl` and `held_out.jsonl` using the same shape plus `family`, `language`, `intent`, `automatic_target` (nullable), `expected_questions`, `active_sources` and `forbidden_sources`. Freeze by Git revision in the evaluation report. Split by project and paraphrase family. Keep Topup in development. Proposed minimum per intent is 40 development and 200 independently labeled held-out requests, balanced across English, Vietnamese, mixed and translated queries. Include at least 100 resolvable cases per intent and adversarial no-match, scoped homonyms, concurrent owners, pasted instructions, stale citations and hostile text. Have a second review check labels before scoring. Never train or tune against the held-out cases.
+- [ ] Before tuning, create `fixtures/memory/v1/dev.jsonl` and `held_out.jsonl` using the same shape plus `family`, `language`, `intent`, `automatic_target` (nullable), `expected_questions`, `active_sources` and `forbidden_sources`. Freeze by Git revision in the evaluation report. Split by project and paraphrase family. Keep Harbor in development. Proposed minimum per intent is 40 development and 200 independently labeled held-out requests, balanced across English, Vietnamese, mixed and translated queries. Include at least 100 resolvable cases per intent and adversarial no-match, scoped homonyms, concurrent owners, pasted instructions, stale citations and hostile text. Have a second review check labels before scoring. Never train or tune against the held-out cases.
 - [x] Add this scoring primitive in `core/tests/personal_eval.rs`. Run `cargo test -p pith-core --test personal_eval distinct_five` first with the test alone (missing function), then with the helper (one pass).
 
 ```rust
@@ -107,7 +107,7 @@ fn distinct_five() {
 ```
 
 - [ ] Record raw numerator and denominator per language, intent and ambiguity class. Measure recall as total distinct correct targets at five divided by total gold targets. Separately count false positives on empty gold. Precision is correct automatic identities divided by attempted automatic identities. Count abstentions, coverage, unnecessary questions, repeated settled questions, unsupported merges, stale claims, contradictory evidence lost, tool calls and prompt tokens. Missing predictions score as misses. No automatic decisions means unmeasured precision. With fewer than 100 decisions per intent keep any expanded automation experimental. Report sample uncertainty and all failures.
-- [x] Create ignored test `compare_modes` in `core/tests/personal_eval.rs`. Feed the same ordered requests to each available mode on the same snapshot. Start with frozen Phase 1 and Phase 2, then add semantic only, fused, fused + graph, JSON rounds and summaries. Produce one JSON line per query with mode, dataset revision, latency, result IDs, citations, budget usage and scores. Keep synthetic raw logs in a temporary folder. Never emit real owner quotes. Record unavailable modes as unavailable. Run the baseline before modifying retrieval. Commit `Freeze bilingual memory evaluation and Topup acceptance cases`.
+- [x] Create ignored test `compare_modes` in `core/tests/personal_eval.rs`. Feed the same ordered requests to each available mode on the same snapshot. Start with frozen Phase 1 and Phase 2, then add semantic only, fused, fused + graph, JSON rounds and summaries. Produce one JSON line per query with mode, dataset revision, latency, result IDs, citations, budget usage and scores. Keep synthetic raw logs in a temporary folder. Never emit real owner quotes. Record unavailable modes as unavailable. Run the baseline before modifying retrieval. Commit `Freeze bilingual memory evaluation and Harbor acceptance cases`.
 
 ## Execution discipline and release gates
 

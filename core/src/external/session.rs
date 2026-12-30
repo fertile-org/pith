@@ -951,7 +951,7 @@ mod tests {
         GrantSpec {
             client: client.clone(),
             kb: kb.into(),
-            projects: ids(&["project/topup"]),
+            projects: ids(&["project/harbor"]),
             operations: ids(&["get_entity", "query_facts"]),
             fields: ids(&["id", "name", "status"]),
             expires: now + 3_600,
@@ -1017,8 +1017,8 @@ mod tests {
     #[test]
     fn new_project_has_no_implicit_access() {
         let (_dir, _kb_dir, runtime, _client, _kb, _now) = paired_runtime();
-        assert!(runtime.allows_project("project/topup"));
-        assert!(!runtime.allows_project("project/gift"));
+        assert!(runtime.allows_project("project/harbor"));
+        assert!(!runtime.allows_project("project/meadow"));
     }
 
     #[test]

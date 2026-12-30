@@ -78,7 +78,7 @@ fn ask(kb: &Kb) -> Vec<Question> {
     questions::derive(&k, &reg, &st)
 }
 
-/// Nhật Quân confirmed; three unconfirmed facts that wrote just "Quân".
+/// Nhật Khoa confirmed; three unconfirmed facts that wrote just "Khoa".
 fn ambiguous_kb() -> (TempDir, Kb) {
     let (d, kb) = setup();
     write(
@@ -86,7 +86,7 @@ fn ambiguous_kb() -> (TempDir, Kb) {
         "b0",
         vec![],
         vec![
-            create("b0", "person/nhật-quân", EntityKind::Person, "Nhật Quân", true, 0),
+            create("b0", "person/nhật-khoa", EntityKind::Person, "Nhật Khoa", true, 0),
             create("b0", "item/abc-1506", EntityKind::Item, "ABC-1506", true, 1),
         ],
     );
@@ -95,8 +95,8 @@ fn ambiguous_kb() -> (TempDir, Kb) {
             fact(
                 &format!("f{i}"),
                 "b1",
-                item_body("item/abc-1506", Some("person/nhật-quân")),
-                "Quân will take ABC-1506",
+                item_body("item/abc-1506", Some("person/nhật-khoa")),
+                "Khoa will take ABC-1506",
                 &[Doubt::AmbiguousEntity],
                 i,
             )
@@ -113,8 +113,8 @@ fn ambiguous_grouped_once() {
     assert_eq!(qs.len(), 1);
     let q = &qs[0];
     assert_eq!(q.kind, Doubt::AmbiguousEntity);
-    assert_eq!(q.prompt, "Is \"Quân\" the same as Nhật Quân?");
-    assert_eq!(q.entity, Some(eid("person/nhật-quân")));
+    assert_eq!(q.prompt, "Is \"Khoa\" the same as Nhật Khoa?");
+    assert_eq!(q.entity, Some(eid("person/nhật-khoa")));
     assert_eq!(q.facts.len(), 3);
     assert!(q.options.contains(&AnswerOption::Yes));
     assert!(q.options.contains(&AnswerOption::NoNewEntity));
@@ -138,7 +138,7 @@ fn answer_yes_confirms_and_aliases() {
     questions::answer(&kb, &q, &AnswerOption::Yes, now()).unwrap();
     assert!(ask(&kb).is_empty());
     let (_, reg, st) = world(&kb);
-    assert_eq!(reg.resolve(EntityKind::Person, "Quân"), Resolution::Known(eid("person/nhật-quân")));
+    assert_eq!(reg.resolve(EntityKind::Person, "Khoa"), Resolution::Known(eid("person/nhật-khoa")));
     assert!(st.facts.values().all(|f| f.status == Status::Confirmed));
 }
 
@@ -149,10 +149,10 @@ fn no_new_entity_creates_and_repoints() {
     questions::answer(&kb, &q, &AnswerOption::NoNewEntity, now()).unwrap();
     assert!(ask(&kb).is_empty());
     let (_, reg, st) = world(&kb);
-    let new = eid("person/quân");
+    let new = eid("person/khoa");
     assert!(reg.get(&new).unwrap().confirmed);
     assert_eq!(st.items[&eid("item/abc-1506")].owner, Some(new.clone()));
-    assert_eq!(reg.resolve(EntityKind::Person, "Quân"), Resolution::Known(new));
+    assert_eq!(reg.resolve(EntityKind::Person, "Khoa"), Resolution::Known(new));
 }
 
 #[test]
@@ -181,7 +181,7 @@ fn ignored_questions_keep_best_guess() {
     let _ = ask(&kb);
     let (_, _, st) = world(&kb);
     let item = &st.items[&eid("item/abc-1506")];
-    assert_eq!(item.owner, Some(eid("person/nhật-quân")));
+    assert_eq!(item.owner, Some(eid("person/nhật-khoa")));
     assert!(!item.confirmed);
     assert_eq!(ask(&kb).len(), 1);
 }
@@ -259,7 +259,7 @@ fn relative_date_set_date() {
     write(
         &kb,
         "b3",
-        vec![fact("fd", "b3", item_body("item/abc-1506", None), "Quân does it next Friday", &[Doubt::RelativeDate], 9)],
+        vec![fact("fd", "b3", item_body("item/abc-1506", None), "Khoa does it next Friday", &[Doubt::RelativeDate], 9)],
         vec![],
     );
     let q = ask(&kb).into_iter().find(|q| q.kind == Doubt::RelativeDate).unwrap();
@@ -320,7 +320,7 @@ fn assigned_kb() -> (TempDir, Kb) {
         vec![],
         vec![
             create("b0", "person/lan", EntityKind::Person, "Lan", true, 0),
-            create("b0", "person/nhật-quân", EntityKind::Person, "Nhật Quân", true, 1),
+            create("b0", "person/nhật-khoa", EntityKind::Person, "Nhật Khoa", true, 1),
             create("b0", "item/abc-1506", EntityKind::Item, "ABC-1506", true, 2),
             create("b0", "project/pith", EntityKind::Project, "Pith", true, 3),
         ],
@@ -336,13 +336,13 @@ fn owner_of(kb: &Kb) -> Option<EntityId> {
 #[test]
 fn undo_batch_restores_previous_owner() {
     let (_d, kb) = assigned_kb();
-    let fix = questions::replace_field(&kb, &FactId::new("f1"), "owner", "Nhật Quân", now()).unwrap();
-    assert_eq!(owner_of(&kb), Some(eid("person/nhật-quân")));
+    let fix = questions::replace_field(&kb, &FactId::new("f1"), "owner", "Nhật Khoa", now()).unwrap();
+    assert_eq!(owner_of(&kb), Some(eid("person/nhật-khoa")));
     let undo = questions::undo_batch(&kb, &fix, ts(30, 5)).unwrap();
     assert_eq!(owner_of(&kb), Some(eid("person/lan")));
     // Undoing the undo brings the fix back.
     questions::undo_batch(&kb, &undo, ts(30, 9)).unwrap();
-    assert_eq!(owner_of(&kb), Some(eid("person/nhật-quân")));
+    assert_eq!(owner_of(&kb), Some(eid("person/nhật-khoa")));
 }
 
 #[test]
@@ -408,7 +408,7 @@ fn two_doubt_kb() -> (TempDir, Kb) {
         "b0",
         vec![],
         vec![
-            create("b0", "person/nhật-quân", EntityKind::Person, "Nhật Quân", true, 0),
+            create("b0", "person/nhật-khoa", EntityKind::Person, "Nhật Khoa", true, 0),
             create("b0", "item/abc-1506", EntityKind::Item, "ABC-1506", true, 1),
         ],
     );
@@ -418,8 +418,8 @@ fn two_doubt_kb() -> (TempDir, Kb) {
         vec![fact(
             "fx",
             "b1",
-            item_body("item/abc-1506", Some("person/nhật-quân")),
-            "Quân takes ABC-1506",
+            item_body("item/abc-1506", Some("person/nhật-khoa")),
+            "Khoa takes ABC-1506",
             &[Doubt::AmbiguousEntity, Doubt::Conflict],
             1,
         )],
@@ -491,7 +491,7 @@ fn undo_of_yes_removes_alias_and_requeues_question() {
     assert!(ask(&kb).is_empty());
     questions::undo_batch(&kb, &b, ts(30, 2)).unwrap();
     let (_, reg, _) = world(&kb);
-    assert!(matches!(reg.resolve(EntityKind::Person, "Quân"), Resolution::Ambiguous { .. }));
+    assert!(matches!(reg.resolve(EntityKind::Person, "Khoa"), Resolution::Ambiguous { .. }));
     assert_eq!(ask(&kb).len(), 1);
 }
 
@@ -505,24 +505,24 @@ fn one_entity_answer_does_not_settle_the_others() {
         "b0",
         vec![],
         vec![
-            create("b0", "person/nhật-quân", EntityKind::Person, "Nhật Quân", true, 0),
-            create("b0", "person/bảo-anh", EntityKind::Person, "Bảo Anh", true, 1),
+            create("b0", "person/nhật-khoa", EntityKind::Person, "Nhật Khoa", true, 0),
+            create("b0", "person/huy-anh", EntityKind::Person, "Huy Anh", true, 1),
         ],
     );
     let body = FactBody::Meeting {
         meeting_kind: None,
-        attendees: vec![eid("person/nhật-quân"), eid("person/bảo-anh")],
+        attendees: vec![eid("person/nhật-khoa"), eid("person/huy-anh")],
     };
-    write(&kb, "b1", vec![fact("f0", "b1", body, "Quân and Bảo met", &[Doubt::AmbiguousEntity], 0)], vec![]);
+    write(&kb, "b1", vec![fact("f0", "b1", body, "Khoa and Huy met", &[Doubt::AmbiguousEntity], 0)], vec![]);
     let qs = ask(&kb);
     assert_eq!(qs.len(), 2, "{qs:?}");
-    let first = qs.iter().find(|q| q.entity == Some(eid("person/nhật-quân"))).unwrap().clone();
+    let first = qs.iter().find(|q| q.entity == Some(eid("person/nhật-khoa"))).unwrap().clone();
     questions::answer(&kb, &first, &AnswerOption::Yes, now()).unwrap();
     let (_, _, st) = world(&kb);
     assert_eq!(st.facts[&FactId::new("f0")].status, Status::Unconfirmed);
     let qs = ask(&kb);
     assert_eq!(qs.len(), 1, "{qs:?}");
-    assert_eq!(qs[0].entity, Some(eid("person/bảo-anh")));
+    assert_eq!(qs[0].entity, Some(eid("person/huy-anh")));
     questions::answer(&kb, &qs[0], &AnswerOption::Yes, now()).unwrap();
     let (_, _, st) = world(&kb);
     let f = &st.facts[&FactId::new("f0")];
@@ -664,14 +664,14 @@ fn reviewed_changes_are_atomic_and_only_resolve_the_selected_doubt() {
 #[test]
 fn answer_edit_is_atomic_versioned_and_undoable() {
     let (_dir, kb) = setup();
-    let body = FactBody::Shipped { what: "Topup voucher UI".into(), to_status: None, project: None, impact: None };
-    write(&kb, "b1", vec![fact("f_ship", "b1", body, "shipped Topup voucher UI", &[], 0)],
-        vec![create("b1", "project/topup", EntityKind::Project, "Topup", true, 0)]);
+    let body = FactBody::Shipped { what: "Harbor voucher UI".into(), to_status: None, project: None, impact: None };
+    write(&kb, "b1", vec![fact("f_ship", "b1", body, "shipped Harbor voucher UI", &[], 0)],
+        vec![create("b1", "project/harbor", EntityKind::Project, "Harbor", true, 0)]);
     let id = FactId::new("f_ship");
     let targets = || questions::edit_targets(&kb, std::slice::from_ref(&id)).unwrap();
     let version = targets()[&id].version.clone();
     let mut edits = std::collections::BTreeMap::from([
-        ("project".into(), "Topup".into()), ("status".into(), "bogus".into()),
+        ("project".into(), "Harbor".into()), ("status".into(), "bogus".into()),
     ]);
     assert!(questions::correct_fact(&kb, &id, &version, &edits, now()).is_err());
     assert!(world(&kb).2.shipped[0].project.is_none());
@@ -679,7 +679,7 @@ fn answer_edit_is_atomic_versioned_and_undoable() {
     let batch = questions::correct_fact(&kb, &id, &version, &edits, now()).unwrap();
     let state = world(&kb).2;
     assert_eq!(state.shipped[0].status, Some(ItemStatus::Done));
-    assert_eq!(state.shipped[0].project, Some(eid("project/topup")));
+    assert_eq!(state.shipped[0].project, Some(eid("project/harbor")));
     assert_eq!(targets()[&id].values["status"], "done");
     assert!(questions::correct_fact(&kb, &id, &version, &edits, now()).is_err());
     questions::undo_batch(&kb, &batch, ts(30, 1)).unwrap();
@@ -830,15 +830,15 @@ fn paired_releases_expose_both_sources_when_only_one_is_requested() {
 fn project_voucher_matches_include_completed_items_and_group_the_whole_update() {
     let (_dir, kb) = setup();
     let mut entities = vec![
-        create("b", "project/topup", EntityKind::Project, "Topup", true, 0),
+        create("b", "project/harbor", EntityKind::Project, "Harbor", true, 0),
         create("b", "project/other", EntityKind::Project, "Other", true, 1),
-        create("b", "item/feature", EntityKind::Item, "Topup voucher feature", false, 2),
+        create("b", "item/feature", EntityKind::Item, "Harbor voucher feature", false, 2),
     ];
     let mut facts = vec![];
     for (id, name, project) in [
-        ("item/ui", "Topup voucher UI", "project/topup"),
-        ("item/sort", "Sorting vouchers on miniapp Topup", "project/topup"),
-        ("item/login", "Topup login feature", "project/topup"),
+        ("item/ui", "Harbor voucher UI", "project/harbor"),
+        ("item/sort", "Sorting vouchers on miniapp Harbor", "project/harbor"),
+        ("item/login", "Harbor login feature", "project/harbor"),
         ("item/other", "Other voucher UI", "project/other"),
     ] {
         entities.push(create("b", id, EntityKind::Item, name, true, 3));
@@ -848,13 +848,13 @@ fn project_voucher_matches_include_completed_items_and_group_the_whole_update() 
         };
         facts.push(fact(id, "b", body, name, &[], 0));
     }
-    let quote = "Topup voucher feature is stopped by compliance, restart on 1/1/2027";
+    let quote = "Harbor voucher feature is stopped by compliance, restart on 1/1/2027";
     for (id, op, doubts) in [
         ("status", ItemOp::Status, vec![Doubt::NewEntity, Doubt::RelativeDate]),
         ("due", ItemOp::Due, vec![]),
     ] {
         let body = FactBody::Item {
-            op, item: eid("item/feature"), project: Some(eid("project/topup")), to: None,
+            op, item: eid("item/feature"), project: Some(eid("project/harbor")), to: None,
             to_status: (op == ItemOp::Status).then_some(ItemStatus::Blocked),
             due: (op == ItemOp::Due).then(|| questions::parse_when("2027-01-01").unwrap()), text: None,
         };
@@ -877,10 +877,10 @@ fn project_voucher_matches_include_completed_items_and_group_the_whole_update() 
     assert!(q.options.contains(&AnswerOption::PickEntity(eid("item/sort"))));
     assert_eq!(q.options.len(), 4);
     let date = qs.iter().find(|q| q.kind == Doubt::RelativeDate).unwrap();
-    assert_eq!(date.prompt, "Was Topup voucher feature blocked on 2026-12-10?");
+    assert_eq!(date.prompt, "Was Harbor voucher feature blocked on 2026-12-10?");
     questions::answer(&kb, q, &pick, now()).unwrap();
     let (_, reg, st) = world(&kb);
-    assert_eq!(reg.resolve(EntityKind::Item, "Topup voucher feature"), Resolution::Known(eid("item/ui")));
+    assert_eq!(reg.resolve(EntityKind::Item, "Harbor voucher feature"), Resolution::Known(eid("item/ui")));
     assert_eq!(st.items[&eid("item/ui")].due, Some(questions::parse_when("2027-01-01").unwrap()));
     assert_eq!(ask(&kb).iter().map(|q| &q.id).collect::<Vec<_>>(), vec![&date.id]);
 }
@@ -927,17 +927,17 @@ fn store_part_of(
 fn link_kb() -> (TempDir, Kb, EntityId, Vec<EntityId>, EntityId) {
     let (dir, kb) = setup();
     use_format_two(&kb);
-    let project = eid("project/topup");
-    let parent = eid("item/topup-voucher-feature");
+    let project = eid("project/harbor");
+    let parent = eid("item/harbor-voucher-feature");
     let children = vec![eid("item/voucher-ui"), eid("item/voucher-sort"), eid("item/voucher-api")];
 
     let note = inbox::append(&kb, "Voucher feature context", ts(20, 0)).unwrap();
     let b = BatchId::new("b_link_seed");
     let mut ents = vec![EntityRecord {
-        batch: b.clone(), op: EntityOp::Create { id: project.clone(), kind: EntityKind::Project, name: "Topup".into() },
+        batch: b.clone(), op: EntityOp::Create { id: project.clone(), kind: EntityKind::Project, name: "Harbor".into() },
         status: Status::Confirmed, at: ts(10, 0),
     }, EntityRecord {
-        batch: b.clone(), op: EntityOp::Create { id: parent.clone(), kind: EntityKind::Item, name: "Topup voucher feature".into() },
+        batch: b.clone(), op: EntityOp::Create { id: parent.clone(), kind: EntityKind::Item, name: "Harbor voucher feature".into() },
         status: Status::Unconfirmed, at: ts(10, 1),
     }];
     let mut facts = Vec::new();
@@ -980,7 +980,7 @@ fn link_questions_never_route_to_pick_entity_and_validate_subsets() {
     assert_eq!(link_qs.len(), 1, "{qs:?}");
     let q = &link_qs[0];
     // Candidate order is by child ID (api, sort, ui), not by display name.
-    assert_eq!(q.prompt, "Are the Child 2, Child 1 and Child 0 tasks part of Topup voucher feature?");
+    assert_eq!(q.prompt, "Are the Child 2, Child 1 and Child 0 tasks part of Harbor voucher feature?");
     assert_eq!(q.link.as_ref().unwrap().parent, parent);
     assert!(q.options.contains(&AnswerOption::LinkBoth));
     assert!(q.options.contains(&AnswerOption::LinkNeither));
@@ -1064,30 +1064,30 @@ fn format_two_unrelated_new_entity_second_pass_restored() {
     let (dir, kb) = setup();
     use_format_two(&kb);
     let mut entities = vec![
-        create("b_f2", "project/topup", EntityKind::Project, "Topup", true, 0),
-        create("b_f2", "item/feature", EntityKind::Item, "Topup voucher feature", false, 1),
-        create("b_f2", "item/ui", EntityKind::Item, "Topup voucher UI", true, 2),
-        create("b_f2", "item/sort", EntityKind::Item, "Sorting vouchers Topup", true, 3),
+        create("b_f2", "project/harbor", EntityKind::Project, "Harbor", true, 0),
+        create("b_f2", "item/feature", EntityKind::Item, "Harbor voucher feature", false, 1),
+        create("b_f2", "item/ui", EntityKind::Item, "Harbor voucher UI", true, 2),
+        create("b_f2", "item/sort", EntityKind::Item, "Sorting vouchers Harbor", true, 3),
     ];
     for e in &mut entities { e.batch = BatchId::new("b_f2"); }
-    let quote = "Topup voucher feature is stopped by compliance";
+    let quote = "Harbor voucher feature is stopped by compliance";
     let mut facts = vec![
         fact("f_ui", "b_f2", FactBody::Item {
-            op: ItemOp::Create, item: eid("item/ui"), project: Some(eid("project/topup")),
+            op: ItemOp::Create, item: eid("item/ui"), project: Some(eid("project/harbor")),
             to: None, to_status: Some(ItemStatus::Done), due: None, text: None,
-        }, "Topup voucher UI done", &[], 0),
+        }, "Harbor voucher UI done", &[], 0),
         fact("f_sort", "b_f2", FactBody::Item {
-            op: ItemOp::Create, item: eid("item/sort"), project: Some(eid("project/topup")),
+            op: ItemOp::Create, item: eid("item/sort"), project: Some(eid("project/harbor")),
             to: None, to_status: Some(ItemStatus::Done), due: None, text: None,
-        }, "Sorting vouchers Topup done", &[], 1),
+        }, "Sorting vouchers Harbor done", &[], 1),
     ];
     facts.extend(vec![
         fact("f_status", "b_f2", FactBody::Item {
-            op: ItemOp::Status, item: eid("item/feature"), project: Some(eid("project/topup")),
+            op: ItemOp::Status, item: eid("item/feature"), project: Some(eid("project/harbor")),
             to: None, to_status: Some(ItemStatus::Blocked), due: None, text: None,
         }, quote, &[Doubt::NewEntity], 10),
         fact("f_due", "b_f2", FactBody::Item {
-            op: ItemOp::Due, item: eid("item/feature"), project: Some(eid("project/topup")),
+            op: ItemOp::Due, item: eid("item/feature"), project: Some(eid("project/harbor")),
             to: None, to_status: None, due: Some(When::Day(NaiveDate::from_ymd_opt(2027, 1, 1).unwrap())), text: None,
         }, quote, &[], 11),
     ]);

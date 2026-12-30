@@ -57,9 +57,9 @@ fn live(now: i64, expires: i64, issued_epoch: u64, current_epoch: u64) -> bool {
 ```rust
 #[test]
 fn mixed_scope_is_private() {
-    assert!(!permitted(&["topup"], &["topup","gift"]));
-    assert!(!permitted(&["topup"], &[]));
-    assert!(permitted(&["topup"], &["topup"]));
+    assert!(!permitted(&["harbor"], &["harbor","meadow"]));
+    assert!(!permitted(&["harbor"], &[]));
+    assert!(permitted(&["harbor"], &["harbor"]));
 }
 ```
 

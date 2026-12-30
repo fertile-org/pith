@@ -342,10 +342,78 @@ fn show_main(app: &AppHandle) {
     }
 }
 
+struct CaptureReturn {
+    main_visible: bool,
+    previous_pid: Option<i32>,
+}
+
+static CAPTURE_RETURN: Mutex<CaptureReturn> = Mutex::new(CaptureReturn {
+    main_visible: true,
+    previous_pid: None,
+});
+
+fn main_is_visible(app: &AppHandle) -> bool {
+    app.get_webview_window("main")
+        .and_then(|window| window.is_visible().ok())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+fn frontmost_pid() -> Option<i32> {
+    let workspace = objc2_app_kit::NSWorkspace::sharedWorkspace();
+    let app = workspace.frontmostApplication()?;
+    let pid = app.processIdentifier();
+    (pid > 0).then_some(pid)
+}
+
+#[cfg(target_os = "macos")]
+fn activate_pid(pid: i32) {
+    let Some(app) = objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(pid) else {
+        return;
+    };
+    let _ = app.activateWithOptions(objc2_app_kit::NSApplicationActivationOptions::empty());
+}
+
+fn remember_capture_return(app: &AppHandle) {
+    let mut state = CAPTURE_RETURN.lock().expect("capture return");
+    state.main_visible = main_is_visible(app);
+    #[cfg(target_os = "macos")]
+    {
+        state.previous_pid = frontmost_pid();
+    }
+}
+
+fn restore_after_capture(app: &AppHandle) {
+    let state = CAPTURE_RETURN.lock().expect("capture return");
+    let main_visible = state.main_visible;
+    let previous_pid = state.previous_pid;
+    drop(state);
+    if !main_visible {
+        if let Some(main) = app.get_webview_window("main") {
+            let _ = main.hide();
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(pid) = previous_pid {
+        if pid != std::process::id() as i32 {
+            activate_pid(pid);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = previous_pid;
+}
+
 fn show_capture(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("capture") {
+        remember_capture_return(app);
         #[cfg(target_os = "macos")]
         let _ = app.show();
+        let main_visible = CAPTURE_RETURN.lock().expect("capture return").main_visible;
+        if !main_visible {
+            if let Some(main) = app.get_webview_window("main") {
+                let _ = main.hide();
+            }
+        }
         let _ = window.unminimize();
         if let Err(err) = window
             .show()
@@ -361,6 +429,7 @@ fn hide_capture(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("capture") {
         let _ = window.hide();
     }
+    restore_after_capture(app);
 }
 
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {

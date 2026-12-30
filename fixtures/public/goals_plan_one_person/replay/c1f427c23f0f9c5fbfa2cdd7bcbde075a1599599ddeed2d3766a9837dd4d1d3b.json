@@ -12,7 +12,7 @@
           "op": "create",
           "quote": "hoàn thành migration sang Postgres",
           "text": "Mục tiêu quý 1: hoàn thành migration sang Postgres",
-          "to": "Bảo",
+          "to": "Huy",
           "type": "item",
           "unsure": true,
           "when_text": "quý 1"
@@ -26,7 +26,7 @@
           "op": "create",
           "quote": "giảm build time xuống dưới 10 phút",
           "text": "Mục tiêu quý 1: giảm build time xuống dưới 10 phút",
-          "to": "Bảo",
+          "to": "Huy",
           "type": "item",
           "unsure": true,
           "when_text": "quý 1"
@@ -38,8 +38,8 @@
           },
           "item": "setup CI cache",
           "op": "create",
-          "quote": "tuần sau Bảo setup CI cache",
-          "to": "Bảo",
+          "quote": "tuần sau Huy setup CI cache",
+          "to": "Huy",
           "type": "item",
           "when_text": "tuần sau"
         },
@@ -51,7 +51,7 @@
           "item": "review CI cache",
           "op": "create",
           "quote": "anh sẽ review",
-          "text": "Người viết ghi chú sẽ review phần setup CI cache của Bảo",
+          "text": "Người viết ghi chú sẽ review phần setup CI cache của Huy",
           "type": "item",
           "unsure": true,
           "when_text": "tuần sau"

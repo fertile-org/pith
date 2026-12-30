@@ -6,9 +6,9 @@
         {
           "item": "ABC-1506",
           "op": "assign",
-          "quote": "@Nhật Quân fix giúp anh login timeout nhé https://jira.example.com/browse/ABC-1506",
+          "quote": "@Nhật Khoa fix giúp anh login timeout nhé https://jira.example.com/browse/ABC-1506",
           "text": "fix login timeout",
-          "to": "Nhật Quân",
+          "to": "Nhật Khoa",
           "type": "item",
           "when": "2026-12-08"
         },

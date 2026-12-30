@@ -35,12 +35,12 @@ function installBackend() {
     evidence_revision: "rev1",
     occurrence: "2027-01-01",
     kind: "review",
-    prompt: "Has compliance cleared the Topup voucher restart?",
+    prompt: "Has compliance cleared the Harbor voucher restart?",
     uncertain: true,
-    sources: [{ id: "f_topup", note: "n_topup" }],
-    project: "project/topup",
+    sources: [{ id: "f_harbor", note: "n_harbor" }],
+    project: "project/harbor",
     local_date: "2027-01-01",
-    question_id: "q_topup",
+    question_id: "q_harbor",
   })
   function status() {
     return {
@@ -52,7 +52,7 @@ function installBackend() {
       quiet_start: 1320,
       quiet_end: 480,
       timezone: "UTC",
-      projects: ["project/topup"],
+      projects: ["project/harbor"],
       pending: queued && enabled && !paused && !excluded && !dismissed ? 1 : 0,
       shown_today: dismissed || excluded ? 0 : 1,
       last_decision: lastDecision,
@@ -95,9 +95,9 @@ function installBackend() {
           case "questions_list": return []
           case "summaries_list": return []
           case "memory_list":
-            return { entries: [], entities: { people: [], projects: [{ id: "project/topup", name: "Topup", kind: "project" }], items: [] }, undoable: [], writable: true }
+            return { entries: [], entities: { people: [], projects: [{ id: "project/harbor", name: "Harbor", kind: "project" }], items: [] }, undoable: [], writable: true }
           case "library_ledger": return []
-          case "library_entities": return { people: [], projects: [{ id: "project/topup", name: "Topup", kind: "project" }], items: [] }
+          case "library_entities": return { people: [], projects: [{ id: "project/harbor", name: "Harbor", kind: "project" }], items: [] }
           case "library_note_facts": return []
           case "discoveries_status": return status()
           case "discoveries_card": return currentCard()
@@ -123,13 +123,13 @@ function installBackend() {
             writes.push([command, args]); return lastDecision
           case "discoveries_exclude":
             excluded = true; queued = false
-            lastDecision = { kind: "exclude", target: "q_topup", key: null, batch: "b_ex" }
+            lastDecision = { kind: "exclude", target: "q_harbor", key: null, batch: "b_ex" }
             writes.push([command, args]); return lastDecision
           case "discoveries_undo":
             dismissed = false; excluded = false; queued = true; lastDecision = null
             writes.push([command, args]); return { kind: "dismiss", target: "a_plan", key: null, batch: null }
           case "discoveries_open_source":
-            writes.push([command, args]); return "n_topup"
+            writes.push([command, args]); return "n_harbor"
           case "discoveries_set_quiet":
           case "discoveries_select_projects":
             writes.push([command, args]); return status()
@@ -224,14 +224,14 @@ describe.skipIf(!chrome)("in-app discovery cards", () => {
     await key("Enter")
     await waitFor(`document.querySelector('.discovery-card')`)
     const text = await evaluate(`document.querySelector('.discoveries').innerText`)
-    expect(text).toContain("Has compliance cleared the Topup voucher restart?")
+    expect(text).toContain("Has compliance cleared the Harbor voucher restart?")
     expect(text).toContain("Uncertain plan")
     expect(text).toContain("Triggered by current evidence")
     expect(text).toContain("Dismiss hides this occurrence only")
     expect(text).not.toContain("we will continue to run it again")
     await evaluate(`Array.from(document.querySelectorAll('.discovery-card button')).find(b => b.textContent.trim() === 'Open evidence').focus()`)
     await key("Enter")
-    await waitFor(`location.hash === '#library?note=n_topup'`)
+    await waitFor(`location.hash === '#library?note=n_harbor'`)
     await evaluate(`location.hash = '#memory'`)
     await waitFor(`document.querySelector('.discovery-card')`)
     await evaluate(`Array.from(document.querySelectorAll('.discovery-card button')).find(b => b.textContent.trim() === 'Dismiss this occurrence').focus()`)

@@ -48,7 +48,7 @@ fn kind(confirmed: bool, conditional: bool, requested: bool) -> Option<&'static 
 }
 ```
 
-- [ ] Only call `kind` on an eligible confirmed deadline or an owner-requested conditional check-in. A planned event never qualifies as a deadline. Require an explicit check-in for conditional plans. Skip completed, dismissed, disputed, retracted, unsupported and superseded evidence. Test that the Topup item stays blocked on Jan 1 with no inferred restart. If explicitly requested, ask “Has compliance cleared the Topup voucher restart?”.
+- [ ] Only call `kind` on an eligible confirmed deadline or an owner-requested conditional check-in. A planned event never qualifies as a deadline. Require an explicit check-in for conditional plans. Skip completed, dismissed, disputed, retracted, unsupported and superseded evidence. Test that the Harbor item stays blocked on Jan 1 with no inferred restart. If explicitly requested, ask “Has compliance cleared the Harbor voucher restart?”.
 - [ ] Keep discoveries separate. Nominate a relationship only with new independent support in owner-selected projects. Respect scoped exclusions and already-settled evidence. Use existing grouped Questions for decisions. Test that a summary, re-embedding or duplicate device filing never creates another suggestion. Rejection of a match cannot silently merge, reject an unrelated kind or generate a global rule.
 
 - [ ] Run `cargo test -p pith-core --lib conditional_requires_opt_in` and `cargo test -p pith-core --test discovery`. Require the named unit test and all integration cases to pass. Commit `Derive opt-in follow-ups from active evidence`.

@@ -28,22 +28,22 @@ fn jan1() -> chrono::NaiveDate {
     "2027-01-01".parse().unwrap()
 }
 
-fn seed_topup() -> (Fixture, EntityId) {
-    let case = personal::topup();
+fn seed_harbor() -> (Fixture, EntityId) {
+    let case = personal::harbor();
     let fixture = Fixture::seed_with_format(&case, 2);
     let update = common::add(&fixture.kb, &case.text, case.at);
     personal::file_note(
         &fixture.kb,
-        &fixture.dir.path().join("topup-discovery"),
+        &fixture.dir.path().join("harbor-discovery"),
         &update,
         vec![
             json!({
-                "type": "item", "op": "status", "item": case.parent, "project": "Topup",
-                "to_status": case.status, "quote": "Topup voucher feature is stopped by compliance",
+                "type": "item", "op": "status", "item": case.parent, "project": "Harbor",
+                "to_status": case.status, "quote": "Harbor voucher feature is stopped by compliance",
                 "event": { "role": "observed", "basis": case.basis, "reason": "stopped by compliance" }
             }),
             json!({
-                "type": "item", "op": "status", "item": case.parent, "project": "Topup",
+                "type": "item", "op": "status", "item": case.parent, "project": "Harbor",
                 "to_status": "in_progress",
                 "quote": "we will continue to run it again in 1/1/2027 after unblock",
                 "event": {
@@ -86,17 +86,17 @@ fn planned_id(memory: &Memory) -> String {
         .to_string()
 }
 
-fn enable_topup(fixture: &Fixture) {
+fn enable_harbor(fixture: &Fixture) {
     discovery::enable(&fixture.kb).unwrap();
-    discovery::select_projects(&fixture.kb, &["project/topup".into()]).unwrap();
+    discovery::select_projects(&fixture.kb, &["project/harbor".into()]).unwrap();
 }
 
 fn seed_open_item(fixture: &Fixture, title: &str) -> EntityId {
     let at = common::t0() + common::secs(3_000);
     let batch = new_batch_id();
-    let item = entity_id(EntityKind::Item, &format!("Topup {title}"));
-    let project = entity_id(EntityKind::Project, "Topup");
-    let note = common::add(&fixture.kb, &format!("Topup: {title} (open)"), at);
+    let item = entity_id(EntityKind::Item, &format!("Harbor {title}"));
+    let project = entity_id(EntityKind::Project, "Harbor");
+    let note = common::add(&fixture.kb, &format!("Harbor: {title} (open)"), at);
     store::append_batch(
         &fixture.kb,
         &batch,
@@ -152,7 +152,7 @@ fn file_due(fixture: &Fixture, item: &str, quote: &str, due: &str) {
         &fixture.dir.path().join("due-filing"),
         &note,
         vec![json!({
-            "type": "item", "op": "due", "item": item, "project": "Topup",
+            "type": "item", "op": "due", "item": item, "project": "Harbor",
             "due": due, "quote": quote,
             "event": { "role": "due", "basis": "explicit", "when": due, "date_text": due }
         })],
@@ -161,7 +161,7 @@ fn file_due(fixture: &Fixture, item: &str, quote: &str, due: &str) {
 
 #[test]
 fn discoveries_stay_disabled_per_kb_and_device() {
-    let (fixture, _) = seed_topup();
+    let (fixture, _) = seed_harbor();
     assert!(!discovery::enabled(&fixture.kb));
     let idle = discovery::candidates(&fixture.kb, jan1()).unwrap();
     assert!(idle.discoveries.is_empty());
@@ -181,9 +181,9 @@ fn discoveries_stay_disabled_per_kb_and_device() {
 }
 
 #[test]
-fn planned_topup_restart_is_never_a_deadline() {
-    let (fixture, feature) = seed_topup();
-    enable_topup(&fixture);
+fn planned_harbor_restart_is_never_a_deadline() {
+    let (fixture, feature) = seed_harbor();
+    enable_harbor(&fixture);
     let memory = Memory::load(&fixture.kb).unwrap();
     discovery::request_follow(&fixture.kb, &planned_id(&memory)).unwrap();
     discovery::request_follow(&fixture.kb, feature.as_str()).unwrap();
@@ -213,9 +213,9 @@ fn planned_topup_restart_is_never_a_deadline() {
 }
 
 #[test]
-fn requested_checkin_asks_whether_compliance_cleared_topup() {
-    let (fixture, feature) = seed_topup();
-    enable_topup(&fixture);
+fn requested_checkin_asks_whether_compliance_cleared_harbor() {
+    let (fixture, feature) = seed_harbor();
+    enable_harbor(&fixture);
     let before = discovery::candidates(&fixture.kb, jan1()).unwrap();
     assert!(before.reviews.is_empty(), "{before:?}");
 
@@ -226,7 +226,7 @@ fn requested_checkin_asks_whether_compliance_cleared_topup() {
     assert_eq!(found.reviews[0].kind, CandidateKind::Review);
     assert_eq!(
         found.reviews[0].prompt,
-        "Has compliance cleared the Topup voucher restart?"
+        "Has compliance cleared the Harbor voucher restart?"
     );
     assert!(found.deadlines.is_empty());
     assert_eq!(
@@ -237,13 +237,13 @@ fn requested_checkin_asks_whether_compliance_cleared_topup() {
 
 #[test]
 fn confirmed_deadline_requires_owner_follow() {
-    let (fixture, _) = seed_topup();
-    enable_topup(&fixture);
+    let (fixture, _) = seed_harbor();
+    enable_harbor(&fixture);
     seed_open_item(&fixture, "Payment retry");
     file_due(
         &fixture,
         "Payment retry",
-        "Topup: Payment retry is due 2026-12-30.",
+        "Harbor: Payment retry is due 2026-12-30.",
         "2026-12-30",
     );
     let memory = Memory::load(&fixture.kb).unwrap();
@@ -273,13 +273,13 @@ fn confirmed_deadline_requires_owner_follow() {
 
 #[test]
 fn completed_retracted_and_disputed_evidence_is_skipped() {
-    let (fixture, _) = seed_topup();
-    enable_topup(&fixture);
+    let (fixture, _) = seed_harbor();
+    enable_harbor(&fixture);
     seed_open_item(&fixture, "Payment retry");
     file_due(
         &fixture,
         "Payment retry",
-        "Topup: Payment retry is due 2026-12-30.",
+        "Harbor: Payment retry is due 2026-12-30.",
         "2026-12-30",
     );
     let memory = Memory::load(&fixture.kb).unwrap();
@@ -311,8 +311,8 @@ fn completed_retracted_and_disputed_evidence_is_skipped() {
 
 #[test]
 fn discoveries_stay_separate_and_use_grouped_questions() {
-    let (fixture, _) = seed_topup();
-    enable_topup(&fixture);
+    let (fixture, _) = seed_harbor();
+    enable_harbor(&fixture);
     let memory = Memory::load(&fixture.kb).unwrap();
     discovery::request_checkin(&fixture.kb, &planned_id(&memory)).unwrap();
     let found = discovery::candidates(&fixture.kb, jan1()).unwrap();
@@ -323,10 +323,10 @@ fn discoveries_stay_separate_and_use_grouped_questions() {
     assert!(!grouped.is_empty());
     for discovery in &found.discoveries {
         assert_eq!(discovery.kind, CandidateKind::Discovery);
-        assert_eq!(discovery.project.as_deref(), Some("project/topup"));
+        assert_eq!(discovery.project.as_deref(), Some("project/harbor"));
         let question_id = discovery.question_id.as_ref().expect("grouped question");
         assert!(grouped.iter().any(|question| question.id == *question_id));
-        assert!(!discovery.prompt.to_lowercase().contains("gift"));
+        assert!(!discovery.prompt.to_lowercase().contains("meadow"));
         assert!(discovery
             .sources
             .iter()
@@ -335,14 +335,14 @@ fn discoveries_stay_separate_and_use_grouped_questions() {
 }
 
 #[test]
-fn gift_project_is_not_nominated_for_topup() {
-    let (fixture, _) = seed_topup();
-    enable_topup(&fixture);
+fn meadow_project_is_not_nominated_for_harbor() {
+    let (fixture, _) = seed_harbor();
+    enable_harbor(&fixture);
     let found = discovery::candidates(&fixture.kb, jan1()).unwrap();
     assert!(found
         .discoveries
         .iter()
-        .all(|candidate| candidate.project.as_deref() == Some("project/topup")));
+        .all(|candidate| candidate.project.as_deref() == Some("project/harbor")));
     let memory = Memory::load(&fixture.kb).unwrap();
     let page = memory
         .search(
@@ -352,7 +352,7 @@ fn gift_project_is_not_nominated_for_topup() {
                 text: "Voucher UI".into(),
                 anchors: vec![],
                 allowed_ids: None,
-                project: Some("project/topup".into()),
+                project: Some("project/harbor".into()),
                 effective_on: None,
                 known_at: None,
                 limit: 16,
@@ -361,16 +361,16 @@ fn gift_project_is_not_nominated_for_topup() {
         )
         .unwrap();
     assert!(page.rows.iter().all(|row| {
-        !row.excerpt.to_lowercase().contains("gift")
-            && !row.canonical_id.contains("gift")
-            && !row.id.contains("gift")
+        !row.excerpt.to_lowercase().contains("meadow")
+            && !row.canonical_id.contains("meadow")
+            && !row.id.contains("meadow")
     }));
 }
 
 #[test]
 fn summary_reembedding_and_duplicate_filing_do_not_add_suggestions() {
-    let (fixture, _) = seed_topup();
-    enable_topup(&fixture);
+    let (fixture, _) = seed_harbor();
+    enable_harbor(&fixture);
     let first = discovery::candidates(&fixture.kb, jan1()).unwrap();
     let first_ids: BTreeSet<_> = first
         .discoveries
@@ -378,7 +378,7 @@ fn summary_reembedding_and_duplicate_filing_do_not_add_suggestions() {
         .map(|candidate| candidate.question_id.clone())
         .collect();
 
-    let scope = Scope::parse("project/topup", ["2026-12-01", "2026-12-31"]).unwrap();
+    let scope = Scope::parse("project/harbor", ["2026-12-01", "2026-12-31"]).unwrap();
     summaries::publish(&fixture.kb, &scope).unwrap();
     summaries::enable(&fixture.kb).unwrap();
     let after_summary = discovery::candidates(&fixture.kb, jan1()).unwrap();
@@ -398,7 +398,7 @@ fn summary_reembedding_and_duplicate_filing_do_not_add_suggestions() {
     let again = discovery::candidates(&fixture.kb, jan1()).unwrap();
     assert_eq!(again.discoveries.len(), first.discoveries.len());
 
-    let case = personal::topup();
+    let case = personal::harbor();
     let duplicate = common::add(&fixture.kb, &case.text, case.at + common::secs(30));
     personal::file_note(
         &fixture.kb,
@@ -406,12 +406,12 @@ fn summary_reembedding_and_duplicate_filing_do_not_add_suggestions() {
         &duplicate,
         vec![
             json!({
-                "type": "item", "op": "status", "item": case.parent, "project": "Topup",
-                "to_status": case.status, "quote": "Topup voucher feature is stopped by compliance",
+                "type": "item", "op": "status", "item": case.parent, "project": "Harbor",
+                "to_status": case.status, "quote": "Harbor voucher feature is stopped by compliance",
                 "event": { "role": "observed", "basis": case.basis, "reason": "stopped by compliance" }
             }),
             json!({
-                "type": "item", "op": "status", "item": case.parent, "project": "Topup",
+                "type": "item", "op": "status", "item": case.parent, "project": "Harbor",
                 "to_status": "in_progress",
                 "quote": "we will continue to run it again in 1/1/2027 after unblock",
                 "event": {
@@ -431,8 +431,8 @@ fn summary_reembedding_and_duplicate_filing_do_not_add_suggestions() {
 
 #[test]
 fn rejecting_a_match_does_not_merge_or_write_a_global_rule() {
-    let (fixture, feature) = seed_topup();
-    enable_topup(&fixture);
+    let (fixture, feature) = seed_harbor();
+    enable_harbor(&fixture);
     let memory = Memory::load(&fixture.kb).unwrap();
     let grouped = questions::grouped_questions(&memory.k, &memory.reg, &memory.st);
     let question = grouped.first().expect("grouped question").clone();
@@ -496,8 +496,8 @@ fn rejecting_a_match_does_not_merge_or_write_a_global_rule() {
 
 #[test]
 fn scoped_exclusion_blocks_renomination() {
-    let (fixture, _) = seed_topup();
-    enable_topup(&fixture);
+    let (fixture, _) = seed_harbor();
+    enable_harbor(&fixture);
     let memory = Memory::load(&fixture.kb).unwrap();
     let question = questions::grouped_questions(&memory.k, &memory.reg, &memory.st)
         .into_iter()
@@ -524,18 +524,18 @@ fn scoped_exclusion_blocks_renomination() {
     assert!(!exclusions.is_empty());
     assert!(exclusions
         .iter()
-        .all(|exclusion| exclusion.project.as_str() == "project/topup"));
+        .all(|exclusion| exclusion.project.as_str() == "project/harbor"));
 }
 
 #[test]
 fn completed_item_deadline_is_skipped() {
-    let (fixture, _) = seed_topup();
-    enable_topup(&fixture);
+    let (fixture, _) = seed_harbor();
+    enable_harbor(&fixture);
     seed_open_item(&fixture, "Payment retry");
     file_due(
         &fixture,
         "Payment retry",
-        "Topup: Payment retry is due 2026-12-30.",
+        "Harbor: Payment retry is due 2026-12-30.",
         "2026-12-30",
     );
     let memory = Memory::load(&fixture.kb).unwrap();
@@ -558,7 +558,7 @@ fn completed_item_deadline_is_skipped() {
     assert_eq!(before.deadlines.len(), 1, "{before:?}");
     let done = common::add(
         &fixture.kb,
-        "Topup: Payment retry is done.",
+        "Harbor: Payment retry is done.",
         common::t0() + common::secs(8_000),
     );
     personal::file_note(
@@ -566,8 +566,8 @@ fn completed_item_deadline_is_skipped() {
         &fixture.dir.path().join("done-filing"),
         &done,
         vec![json!({
-            "type": "item", "op": "status", "item": "Payment retry", "project": "Topup",
-            "to_status": "done", "quote": "Topup: Payment retry is done.",
+            "type": "item", "op": "status", "item": "Payment retry", "project": "Harbor",
+            "to_status": "done", "quote": "Harbor: Payment retry is done.",
             "event": { "role": "observed", "basis": "explicit" }
         })],
     );
@@ -607,7 +607,7 @@ impl Model for AskOnce {
             Ok(json!({"entities": [], "types": ["item"], "mode": "current", "terms": []}))
         } else {
             Ok(json!({
-                "summary": "Topup stays blocked.",
+                "summary": "Harbor stays blocked.",
                 "claims": [],
                 "suggested_view": "",
                 "data": {}
@@ -621,11 +621,11 @@ impl Model for AskOnce {
 
 #[test]
 fn disabled_discoveries_leave_capture_and_ask_usable() {
-    let (fixture, _) = seed_topup();
+    let (fixture, _) = seed_harbor();
     assert!(!discovery::enabled(&fixture.kb));
     let note = inbox::append(
         &fixture.kb,
-        "Topup: capture still works while discoveries stay off.",
+        "Harbor: capture still works while discoveries stay off.",
         common::t0() + common::secs(9_000),
     )
     .unwrap();
@@ -634,7 +634,7 @@ fn disabled_discoveries_leave_capture_and_ask_usable() {
         &fixture.kb,
         &AskOnce(std::sync::Mutex::new(0)),
         &Config::default(),
-        "What is the Topup voucher status?",
+        "What is the Harbor voucher status?",
         common::t0() + common::secs(9_100),
     )
     .unwrap();
@@ -647,8 +647,8 @@ fn disabled_discoveries_leave_capture_and_ask_usable() {
 
 #[test]
 fn schedule_rejects_invalid_minutes_and_unknown_zones() {
-    let (fixture, _) = seed_topup();
-    enable_topup(&fixture);
+    let (fixture, _) = seed_harbor();
+    enable_harbor(&fixture);
     let clock = FakeClock::new(utc("2027-01-01T12:00:00Z"));
     let mut bad_minute = policy("UTC");
     bad_minute.deliver_minute = 1440;
@@ -663,9 +663,9 @@ fn schedule_rejects_invalid_minutes_and_unknown_zones() {
 }
 
 #[test]
-fn planned_topup_is_not_scheduled_as_a_deadline() {
-    let (fixture, feature) = seed_topup();
-    enable_topup(&fixture);
+fn planned_harbor_is_not_scheduled_as_a_deadline() {
+    let (fixture, feature) = seed_harbor();
+    enable_harbor(&fixture);
     let memory = Memory::load(&fixture.kb).unwrap();
     discovery::request_follow(&fixture.kb, &planned_id(&memory)).unwrap();
     discovery::request_follow(&fixture.kb, feature.as_str()).unwrap();
@@ -681,8 +681,8 @@ fn planned_topup_is_not_scheduled_as_a_deadline() {
 
 #[test]
 fn requested_checkin_can_schedule_a_review_row() {
-    let (fixture, feature) = seed_topup();
-    enable_topup(&fixture);
+    let (fixture, feature) = seed_harbor();
+    enable_harbor(&fixture);
     let memory = Memory::load(&fixture.kb).unwrap();
     discovery::request_checkin(&fixture.kb, &planned_id(&memory)).unwrap();
     let clock = FakeClock::new(utc("2027-01-01T12:00:00Z"));
@@ -694,7 +694,7 @@ fn requested_checkin_can_schedule_a_review_row() {
         .expect("review row");
     assert_eq!(
         review.prompt,
-        "Has compliance cleared the Topup voucher restart?"
+        "Has compliance cleared the Harbor voucher restart?"
     );
     assert_eq!(review.date_precision, "day");
     assert_eq!(review.zone, "UTC");
@@ -708,20 +708,20 @@ fn requested_checkin_can_schedule_a_review_row() {
 }
 
 #[test]
-fn gift_evidence_does_not_enter_topup_schedule_rows() {
-    let (fixture, _) = seed_topup();
-    enable_topup(&fixture);
+fn meadow_evidence_does_not_enter_harbor_schedule_rows() {
+    let (fixture, _) = seed_harbor();
+    enable_harbor(&fixture);
     let memory = Memory::load(&fixture.kb).unwrap();
     discovery::request_checkin(&fixture.kb, &planned_id(&memory)).unwrap();
     let clock = FakeClock::new(utc("2026-12-22T12:00:00Z"));
     discovery::schedule(&fixture.kb, &clock, &policy("UTC")).unwrap();
     for row in discovery::scheduled_rows(&fixture.kb).unwrap() {
-        assert_eq!(row.project.as_deref(), Some("project/topup"));
-        assert!(!row.prompt.to_lowercase().contains("gift"), "{row:?}");
+        assert_eq!(row.project.as_deref(), Some("project/harbor"));
+        assert!(!row.prompt.to_lowercase().contains("meadow"), "{row:?}");
         assert!(
             row.sources
                 .iter()
-                .all(|id| !id.to_lowercase().contains("gift") && !summaries::is_summary_id(id)),
+                .all(|id| !id.to_lowercase().contains("meadow") && !summaries::is_summary_id(id)),
             "{row:?}"
         );
         assert_ne!(row.state, ScheduleState::Shown);
@@ -730,8 +730,8 @@ fn gift_evidence_does_not_enter_topup_schedule_rows() {
 
 #[test]
 fn midnight_quiet_hours_delay_delivery() {
-    let (fixture, _) = seed_topup();
-    enable_topup(&fixture);
+    let (fixture, _) = seed_harbor();
+    enable_harbor(&fixture);
     let memory = Memory::load(&fixture.kb).unwrap();
     discovery::request_checkin(&fixture.kb, &planned_id(&memory)).unwrap();
     let clock = FakeClock::new(utc("2027-01-01T00:30:00Z"));
@@ -747,8 +747,8 @@ fn midnight_quiet_hours_delay_delivery() {
 
 #[test]
 fn quiet_hours_delay_an_already_pending_same_day_row() {
-    let (fixture, _) = seed_topup();
-    enable_topup(&fixture);
+    let (fixture, _) = seed_harbor();
+    enable_harbor(&fixture);
     let memory = Memory::load(&fixture.kb).unwrap();
     discovery::request_checkin(&fixture.kb, &planned_id(&memory)).unwrap();
     let clock = FakeClock::new(utc("2027-01-01T12:00:00Z"));
@@ -781,13 +781,13 @@ fn quiet_hours_delay_an_already_pending_same_day_row() {
 
 #[test]
 fn leap_day_keeps_day_precision_and_zone() {
-    let (fixture, _) = seed_topup();
-    enable_topup(&fixture);
+    let (fixture, _) = seed_harbor();
+    enable_harbor(&fixture);
     seed_open_item(&fixture, "Payment retry");
     file_due(
         &fixture,
         "Payment retry",
-        "Topup: Payment retry is due 2028-02-29.",
+        "Harbor: Payment retry is due 2028-02-29.",
         "2028-02-29",
     );
     let memory = Memory::load(&fixture.kb).unwrap();
@@ -823,8 +823,8 @@ fn leap_day_keeps_day_precision_and_zone() {
 
 #[test]
 fn daylight_gap_skips_forward_and_fold_uses_first_occurrence() {
-    let (fixture, _) = seed_topup();
-    enable_topup(&fixture);
+    let (fixture, _) = seed_harbor();
+    enable_harbor(&fixture);
     let memory = Memory::load(&fixture.kb).unwrap();
     discovery::request_checkin(&fixture.kb, &planned_id(&memory)).unwrap();
     discovery::set_timezone(&fixture.kb, "America/New_York").unwrap();
@@ -861,8 +861,8 @@ fn daylight_gap_skips_forward_and_fold_uses_first_occurrence() {
 
 #[test]
 fn timezone_edit_recomputes_utc_and_locale_change_keeps_local_date() {
-    let (fixture, _) = seed_topup();
-    enable_topup(&fixture);
+    let (fixture, _) = seed_harbor();
+    enable_harbor(&fixture);
     let memory = Memory::load(&fixture.kb).unwrap();
     discovery::request_checkin(&fixture.kb, &planned_id(&memory)).unwrap();
     let clock = FakeClock::new(utc("2027-01-01T12:00:00Z"));
@@ -899,8 +899,8 @@ fn timezone_edit_recomputes_utc_and_locale_change_keeps_local_date() {
 
 #[test]
 fn sleep_restart_and_missed_windows_coalesce_without_a_burst() {
-    let (fixture, _) = seed_topup();
-    enable_topup(&fixture);
+    let (fixture, _) = seed_harbor();
+    enable_harbor(&fixture);
     let memory = Memory::load(&fixture.kb).unwrap();
     discovery::request_checkin(&fixture.kb, &planned_id(&memory)).unwrap();
     let clock = FakeClock::new(utc("2026-12-29T12:00:00Z"));
@@ -946,8 +946,8 @@ fn sleep_restart_and_missed_windows_coalesce_without_a_burst() {
 
 #[test]
 fn dismissal_survives_identical_evidence_until_explicit_reschedule() {
-    let (fixture, _) = seed_topup();
-    enable_topup(&fixture);
+    let (fixture, _) = seed_harbor();
+    enable_harbor(&fixture);
     let memory = Memory::load(&fixture.kb).unwrap();
     discovery::request_checkin(&fixture.kb, &planned_id(&memory)).unwrap();
     let clock = FakeClock::new(utc("2027-01-01T12:00:00Z"));
@@ -975,8 +975,8 @@ fn dismissal_survives_identical_evidence_until_explicit_reschedule() {
 
 #[test]
 fn snooze_shown_and_local_day_cap_are_transactional() {
-    let (fixture, _) = seed_topup();
-    enable_topup(&fixture);
+    let (fixture, _) = seed_harbor();
+    enable_harbor(&fixture);
     let memory = Memory::load(&fixture.kb).unwrap();
     discovery::request_checkin(&fixture.kb, &planned_id(&memory)).unwrap();
     let clock = FakeClock::new(utc("2027-01-01T12:00:00Z"));
@@ -1012,13 +1012,13 @@ fn snooze_shown_and_local_day_cap_are_transactional() {
 
 #[test]
 fn retracted_evidence_cancels_pending_rows() {
-    let (fixture, _) = seed_topup();
-    enable_topup(&fixture);
+    let (fixture, _) = seed_harbor();
+    enable_harbor(&fixture);
     seed_open_item(&fixture, "Payment retry");
     file_due(
         &fixture,
         "Payment retry",
-        "Topup: Payment retry is due 2026-12-30.",
+        "Harbor: Payment retry is due 2026-12-30.",
         "2026-12-30",
     );
     let memory = Memory::load(&fixture.kb).unwrap();
@@ -1056,8 +1056,8 @@ fn retracted_evidence_cancels_pending_rows() {
 
 #[test]
 fn other_device_rows_are_not_a_delivery_promise() {
-    let (fixture, _) = seed_topup();
-    enable_topup(&fixture);
+    let (fixture, _) = seed_harbor();
+    enable_harbor(&fixture);
     let memory = Memory::load(&fixture.kb).unwrap();
     discovery::request_checkin(&fixture.kb, &planned_id(&memory)).unwrap();
     let clock = FakeClock::new(utc("2027-01-01T12:00:00Z"));
@@ -1073,7 +1073,7 @@ fn other_device_rows_are_not_a_delivery_promise() {
 }
 
 fn ready_checkin(fixture: &Fixture) -> FakeClock {
-    enable_topup(fixture);
+    enable_harbor(fixture);
     let memory = Memory::load(&fixture.kb).unwrap();
     discovery::request_checkin(&fixture.kb, &planned_id(&memory)).unwrap();
     FakeClock::new(utc("2027-01-01T12:00:00Z"))
@@ -1081,7 +1081,7 @@ fn ready_checkin(fixture: &Fixture) -> FakeClock {
 
 #[test]
 fn claim_revalidates_and_shows_one_in_app_card() {
-    let (fixture, feature) = seed_topup();
+    let (fixture, feature) = seed_harbor();
     let clock = ready_checkin(&fixture);
     let before = Memory::load(&fixture.kb).unwrap();
     let revision = feedback::revision(&before.k, &before.reg);
@@ -1090,11 +1090,11 @@ fn claim_revalidates_and_shows_one_in_app_card() {
         .expect("review card");
     assert_eq!(
         card.prompt,
-        "Has compliance cleared the Topup voucher restart?"
+        "Has compliance cleared the Harbor voucher restart?"
     );
     assert!(card.uncertain);
     assert!(card.sources.iter().all(|source| {
-        !source.id.to_lowercase().contains("gift") && !summaries::is_summary_id(&source.id)
+        !source.id.to_lowercase().contains("meadow") && !summaries::is_summary_id(&source.id)
     }));
     assert!(!card.key.is_empty());
     let again = discovery::current_card(&fixture.kb, &clock, &policy("UTC"))
@@ -1112,7 +1112,7 @@ fn claim_revalidates_and_shows_one_in_app_card() {
 
 #[test]
 fn disable_while_queued_cancels_pending_and_hides_the_card() {
-    let (fixture, _) = seed_topup();
+    let (fixture, _) = seed_harbor();
     let clock = ready_checkin(&fixture);
     discovery::schedule(&fixture.kb, &clock, &policy("UTC")).unwrap();
     assert!(!pending_rows(&fixture.kb).is_empty());
@@ -1125,7 +1125,7 @@ fn disable_while_queued_cancels_pending_and_hides_the_card() {
 
 #[test]
 fn quiet_window_and_daily_cap_block_a_second_card() {
-    let (fixture, _) = seed_topup();
+    let (fixture, _) = seed_harbor();
     let clock = ready_checkin(&fixture);
     clock.set(utc("2027-01-01T23:15:00Z"));
     assert!(discovery::current_card(&fixture.kb, &clock, &policy("UTC"))
@@ -1144,14 +1144,14 @@ fn quiet_window_and_daily_cap_block_a_second_card() {
 
 #[test]
 fn shown_card_hides_during_quiet_hours_without_consuming_the_day() {
-    let (fixture, feature) = seed_topup();
+    let (fixture, feature) = seed_harbor();
     let clock = ready_checkin(&fixture);
     let card = discovery::current_card(&fixture.kb, &clock, &policy("UTC"))
         .unwrap()
         .expect("noon review card");
     assert_eq!(
         card.prompt,
-        "Has compliance cleared the Topup voucher restart?"
+        "Has compliance cleared the Harbor voucher restart?"
     );
     assert_eq!(discovery::shown_on(&fixture.kb, "2027-01-01").unwrap(), 1);
 
@@ -1171,7 +1171,7 @@ fn shown_card_hides_during_quiet_hours_without_consuming_the_day() {
         Some(ItemStatus::Blocked)
     );
 
-    let (same_day, _) = seed_topup();
+    let (same_day, _) = seed_harbor();
     let same_clock = ready_checkin(&same_day);
     let mut afternoon = policy("UTC");
     afternoon.quiet_start = 13 * 60;
@@ -1196,8 +1196,8 @@ fn shown_card_hides_during_quiet_hours_without_consuming_the_day() {
 
 #[test]
 fn exclusion_leaves_zero_cards() {
-    let (fixture, _) = seed_topup();
-    enable_topup(&fixture);
+    let (fixture, _) = seed_harbor();
+    enable_harbor(&fixture);
     let clock = FakeClock::new(utc("2026-12-22T12:00:00Z"));
     let card = discovery::current_card(&fixture.kb, &clock, &policy("UTC")).unwrap();
     if let Some(card) = card {
@@ -1232,7 +1232,7 @@ fn exclusion_leaves_zero_cards() {
 
 #[test]
 fn two_simulated_devices_enable_only_the_selected_pilot() {
-    let (fixture, _) = seed_topup();
+    let (fixture, _) = seed_harbor();
     let clock = ready_checkin(&fixture);
     let mut other = fixture.kb.clone();
     other.device = "d_otherdevice01".into();
@@ -1246,19 +1246,19 @@ fn two_simulated_devices_enable_only_the_selected_pilot() {
         .expect("pilot card");
     assert_eq!(
         card.prompt,
-        "Has compliance cleared the Topup voucher restart?"
+        "Has compliance cleared the Harbor voucher restart?"
     );
 }
 
 #[test]
 fn retract_edit_and_undo_cancel_stale_cards() {
-    let (fixture, _) = seed_topup();
-    enable_topup(&fixture);
+    let (fixture, _) = seed_harbor();
+    enable_harbor(&fixture);
     seed_open_item(&fixture, "Payment retry");
     file_due(
         &fixture,
         "Payment retry",
-        "Topup: Payment retry is due 2026-12-30.",
+        "Harbor: Payment retry is due 2026-12-30.",
         "2026-12-30",
     );
     let memory = Memory::load(&fixture.kb).unwrap();
@@ -1302,13 +1302,13 @@ fn retract_edit_and_undo_cancel_stale_cards() {
 
 #[test]
 fn shutdown_and_consent_withdrawal_cancel_queued_jobs() {
-    let (fixture, _) = seed_topup();
+    let (fixture, _) = seed_harbor();
     let clock = ready_checkin(&fixture);
     discovery::schedule(&fixture.kb, &clock, &policy("UTC")).unwrap();
     discovery::shutdown(&fixture.kb).unwrap();
     assert!(pending_rows(&fixture.kb).is_empty());
     discovery::enable(&fixture.kb).unwrap();
-    discovery::select_projects(&fixture.kb, &["project/topup".into()]).unwrap();
+    discovery::select_projects(&fixture.kb, &["project/harbor".into()]).unwrap();
     discovery::schedule(&fixture.kb, &clock, &policy("UTC")).unwrap();
     discovery::disable(&fixture.kb).unwrap();
     assert!(discovery::scheduled_rows(&fixture.kb)
@@ -1319,7 +1319,7 @@ fn shutdown_and_consent_withdrawal_cancel_queued_jobs() {
 
 #[test]
 fn dismiss_is_not_an_exclusion_and_can_be_undone() {
-    let (fixture, feature) = seed_topup();
+    let (fixture, feature) = seed_harbor();
     let clock = ready_checkin(&fixture);
     let card = discovery::current_card(&fixture.kb, &clock, &policy("UTC"))
         .unwrap()
@@ -1341,12 +1341,12 @@ fn dismiss_is_not_an_exclusion_and_can_be_undone() {
 
 #[test]
 fn disabled_delivery_leaves_capture_and_ask_usable() {
-    let (fixture, _) = seed_topup();
+    let (fixture, _) = seed_harbor();
     assert!(!discovery::enabled(&fixture.kb));
     assert!(discovery::current_card_now(&fixture.kb).unwrap().is_none());
     let note = inbox::append(
         &fixture.kb,
-        "Topup: capture still works while cards stay off.",
+        "Harbor: capture still works while cards stay off.",
         common::t0() + common::secs(9_200),
     )
     .unwrap();

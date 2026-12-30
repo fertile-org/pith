@@ -624,18 +624,18 @@ fn trigger_of(kind: CandidateKind) -> &'static str {
     }
 }
 
-fn gift_blocked(candidate: &Candidate) -> bool {
+fn meadow_blocked(candidate: &Candidate) -> bool {
     let project = candidate.project.as_deref();
-    if project != Some("project/topup") {
+    if project != Some("project/harbor") {
         return false;
     }
     let folded = crate::text::fold(&candidate.prompt);
-    if folded.contains("gift") {
+    if folded.contains("meadow") {
         return true;
     }
     candidate.sources.iter().any(|id| {
         let folded = crate::text::fold(id);
-        folded.contains("gift") || summaries::is_summary_id(id)
+        folded.contains("meadow") || summaries::is_summary_id(id)
     })
 }
 
@@ -796,7 +796,7 @@ pub fn schedule(kb: &Kb, clock: &dyn Clock, policy: &SchedulePolicy) -> Result<S
         .chain(found.reviews.iter())
         .chain(found.discoveries.iter())
     {
-        if gift_blocked(candidate) {
+        if meadow_blocked(candidate) {
             continue;
         }
         if candidate

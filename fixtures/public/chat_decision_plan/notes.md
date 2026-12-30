@@ -3,5 +3,5 @@
 [08/12/2026 14:03:40] Minh: ok chốt, dùng Postgres, bỏ Mongo nhé
 [08/12/2026 14:05:02] Minh: plan tuần này:
 - Lan viết migration schema
-- Nhật Quân làm API export
-- Bảo review cuối tuần
+- Nhật Khoa làm API export
+- Huy review cuối tuần

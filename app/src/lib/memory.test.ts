@@ -51,25 +51,25 @@ function installBackend() {
   const source = { note: "n_1", quote: "Voucher UI and Voucher sorting may be part of the feature.", fact: "f_1" }
   const historicalSource = { note: "n_0", quote: "Voucher UI was previously linked to the feature.", fact: "f_0", historical: true }
   const link = () => ({
-    parent: "item/feature", project: "project/topup", revision: `${version}`, candidate_ids: ["a_ui", "a_sort"],
+    parent: "item/feature", project: "project/harbor", revision: `${version}`, candidate_ids: ["a_ui", "a_sort"],
     candidates: [["a_ui", "Voucher UI"], ["a_sort", "Voucher sorting"]].map(([assertion, child_name]) => ({
-      assertion, child: `item/${assertion}`, child_name, parent: "item/feature", parent_name: "Topup voucher feature",
+      assertion, child: `item/${assertion}`, child_name, parent: "item/feature", parent_name: "Harbor voucher feature",
       explicit: false, facts: ["f_1"], excerpts: [source, historicalSource],
     })),
   })
   const question = () => ({
     id: "q", kind: "model_unsure", entity: null, name: null, facts: ["f_1"],
-    prompt: "Are the Voucher UI and Voucher sorting tasks part of Topup voucher feature?", link: link(),
+    prompt: "Are the Voucher UI and Voucher sorting tasks part of Harbor voucher feature?", link: link(),
     options: [{ label: "Yes, both", picked: ["a_ui", "a_sort"] }, { label: "Neither", picked: [] }],
   })
   const entry = {
-    key: "assertion:a_ui", assertion: "a_ui", batch: "b_seed", kind: "hierarchy", belief: "Voucher UI is part of Topup voucher feature",
-    reason: null, project: "project/topup", confirmed: false, active: true, origin: "inference",
+    key: "assertion:a_ui", assertion: "a_ui", batch: "b_seed", kind: "hierarchy", belief: "Voucher UI is part of Harbor voucher feature",
+    reason: null, project: "project/harbor", confirmed: false, active: true, origin: "inference",
     basis: "proposal", excerpts: [source], at: "2026-12-01T10:00:00+07:00", affected: ["item/a_ui"], offer_exclusion: true,
   }
   const inferred = {
     ...entry, key: "entity:item/feature", kind: "entity", assertion: null, batch: null,
-    belief: "Inferred item Topup voucher feature", affected: ["item/feature"], offer_exclusion: false,
+    belief: "Inferred item Harbor voucher feature", affected: ["item/feature"], offer_exclusion: false,
   }
   const supersession = {
     ...entry, key: "assertion:a_super", assertion: "a_super", kind: "supersession",
@@ -83,8 +83,8 @@ function installBackend() {
   const entities = {
     people: [], items: [{ id: "item/a_ui", name: "Voucher UI", kind: "item" }],
     projects: [
-      { id: "project/topup", name: "Topup", kind: "project" },
-      { id: "project/gift", name: "Gift", kind: "project" },
+      { id: "project/harbor", name: "Harbor", kind: "project" },
+      { id: "project/meadow", name: "Meadow", kind: "project" },
     ],
   }
   Object.assign(window, {
@@ -119,15 +119,15 @@ function installBackend() {
           case "summaries_list":
           case "summaries_regenerate":
             return showSummaries ? [{
-              id: "summary:project/topup:2026-12-01:2026-12-31",
-              scope: "project/topup",
-              project: "project/topup",
+              id: "summary:project/harbor:2026-12-01:2026-12-31",
+              scope: "project/harbor",
+              project: "project/harbor",
               window: ["2026-12-01", "2026-12-31"],
               updated_at: "2026-12-22T10:00:00+07:00",
               uncertainty: true,
               sentences: [{
                 role: "observed",
-                text: "Topup voucher feature is blocked as of 2026-12-22.",
+                text: "Harbor voucher feature is blocked as of 2026-12-22.",
                 cites: ["f_1"],
                 notes: ["n_1"],
                 uncertain: false,
@@ -139,9 +139,9 @@ function installBackend() {
                 uncertain: true,
               }],
             }, {
-              id: "summary:item/gift-voucher-ui:2026-12-01:2026-12-31",
-              scope: "item/gift-voucher-ui",
-              project: "project/gift",
+              id: "summary:item/meadow-voucher-ui:2026-12-01:2026-12-31",
+              scope: "item/meadow-voucher-ui",
+              project: "project/meadow",
               window: ["2026-12-01", "2026-12-31"],
               updated_at: "2026-12-12T10:00:00+07:00",
               uncertainty: false,
@@ -149,7 +149,7 @@ function installBackend() {
                 role: "observed",
                 text: "Voucher UI is done as of 2026-12-12.",
                 cites: ["f_history_002"],
-                notes: ["n_gift"],
+                notes: ["n_meadow"],
                 uncertain: false,
               }],
             }] : []
@@ -356,14 +356,14 @@ describe.skipIf(!chrome)("owner workflow in Chromium", () => {
     expect(await evaluate(`document.querySelector('main.memory article a').hash`)).toBe("#library?note=n_1")
     await evaluate(`(() => {
       const controls = document.querySelectorAll('main.memory :is(select, input)');
-      ['project/topup', 'hierarchy', 'no', 'voucher'].forEach((value, i) => {
+      ['project/harbor', 'hierarchy', 'no', 'voucher'].forEach((value, i) => {
         controls[i].value = value;
         controls[i].dispatchEvent(new Event(i === 3 ? 'input' : 'change', { bubbles: true }));
       });
     })()`)
     await waitFor(`window.__memoryTest.filters.at(-1)?.search === 'voucher'`)
     expect(await evaluate(`window.__memoryTest.filters.at(-1)`)).toEqual({
-      project: "project/topup", kind: "hierarchy", confirmed: false, search: "voucher",
+      project: "project/harbor", kind: "hierarchy", confirmed: false, search: "voucher",
     })
     expect(await evaluate(`document.documentElement.scrollWidth <= document.documentElement.clientWidth`)).toBe(true)
     const search = `document.querySelector('main.memory input[type=search]')`
@@ -462,7 +462,7 @@ describe.skipIf(!chrome)("owner workflow in Chromium", () => {
     expect(text).toContain("Voucher UI is done as of 2026-12-12.")
   }, 15_000)
 
-  test("Memory project filter hides Gift summaries and all-projects still lists both", async () => {
+  test("Memory project filter hides Meadow summaries and all-projects still lists both", async () => {
     await evaluate(`window.__memoryTest.summaries(); location.hash = '#changes'`)
     await waitFor(`!!document.querySelector('a[href="#changes"][aria-current="page"]')`)
     await evaluate(`location.hash = '#memory'`)
@@ -470,12 +470,12 @@ describe.skipIf(!chrome)("owner workflow in Chromium", () => {
     expect(await evaluate(`document.querySelector('main.memory')?.innerText`)).toContain("Voucher UI is done as of 2026-12-12.")
     await evaluate(`(() => {
       const project = document.querySelector('main.memory select');
-      project.value = 'project/topup';
+      project.value = 'project/harbor';
       project.dispatchEvent(new Event('change', { bubbles: true }));
     })()`)
-    await waitFor(`window.__memoryTest.filters.at(-1)?.project === 'project/topup'`)
+    await waitFor(`window.__memoryTest.filters.at(-1)?.project === 'project/harbor'`)
     const filtered = await evaluate(`document.querySelector('main.memory')?.innerText`)
-    expect(filtered).toContain("Topup voucher feature is blocked as of 2026-12-22.")
+    expect(filtered).toContain("Harbor voucher feature is blocked as of 2026-12-22.")
     expect(filtered).not.toContain("Voucher UI is done as of 2026-12-12.")
     await evaluate(`(() => {
       const project = document.querySelector('main.memory select');
@@ -484,7 +484,7 @@ describe.skipIf(!chrome)("owner workflow in Chromium", () => {
     })()`)
     await waitFor(`!window.__memoryTest.filters.at(-1)?.project`)
     const all = await evaluate(`document.querySelector('main.memory')?.innerText`)
-    expect(all).toContain("Topup voucher feature is blocked as of 2026-12-22.")
+    expect(all).toContain("Harbor voucher feature is blocked as of 2026-12-22.")
     expect(all).toContain("Voucher UI is done as of 2026-12-12.")
   }, 15_000)
 })

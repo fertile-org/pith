@@ -105,8 +105,8 @@ impl History {
             seq: 0,
             items: Vec::new(),
             projects: vec![
-                entity_id(EntityKind::Project, "Topup"),
-                entity_id(EntityKind::Project, "Gift"),
+                entity_id(EntityKind::Project, "Harbor"),
+                entity_id(EntityKind::Project, "Meadow"),
                 entity_id(EntityKind::Project, "Ops"),
             ],
             people: Vec::new(),
@@ -2168,13 +2168,13 @@ impl GapHistory {
             n: 0,
         };
         let (batch, at) = history.batch();
-        let project = entity_id(EntityKind::Project, "Topup");
+        let project = entity_id(EntityKind::Project, "Harbor");
         history.k.entities.push(EntityRecord {
             batch: batch.clone(),
             op: EntityOp::Create {
                 id: project.clone(),
                 kind: EntityKind::Project,
-                name: "Topup".into(),
+                name: "Harbor".into(),
             },
             status: Status::Confirmed,
             at,
@@ -2219,7 +2219,7 @@ impl GapHistory {
             at,
             origin: AssertionOrigin::Inference,
             status: Status::Unconfirmed,
-            project: Some(entity_id(EntityKind::Project, "Topup")),
+            project: Some(entity_id(EntityKind::Project, "Harbor")),
             generated_from: Some(note.id.clone()),
             body: AssertionBody::PartOf {
                 from: gap_item(from),
@@ -2283,7 +2283,7 @@ fn gap_item(name: &str) -> EntityId {
 
 fn twin_exclusion() -> MemoryExclusion {
     MemoryExclusion::Edge(ScopeExclusion {
-        project: entity_id(EntityKind::Project, "Topup"),
+        project: entity_id(EntityKind::Project, "Harbor"),
         kind: EdgeKind::PartOf,
         from: gap_item("Login"),
         to: gap_item("Voucher"),

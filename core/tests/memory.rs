@@ -5,7 +5,7 @@ use pith_core::{config::Config, entities::Registry, inbox, memory::Memory, state
 #[test]
 fn snapshot_matches_replay() {
     let (_dir, kb) = setup();
-    let n = add(&kb, "Topup voucher", t0());
+    let n = add(&kb, "Harbor voucher", t0());
     let m = Memory::load(&kb).unwrap();
     let notes = inbox::read_all(&kb).unwrap();
     let k = store::load(&kb).unwrap();

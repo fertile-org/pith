@@ -43,6 +43,11 @@ pub fn setup() -> (TempDir, Kb) {
     (dir, kb)
 }
 
+/// Pin a disposable knowledge base to format 1. New stores start on format 2.
+pub fn format_one(kb: &Kb) {
+    std::fs::write(kb.facts_root().join("FORMAT"), "1\n").unwrap();
+}
+
 pub fn add(kb: &Kb, text: &str, at: DateTime<FixedOffset>) -> Note {
     inbox::append(kb, text, at).unwrap()
 }

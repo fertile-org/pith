@@ -4,7 +4,7 @@
       "cites": [
         "row:item/abc-1506"
       ],
-      "text": "Người phụ trách ABC-1506 là Nhật Quân."
+      "text": "Người phụ trách ABC-1506 là Nhật Khoa."
     },
     {
       "cites": [
@@ -15,10 +15,10 @@
   ],
   "data": {
     "item": "ABC-1506",
-    "owner": "Nhật Quân",
+    "owner": "Nhật Khoa",
     "since": "2026-12-08",
     "status": "in_progress"
   },
   "suggested_view": "state/items",
-  "summary": "Theo ghi chú của bạn, Nhật Quân đang giữ ABC-1506. Mục này ở trạng thái in_progress từ 2026-12-08."
+  "summary": "Theo ghi chú của bạn, Nhật Khoa đang giữ ABC-1506. Mục này ở trạng thái in_progress từ 2026-12-08."
 }

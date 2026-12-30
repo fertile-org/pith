@@ -16,7 +16,7 @@
 
 **Checkpoint `e8db28b` · 2026-12-23.** Tasks 2.1–2.4 passed spec and quality review. The earlier guard deployment and the final combined test run are still open. The checkpoint added only `feedback::suggest`, its module export and the passing `decision_scope` unit test. No production caller uses it yet. Start at the first unchecked implementation step under 2.5 and review the whole task including the checkpoint.
 
-1. Add a failing integration case in `core/tests/relationships.rs` using the format-2 Topup history and real filing path. Expect one grouped parent question, two completed children, no Gift candidate and a blocked feature with a conditional restart. Preserve the format-1 control in `core/tests/personal_eval.rs`.
+1. Add a failing integration case in `core/tests/relationships.rs` using the format-2 Harbor history and real filing path. Expect one grouped parent question, two completed children, no Meadow candidate and a blocked feature with a conditional restart. Preserve the format-1 control in `core/tests/personal_eval.rs`.
 2. Connect proposals to `feedback::suggest` and extend `relationships::active_assertions` for causal decisions. Keep confirmed and provisional links separate. Quarantine cyclic decision dependencies from sync. Exercise subset selection, rejection without repeat, new independent support, stale previews, forget, exclusion and undo.
 3. Carry the decision and identity-impact preview APIs into 2.6. The existing graph supports reversible merges. The owner-facing preview remains pending. Run the focused tests listed under 2.5, then both reviews.
 
@@ -108,7 +108,7 @@ fn eligible(complete: bool, winning_extraction: Option<bool>) -> bool {
 - [x] Define a serde tagged `Assertion` envelope. Use existing ID newtypes for note, entity and batch references. Add `id_type!(AssertionId);` and `new_assertion_id` with the same random suffix as `new_fact_id` and prefix `a_` in `core/src/ids.rs`. Use `chrono::DateTime<chrono::FixedOffset>`, `Status`, `When` and offset-preserving timestamps. This is the serialized contract for a proposed edge. Require matching device directory, version, batch and endpoint types.
 
 ```json
-{"v":2,"id":"a_ui","device":"d_a","batch":"b_a","at":"2026-12-22T10:00:00+07:00","origin":"inference","status":"unconfirmed","project":"project/topup","from":"item/ui","kind":"part_of","to":"item/voucher","valid_from":"2026-12-22","valid_until":null,"sources":[{"note":"n_ui","fact":"f_ui","quote":"Voucher UI"},{"note":"n_update","fact":"f_stop","quote":"voucher feature"}],"depends_on":[],"replaces":[]}
+{"v":2,"id":"a_ui","device":"d_a","batch":"b_a","at":"2026-12-22T10:00:00+07:00","origin":"inference","status":"unconfirmed","project":"project/harbor","from":"item/ui","kind":"part_of","to":"item/voucher","valid_from":"2026-12-22","valid_until":null,"sources":[{"note":"n_ui","fact":"f_ui","quote":"Voucher UI"},{"note":"n_update","fact":"f_stop","quote":"voucher feature"}],"depends_on":[],"replaces":[]}
 ```
 
 - [x] Use a flattened enum tagged `kind`. Support `part_of`, `related_to`, `depends_on` and `blocked_by` with entity endpoints. Use a separate `supersedes` payload for assertion IDs. Add `event` with fact reference, role, basis, `When`, condition and reason. Add `alias`, `subtype` and `preference` with subject and value. Add `decision` with action, target assertion IDs, predecessor heads and optional scope exclusion. Owner reversals target decision IDs. Store a source note plus its verbatim span for non-owner claims. A decision may rely on explicit owner provenance and referenced targets. Keep model proposals unable to manufacture owner fields. Test serde round trips for every variant.
@@ -127,8 +127,8 @@ fn eligible(complete: bool, winning_extraction: Option<bool>) -> bool {
 ```rust
 #[test]
 fn parent_cycle() {
-    let edges = [("ui","voucher"),("voucher","topup")];
-    assert!(!can_parent("topup","ui",&edges));
+    let edges = [("ui","voucher"),("voucher","harbor")];
+    assert!(!can_parent("harbor","ui",&edges));
     assert!(!can_parent("ui","ui",&edges));
     assert!(can_parent("sort","voucher",&edges));
 }
@@ -180,7 +180,7 @@ fn observed(scheduled: bool, conditional: bool) -> bool {
 ```
 
 - [x] Extend the v2 extraction schema and validator with clause-local verbatim spans, event role, effective `When`, basis (explicit, relative, capture_inferred or unknown), condition and reason. Require dates and reasons to occur in their own quoted clause. Validate against `dates::explicit_dates` and `resolve_relative` with the capture offset. Ambiguous numeric dates require review. Missing observed dates may use labeled capture inference. Never reuse a future clause's date for current status.
-- [x] In the Topup case emit one blocked parent status fact and attach its reason. Store a separate planned restart assertion with Jan 1 and “after unblock”. Only observed events can set actual status. Explicit deadlines stay Due. Keep old due facts and dropped facts untouched. In Questions suppress a date prompt solely caused by the other clause. Preserve real date conflicts. Exercise English and Vietnamese, missing dates, a date range and Jan 3 actual restart.
+- [x] In the Harbor case emit one blocked parent status fact and attach its reason. Store a separate planned restart assertion with Jan 1 and “after unblock”. Only observed events can set actual status. Explicit deadlines stay Due. Keep old due facts and dropped facts untouched. In Questions suppress a date prompt solely caused by the other clause. Preserve real date conflicts. Exercise English and Vietnamese, missing dates, a date range and Jan 3 actual restart.
 - [x] Add `known_at` and `effective_on` to the history query. Cut off complete batches by recorded time before resolving winners and corrections, then apply effective dates and valid intervals. Preserve both the Dec 22 understanding and the later corrected one. Keep precision of ranges and mark unknown effective time. Cite original quotes in Ask.
 
 - [x] Run `cargo test -p pith-core --lib a_plan_does_not_restart` and `cargo test -p pith-core --test relationships`. Require the named unit test and all integration cases to pass. Commit `Keep conditional restarts separate from observed status and deadlines`.
@@ -240,7 +240,7 @@ export function partition(ids: string[], picked: string[]) {
 ```
 
 - [ ] Register `memory_list`, `memory_preview` and `memory_decide` via the Tauri handler using `open_kb` and blocking tasks. Use a revision plus ID list, validate again in Rust and refresh counters, Changes and Questions on save. Give CLI users the same list, preview and decision path. Show aliases, learned terminology, exclusions, inferred entities, relationships and preferences with filters for project, type, confirmation and search. Show reason, scope, excerpts, last change and affected items. Offer confirm, edit, reject, forget, exclude and undo. Preview merge impact before committing. Explain retained sources and Git history.
-- [ ] Test keyboard-only subset selection, narrow viewport, stale preview, undo, and no action on cancellation. Run `npm --prefix app test -- memory.test.ts` and the batch gates. Walk through the full Topup sequence before enabling format 2. Commit `Expose Memory inspection and reversible owner actions`.
+- [ ] Test keyboard-only subset selection, narrow viewport, stale preview, undo, and no action on cancellation. Run `npm --prefix app test -- memory.test.ts` and the batch gates. Walk through the full Harbor sequence before enabling format 2. Commit `Expose Memory inspection and reversible owner actions`.
 
 #### 2.6a · One evidence path and one liveness result
 
@@ -248,7 +248,7 @@ Added 2026-12-26. Fourteen follow-up commits fixed reported quotes one at a time
 
 **Invariants.** Review of 2.6 is against this list.
 
-1. **Clause.** A fact's project comes only from its own clause. A quote covering several clauses gives no project evidence. Each person is judged by the clauses of the quote that name them, so `Gift: I met Lan\nTopup: cards shipped` resolves Lan under Gift even when Topup excludes that alias.
+1. **Clause.** A fact's project comes only from its own clause. A quote covering several clauses gives no project evidence. Each person is judged by the clauses of the quote that name them, so `Meadow: I met Lan\nHarbor: cards shipped` resolves Lan under Meadow even when Harbor excludes that alias.
 2. **Scope.** An exclusion applies only in its own scope. The same alias in another project, and canonical names everywhere, keep working.
 3. **Liveness.** Graph, Registry, Memory, preferences, Changes/Undo, Questions and Ask agree on which assertions are live for the same knowledge and day.
 4. **Excerpts.** An excerpt is current only while its effective fact, after Retract and Replace, still supports the row. Otherwise it is historical.
@@ -279,6 +279,6 @@ Added 2026-12-26. Fourteen follow-up commits fixed reported quotes one at a time
 
 **Result, 2026-12-26** Implemented in `deae3fa` through `c6e4821`. Two review rounds found regressions, fixed in `88ebb25` and `c6e4821`. The final review found no remaining invariant violation. `pith-core` and `pith` tests passed three times in a row (464 passed, 6 ignored). The last-change replay stayed under the 2x limit on every synthetic shape timed: the worst was 168 ms against 105 ms, with 200 links and 40 replacements. The random replay check covers Graph, Memory and last change. Merges, Questions and Ask are covered by the matrix tests only.
 
-**Stop rule** A new finding blocks 2.6 only if it breaks one of the five invariants on a current client. Fix it in the shared code and add a table row, not a one-off test. Anything else goes to the backlog in `TODO.md`. The older-client guard, native Topup walkthrough and format 2 activation stay later gates.
+**Stop rule** A new finding blocks 2.6 only if it breaks one of the five invariants on a current client. Fix it in the shared code and add a table row, not a one-off test. Anything else goes to the backlog in `TODO.md`. The older-client guard, native Harbor walkthrough and format 2 activation stay later gates.
 
 **Rollback** Disable new proposals and writes to the extension. Preserve v2 reading, owner decisions and exclusions. Rebuild local projections using a compatible binary. Never rewrite old events or reinterpret historical due dates automatically.

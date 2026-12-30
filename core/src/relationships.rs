@@ -1643,8 +1643,8 @@ mod tests {
 
     #[test]
     fn parent_cycle() {
-        let edges = [("ui", "voucher"), ("voucher", "topup")];
-        assert!(!can_parent("topup", "ui", &edges));
+        let edges = [("ui", "voucher"), ("voucher", "harbor")];
+        assert!(!can_parent("harbor", "ui", &edges));
         assert!(!can_parent("ui", "ui", &edges));
         assert!(can_parent("sort", "voucher", &edges));
     }

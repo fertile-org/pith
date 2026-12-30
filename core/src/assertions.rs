@@ -368,7 +368,7 @@ mod tests {
 
     #[test]
     fn proposed_edge_wire_contract() {
-        let wire = r#"{"v":2,"id":"a_ui","device":"d_a","batch":"b_a","at":"2026-12-22T10:00:00+07:00","origin":"inference","status":"unconfirmed","project":"project/topup","from":"item/ui","kind":"part_of","to":"item/voucher","valid_from":"2026-12-22","valid_until":null,"sources":[{"note":"n_ui","fact":"f_ui","quote":"Voucher UI"},{"note":"n_update","fact":"f_stop","quote":"voucher feature"}],"depends_on":[],"replaces":[]}"#;
+        let wire = r#"{"v":2,"id":"a_ui","device":"d_a","batch":"b_a","at":"2026-12-22T10:00:00+07:00","origin":"inference","status":"unconfirmed","project":"project/harbor","from":"item/ui","kind":"part_of","to":"item/voucher","valid_from":"2026-12-22","valid_until":null,"sources":[{"note":"n_ui","fact":"f_ui","quote":"Voucher UI"},{"note":"n_update","fact":"f_stop","quote":"voucher feature"}],"depends_on":[],"replaces":[]}"#;
         let assertion: Assertion = serde_json::from_str(wire).unwrap();
         assertion.validate("d_a", &BatchId::new("b_a")).unwrap();
         assert_eq!(
@@ -394,9 +394,9 @@ mod tests {
                    "when":{"from":"2026-12-22","to":"2026-12-23"},"condition":"unblocked","reason":"Voucher UI"}),
             json!({"kind":"alias","subject":"item/ui","value":"Voucher UI"}),
             json!({"kind":"subtype","subject":"item/ui","value":"task"}),
-            json!({"kind":"preference","subject":"project/topup","value":"Task names in English"}),
+            json!({"kind":"preference","subject":"project/harbor","value":"Task names in English"}),
             json!({"kind":"decision","action":"reject","targets":["a_ui"],"predecessor_heads":["a_previous"],
-                   "exclusion":{"project":"project/topup","kind":"part_of","from":"item/ui","to":"item/voucher"}}),
+                   "exclusion":{"project":"project/harbor","kind":"part_of","from":"item/ui","to":"item/voucher"}}),
             json!({"kind":"decision","action":"forget","targets":["a_ui"],"predecessor_heads":[],
                    "exclusion":{"project":null,"belief":{"kind":"alias","subject":"item/ui","value":"Voucher UI"}}}),
             json!({"kind":"decision","action":"reverse","targets":["a_previous"],"predecessor_heads":["a_previous"]}),
@@ -408,7 +408,7 @@ mod tests {
                 "at": "2026-12-22T10:00:00+07:00",
                 "origin": if decision { "owner" } else { "inference" },
                 "status": if decision { "confirmed" } else { "unconfirmed" },
-                "project": "project/topup", "valid_from": null, "valid_until": null,
+                "project": "project/harbor", "valid_from": null, "valid_until": null,
                 "sources": if decision { json!([]) } else { json!([source.clone()]) },
                 "depends_on": [], "replaces": []
             });

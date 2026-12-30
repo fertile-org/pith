@@ -28,7 +28,7 @@ Arrows show Phase 0 → Phase 1. The 30-note probe counts title substrings in fi
 | mixed | 0/2 → 2/2 | 8,119 → 8,297 | 0/2 |
 | cross_language | 0/1 → 0/1 | 8,057 → 8,057 | 0/1 |
 
-Filing prompts grew by up to 178 bytes. Both paths still missed the English query for a Vietnamese title. The `Topup voucher` planner user message stayed at 145 bytes, although selection and request construction took 42 ms at 100k.
+Filing prompts grew by up to 178 bytes. Both paths still missed the English query for a Vietnamese title. The `Harbor voucher` planner user message stayed at 145 bytes, although selection and request construction took 42 ms at 100k.
 
 ## Original scale probe
 
@@ -44,7 +44,7 @@ The table gives median run-level p95s in milliseconds, rank 95 of 100 samples. S
 
 | Workload | 1k | 10k | 100k |
 |---|---:|---:|---:|
-| Topup voucher | 0.029 → 0.028 | 0.030 → 0.028 | 0.053 → 0.054 |
+| Harbor voucher | 0.029 → 0.028 | 0.030 → 0.028 | 0.053 → 0.054 |
 | inventory | 0.422 → 0.437 | 3.714 → 3.803 | 41.191 → 42.921 |
 | báo cáo | 0.464 → 0.476 | 4.039 → 4.092 | 44.298 → 45.772 |
 | chi phí | 0.019 → 0.025 | 0.018 → 0.020 | 0.043 → 0.044 |
@@ -70,7 +70,7 @@ Separate AC-powered profiles gave these medians in milliseconds. At 100k, a sing
 To reproduce, unpack `git archive e0849b6` in a disposable directory. Temporarily expose `state::effective_facts` and `index::source_id` there. Add a `component_profile` test to `memory_baseline.rs`. For each ascending size, use `history(size)`, a fresh KB and separate `Instant` timers.
 
 1. Time `Registry::from_knowledge` and `effective_facts` once each. Drop the fact result and compute full state outside the timers.
-2. Call `extract::gather` with default config and one new note, `Topup voucher UI blocked`, one second after the last. Time only the `if k.filed.len() > RECENT_NOTES` block inside `gather`. Check the returned entities for both Topup voucher UI and Topup voucher sorting.
+2. Call `extract::gather` with default config and one new note, `Harbor voucher UI blocked`, one second after the last. Time only the `if k.filed.len() > RECENT_NOTES` block inside `gather`. Check the returned entities for both Harbor voucher UI and Harbor voucher sorting.
 3. Time one `source_id` call. Rebuild the index outside the timer, then time `index::refresh_locked` and require `Some(0)`.
 4. At 1k only, time the first `views::write_all` call. Markdown rendering and file output together took **77.177 ms**.
 

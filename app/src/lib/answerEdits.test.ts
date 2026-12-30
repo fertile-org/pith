@@ -3,11 +3,11 @@ import { singleFact, previewChange, mergeChanges, withChanges, countChanges } fr
 import { buildAnswerView, answerToCsv } from "./answerView";
 import type { Bundle } from "./commands";
 
-const targets = { f_1: { title: "shipped Topup voucher UI", kind: "shipped",
+const targets = { f_1: { title: "shipped Harbor voucher UI", kind: "shipped",
   fields: ["project", "status", "when"], values: {}, version: "v1" } };
 const bundle: Bundle = { truncated: null, items: [
-  { id: "f_1", kind: "fact", text: "shipped Topup voucher UI", date: null, quote: null,
-    confirmed: true, facts: ["f_1"], fields: { title: "shipped Topup voucher UI", project: null, status: null } },
+  { id: "f_1", kind: "fact", text: "shipped Harbor voucher UI", date: null, quote: null,
+    confirmed: true, facts: ["f_1"], fields: { title: "shipped Harbor voucher UI", project: null, status: null } },
   { id: "row:many", kind: "row", text: "Combined", date: null, quote: null,
     confirmed: true, facts: ["f_1", "f_2"] },
 ] };
@@ -25,7 +25,7 @@ it("shows missing project and status cells for a shipped fact", () => {
 });
 
 it("previews a single supported correction and rejects partial or unrelated edits", () => {
-  const edits = { project: "Topup", status: "done" };
+  const edits = { project: "Harbor", status: "done" };
   const result = { action: "edit" as const, id: "f_1", edits };
   expect(previewChange(result, targets)).toEqual({ id: "f_1", target: targets.f_1, edits });
   expect(previewChange({ action: "ask" }, targets)).toBeNull();
@@ -47,11 +47,11 @@ it("combines pending fields without mutating a saved answer and exports the late
   const original = buildAnswerView({ summary: "", claims: [{ text: "", cites: ["f_1", "row:many"] }] }, bundle);
   const saved = { f_1: { status: "open" } };
   const pending = mergeChanges(saved, { f_1: { status: "done" } }, {
-    f_1: { project: "Topup", when: "2026-12-19" }, f_2: { status: "blocked" },
+    f_1: { project: "Harbor", when: "2026-12-19" }, f_2: { status: "blocked" },
   });
   expect(countChanges(pending)).toBe(4);
   const view = withChanges(original, bundle, pending);
-  expect(view.rows[0].cells).toMatchObject({ project: "Topup", status: "done", date: "2026-12-19" });
+  expect(view.rows[0].cells).toMatchObject({ project: "Harbor", status: "done", date: "2026-12-19" });
   expect(view.rows[1]).toBe(original.rows[1]);
   expect(answerToCsv(view)).toContain("2026-12-19");
   expect(original.rows[0].cells.status).toBeNull();

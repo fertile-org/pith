@@ -28,48 +28,48 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-fn topup_scope() -> Scope {
-    Scope::parse("project/topup", ["2026-12-01", "2026-12-31"]).unwrap()
+fn harbor_scope() -> Scope {
+    Scope::parse("project/harbor", ["2026-12-01", "2026-12-31"]).unwrap()
 }
 
-fn gift_item_scope() -> Scope {
-    Scope::parse("item/gift-voucher-ui", ["2026-12-01", "2026-12-31"]).unwrap()
+fn meadow_item_scope() -> Scope {
+    Scope::parse("item/meadow-voucher-ui", ["2026-12-01", "2026-12-31"]).unwrap()
 }
 
-fn publish_gift_item_and_topup(fixture: &Fixture) {
-    let gift = publish(&fixture.kb, &gift_item_scope()).unwrap();
+fn publish_meadow_item_and_harbor(fixture: &Fixture) {
+    let meadow = publish(&fixture.kb, &meadow_item_scope()).unwrap();
     assert!(
-        gift.sentences.iter().any(|sentence| {
+        meadow.sentences.iter().any(|sentence| {
             sentence.cites.iter().any(|cite| cite == "f_history_002")
                 || sentence.text.to_lowercase().contains("voucher ui")
         }),
-        "{gift:?}"
+        "{meadow:?}"
     );
-    publish(&fixture.kb, &topup_scope()).unwrap();
+    publish(&fixture.kb, &harbor_scope()).unwrap();
     enable(&fixture.kb).unwrap();
 }
 
-fn gift_leaked(text: &str) -> bool {
+fn meadow_leaked(text: &str) -> bool {
     let folded = text.to_lowercase();
-    folded.contains("gift") || folded.contains("gift-voucher-ui") || folded.contains("f_history_002")
+    folded.contains("meadow") || folded.contains("meadow-voucher-ui") || folded.contains("f_history_002")
 }
 
-fn seed_topup() -> Fixture {
-    let case = personal::topup();
+fn seed_harbor() -> Fixture {
+    let case = personal::harbor();
     let fixture = Fixture::seed_with_format(&case, 2);
     let update = common::add(&fixture.kb, &case.text, case.at);
     personal::file_note(
         &fixture.kb,
-        &fixture.dir.path().join("topup-summary"),
+        &fixture.dir.path().join("harbor-summary"),
         &update,
         vec![
             json!({
-                "type": "item", "op": "status", "item": case.parent, "project": "Topup",
-                "to_status": case.status, "quote": "Topup voucher feature is stopped by compliance",
+                "type": "item", "op": "status", "item": case.parent, "project": "Harbor",
+                "to_status": case.status, "quote": "Harbor voucher feature is stopped by compliance",
                 "event": { "role": "observed", "basis": case.basis, "reason": "stopped by compliance" }
             }),
             json!({
-                "type": "item", "op": "status", "item": case.parent, "project": "Topup",
+                "type": "item", "op": "status", "item": case.parent, "project": "Harbor",
                 "to_status": "in_progress",
                 "quote": "we will continue to run it again in 1/1/2027 after unblock",
                 "event": {
@@ -113,10 +113,10 @@ fn planned_assertion(memory: &Memory) -> String {
 }
 
 #[test]
-fn extractive_topup_keeps_roles_separate_and_jan1_is_not_a_completed_restart() {
-    let fixture = seed_topup();
+fn extractive_harbor_keeps_roles_separate_and_jan1_is_not_a_completed_restart() {
+    let fixture = seed_harbor();
     let memory = Memory::load(&fixture.kb).unwrap();
-    let draft = render(&memory, &topup_scope());
+    let draft = render(&memory, &harbor_scope());
     validate(&memory, &draft).unwrap();
 
     let roles: Vec<_> = draft
@@ -154,7 +154,7 @@ fn extractive_topup_keeps_roles_separate_and_jan1_is_not_a_completed_restart() {
             .sentences
             .iter()
             .all(|sentence| sentence.role != Role::Observed
-                || !sentence.text.to_lowercase().contains("gift")),
+                || !sentence.text.to_lowercase().contains("meadow")),
         "{draft:?}"
     );
     for sentence in &draft.sentences {
@@ -172,37 +172,37 @@ fn extractive_topup_keeps_roles_separate_and_jan1_is_not_a_completed_restart() {
 
 #[test]
 fn fabricated_and_summary_cites_are_rejected() {
-    let fixture = seed_topup();
+    let fixture = seed_harbor();
     let memory = Memory::load(&fixture.kb).unwrap();
-    let stop = fact_id(&memory, "Topup voucher feature is stopped by compliance");
+    let stop = fact_id(&memory, "Harbor voucher feature is stopped by compliance");
     let fabricated = Draft {
-        scope: "project/topup".into(),
+        scope: "project/harbor".into(),
         window: ["2026-12-01".into(), "2026-12-31".into()],
         sentences: vec![Sentence {
             role: Role::Observed,
-            text: "Topup voucher feature is blocked.".into(),
+            text: "Harbor voucher feature is blocked.".into(),
             cites: vec!["f_missing".into()],
         }],
     };
     assert_eq!(validate(&memory, &fabricated), Err(Reject::Fabricated));
 
     let summary_cite = Draft {
-        scope: "project/topup".into(),
+        scope: "project/harbor".into(),
         window: ["2026-12-01".into(), "2026-12-31".into()],
         sentences: vec![Sentence {
             role: Role::Observed,
-            text: "Topup voucher feature is blocked.".into(),
+            text: "Harbor voucher feature is blocked.".into(),
             cites: vec!["summary:1".into()],
         }],
     };
     assert_eq!(validate(&memory, &summary_cite), Err(Reject::SummaryCite));
 
     let ok = Draft {
-        scope: "project/topup".into(),
+        scope: "project/harbor".into(),
         window: ["2026-12-01".into(), "2026-12-31".into()],
         sentences: vec![Sentence {
             role: Role::Observed,
-            text: "Topup voucher feature is blocked as of 2026-12-22.".into(),
+            text: "Harbor voucher feature is blocked as of 2026-12-22.".into(),
             cites: vec![stop],
         }],
     };
@@ -211,9 +211,9 @@ fn fabricated_and_summary_cites_are_rejected() {
 
 #[test]
 fn two_summaries_of_one_note_count_once() {
-    let fixture = seed_topup();
+    let fixture = seed_harbor();
     let memory = Memory::load(&fixture.kb).unwrap();
-    let stop = fact_id(&memory, "Topup voucher feature is stopped by compliance");
+    let stop = fact_id(&memory, "Harbor voucher feature is stopped by compliance");
     let note = memory
         .st
         .facts
@@ -233,15 +233,15 @@ fn two_summaries_of_one_note_count_once() {
 
 #[test]
 fn jan1_planned_restart_cannot_be_validated_as_completed() {
-    let fixture = seed_topup();
+    let fixture = seed_harbor();
     let memory = Memory::load(&fixture.kb).unwrap();
     let planned = planned_assertion(&memory);
     let draft = Draft {
-        scope: "project/topup".into(),
+        scope: "project/harbor".into(),
         window: ["2026-12-01".into(), "2026-12-31".into()],
         sentences: vec![Sentence {
             role: Role::Observed,
-            text: "Topup voucher feature completed restart on 2027-01-01.".into(),
+            text: "Harbor voucher feature completed restart on 2027-01-01.".into(),
             cites: vec![planned],
         }],
     };
@@ -250,34 +250,34 @@ fn jan1_planned_restart_cannot_be_validated_as_completed() {
 
 #[test]
 fn wrong_project_date_status_negation_excerpt_and_number_are_rejected() {
-    let fixture = seed_topup();
+    let fixture = seed_harbor();
     let memory = Memory::load(&fixture.kb).unwrap();
-    let stop = fact_id(&memory, "Topup voucher feature is stopped by compliance");
-    let gift = memory
+    let stop = fact_id(&memory, "Harbor voucher feature is stopped by compliance");
+    let meadow = memory
         .st
         .facts
         .values()
-        .find(|fact| fact.quote.contains("Gift") || fact.quote.contains("Voucher UI"))
+        .find(|fact| fact.quote.contains("Meadow") || fact.quote.contains("Voucher UI"))
         .map(|fact| fact.id.to_string());
 
-    if let Some(gift) = gift {
-        let gift_project = memory
+    if let Some(meadow) = meadow {
+        let meadow_project = memory
             .st
             .facts
             .values()
-            .find(|fact| fact.id.as_str() == gift)
+            .find(|fact| fact.id.as_str() == meadow)
             .and_then(|fact| match &fact.body {
                 FactBody::Item { project, .. } => project.as_ref().map(ToString::to_string),
                 _ => None,
             });
-        if gift_project.as_deref() == Some("project/gift") {
+        if meadow_project.as_deref() == Some("project/meadow") {
             let draft = Draft {
-                scope: "project/topup".into(),
+                scope: "project/harbor".into(),
                 window: ["2026-12-01".into(), "2026-12-31".into()],
                 sentences: vec![Sentence {
                     role: Role::Observed,
-                    text: "Gift voucher UI is done.".into(),
-                    cites: vec![gift],
+                    text: "Meadow voucher UI is done.".into(),
+                    cites: vec![meadow],
                 }],
             };
             assert_eq!(validate(&memory, &draft), Err(Reject::WrongProject));
@@ -285,40 +285,40 @@ fn wrong_project_date_status_negation_excerpt_and_number_are_rejected() {
     }
 
     let wrong_date = Draft {
-        scope: "project/topup".into(),
+        scope: "project/harbor".into(),
         window: ["2026-12-01".into(), "2026-12-31".into()],
         sentences: vec![Sentence {
             role: Role::Observed,
-            text: "Topup voucher feature is blocked as of 2026-11-01.".into(),
+            text: "Harbor voucher feature is blocked as of 2026-11-01.".into(),
             cites: vec![stop.clone()],
         }],
     };
     assert_eq!(validate(&memory, &wrong_date), Err(Reject::WrongDate));
 
     let wrong_status = Draft {
-        scope: "project/topup".into(),
+        scope: "project/harbor".into(),
         window: ["2026-12-01".into(), "2026-12-31".into()],
         sentences: vec![Sentence {
             role: Role::Observed,
-            text: "Topup voucher feature is done.".into(),
+            text: "Harbor voucher feature is done.".into(),
             cites: vec![stop.clone()],
         }],
     };
     assert_eq!(validate(&memory, &wrong_status), Err(Reject::WrongStatus));
 
     let negation = Draft {
-        scope: "project/topup".into(),
+        scope: "project/harbor".into(),
         window: ["2026-12-01".into(), "2026-12-31".into()],
         sentences: vec![Sentence {
             role: Role::Observed,
-            text: "Topup voucher feature is unblocked and running.".into(),
+            text: "Harbor voucher feature is unblocked and running.".into(),
             cites: vec![stop.clone()],
         }],
     };
     assert_eq!(validate(&memory, &negation), Err(Reject::Negation));
 
     let excerpt = Draft {
-        scope: "project/topup".into(),
+        scope: "project/harbor".into(),
         window: ["2026-12-01".into(), "2026-12-31".into()],
         sentences: vec![Sentence {
             role: Role::Observed,
@@ -329,11 +329,11 @@ fn wrong_project_date_status_negation_excerpt_and_number_are_rejected() {
     assert_eq!(validate(&memory, &excerpt), Err(Reject::Excerpt));
 
     let number = Draft {
-        scope: "project/topup".into(),
+        scope: "project/harbor".into(),
         window: ["2026-12-01".into(), "2026-12-31".into()],
         sentences: vec![Sentence {
             role: Role::Observed,
-            text: "Topup voucher feature is blocked after 42 retries.".into(),
+            text: "Harbor voucher feature is blocked after 42 retries.".into(),
             cites: vec![stop],
         }],
     };
@@ -344,13 +344,13 @@ fn wrong_project_date_status_negation_excerpt_and_number_are_rejected() {
 fn missing_counterevidence_and_unsupported_generalizations_are_rejected() {
     let (_dir, kb) = common::setup();
     std::fs::write(kb.facts_root().join("FORMAT"), "2\n").unwrap();
-    let first = common::add(&kb, "Topup payment retry is blocked", common::t0());
+    let first = common::add(&kb, "Harbor payment retry is blocked", common::t0());
     let second = common::add(
         &kb,
-        "Topup payment retry is in progress",
+        "Harbor payment retry is in progress",
         common::t0() + common::secs(1),
     );
-    let project = EntityId::new("project/topup");
+    let project = EntityId::new("project/harbor");
     let item = entity_id(EntityKind::Item, "Payment retry");
     let batch = new_batch_id();
     let blocked = new_fact_id();
@@ -374,7 +374,7 @@ fn missing_counterevidence_and_unsupported_generalizations_are_rejected() {
                 },
                 when: None,
                 when_text: None,
-                quote: "Topup payment retry is blocked".into(),
+                quote: "Harbor payment retry is blocked".into(),
                 speaker: None,
                 status: Status::Unconfirmed,
                 doubts: vec![Doubt::Conflict],
@@ -396,7 +396,7 @@ fn missing_counterevidence_and_unsupported_generalizations_are_rejected() {
                 },
                 when: None,
                 when_text: None,
-                quote: "Topup payment retry is in progress".into(),
+                quote: "Harbor payment retry is in progress".into(),
                 speaker: None,
                 status: Status::Unconfirmed,
                 doubts: vec![Doubt::Conflict],
@@ -410,7 +410,7 @@ fn missing_counterevidence_and_unsupported_generalizations_are_rejected() {
                 op: EntityOp::Create {
                     id: project,
                     kind: EntityKind::Project,
-                    name: "Topup".into(),
+                    name: "Harbor".into(),
                 },
                 status: Status::Confirmed,
                 at: common::t0(),
@@ -446,7 +446,7 @@ fn missing_counterevidence_and_unsupported_generalizations_are_rejected() {
 
     let memory = Memory::load(&kb).unwrap();
     let one_side = Draft {
-        scope: "project/topup".into(),
+        scope: "project/harbor".into(),
         window: ["2026-12-01".into(), "2026-12-31".into()],
         sentences: vec![Sentence {
             role: Role::Observed,
@@ -464,11 +464,11 @@ fn missing_counterevidence_and_unsupported_generalizations_are_rejected() {
     );
 
     let generalization = Draft {
-        scope: "project/topup".into(),
+        scope: "project/harbor".into(),
         window: ["2026-12-01".into(), "2026-12-31".into()],
         sentences: vec![Sentence {
             role: Role::Observed,
-            text: "All Topup work is done.".into(),
+            text: "All Harbor work is done.".into(),
             cites: vec![blocked.to_string()],
         }],
     };
@@ -477,7 +477,7 @@ fn missing_counterevidence_and_unsupported_generalizations_are_rejected() {
         Err(Reject::UnsupportedGeneralization)
     );
 
-    let draft = render(&memory, &topup_scope());
+    let draft = render(&memory, &harbor_scope());
     assert!(
         draft
             .sentences
@@ -504,27 +504,27 @@ impl Model for Counting {
 
 #[test]
 fn default_generation_does_not_call_a_provider() {
-    let fixture = seed_topup();
+    let fixture = seed_harbor();
     let memory = Memory::load(&fixture.kb).unwrap();
     let model = Counting {
         calls: AtomicUsize::new(0),
         reply: json!({"sentences": []}),
     };
-    let draft = summarize(&memory, &topup_scope(), Some(&model), Generation::default()).unwrap();
+    let draft = summarize(&memory, &harbor_scope(), Some(&model), Generation::default()).unwrap();
     assert_eq!(model.calls.load(Ordering::SeqCst), 0);
     validate(&memory, &draft).unwrap();
 }
 
 #[test]
 fn generator_may_only_select_approved_ids_and_rust_renders_values() {
-    let fixture = seed_topup();
+    let fixture = seed_harbor();
     let memory = Memory::load(&fixture.kb).unwrap();
-    let stop = fact_id(&memory, "Topup voucher feature is stopped by compliance");
+    let stop = fact_id(&memory, "Harbor voucher feature is stopped by compliance");
     let restart = planned_assertion(&memory);
     let model = Counting {
         calls: AtomicUsize::new(0),
         reply: json!({
-            "scope": "project/topup",
+            "scope": "project/harbor",
             "window": ["2026-12-01", "2026-12-31"],
             "sentences": [
                 {"role": "observed", "cites": [stop]},
@@ -534,7 +534,7 @@ fn generator_may_only_select_approved_ids_and_rust_renders_values() {
     };
     let draft = summarize(
         &memory,
-        &topup_scope(),
+        &harbor_scope(),
         Some(&model),
         Generation { enabled: true },
     )
@@ -561,7 +561,7 @@ fn generator_may_only_select_approved_ids_and_rust_renders_values() {
     };
     assert!(summarize(
         &memory,
-        &topup_scope(),
+        &harbor_scope(),
         Some(&forged),
         Generation { enabled: true }
     )
@@ -570,14 +570,14 @@ fn generator_may_only_select_approved_ids_and_rust_renders_values() {
 
 #[test]
 fn eligible_sources_are_originals_in_scope() {
-    let fixture = seed_topup();
+    let fixture = seed_harbor();
     let memory = Memory::load(&fixture.kb).unwrap();
-    let sources = eligible_sources(&memory, &topup_scope());
+    let sources = eligible_sources(&memory, &harbor_scope());
     assert!(!sources.is_empty());
     assert!(sources.iter().all(|source| !source.notes.is_empty()));
     assert!(sources
         .iter()
-        .all(|source| source.project.as_deref() != Some("project/gift")));
+        .all(|source| source.project.as_deref() != Some("project/meadow")));
     assert!(sources
         .iter()
         .any(|source| source.excerpt.contains("stopped")));
@@ -605,39 +605,39 @@ fn collect_files(root: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
     }
 }
 
-fn published_topup() -> (Fixture, Draft) {
-    let fixture = seed_topup();
-    let draft = publish(&fixture.kb, &topup_scope()).unwrap();
+fn published_harbor() -> (Fixture, Draft) {
+    let fixture = seed_harbor();
+    let draft = publish(&fixture.kb, &harbor_scope()).unwrap();
     validate(&Memory::load(&fixture.kb).unwrap(), &draft).unwrap();
-    assert!(read(&fixture.kb, &topup_scope()).unwrap().is_some());
+    assert!(read(&fixture.kb, &harbor_scope()).unwrap().is_some());
     (fixture, draft)
 }
 
 #[test]
-fn published_topup_summary_stays_isolated_from_gift() {
-    let (fixture, draft) = published_topup();
+fn published_harbor_summary_stays_isolated_from_meadow() {
+    let (fixture, draft) = published_harbor();
     assert!(draft
         .sentences
         .iter()
-        .all(|sentence| !sentence.text.to_lowercase().contains("gift")));
-    let gift = Scope::parse("project/gift", ["2026-12-01", "2026-12-31"]).unwrap();
-    let gift_draft = publish(&fixture.kb, &gift).unwrap();
-    assert!(gift_draft
+        .all(|sentence| !sentence.text.to_lowercase().contains("meadow")));
+    let meadow = Scope::parse("project/meadow", ["2026-12-01", "2026-12-31"]).unwrap();
+    let meadow_draft = publish(&fixture.kb, &meadow).unwrap();
+    assert!(meadow_draft
         .sentences
         .iter()
-        .all(|sentence| !sentence.text.to_lowercase().contains("topup voucher feature")));
-    let topup = read(&fixture.kb, &topup_scope()).unwrap().unwrap();
-    assert!(topup
+        .all(|sentence| !sentence.text.to_lowercase().contains("harbor voucher feature")));
+    let harbor = read(&fixture.kb, &harbor_scope()).unwrap().unwrap();
+    assert!(harbor
         .sentences
         .iter()
-        .all(|sentence| !sentence.text.to_lowercase().contains("gift")));
+        .all(|sentence| !sentence.text.to_lowercase().contains("meadow")));
 }
 
 #[test]
 fn retraction_hides_the_summary_immediately_on_read() {
-    let (fixture, _) = published_topup();
+    let (fixture, _) = published_harbor();
     let memory = Memory::load(&fixture.kb).unwrap();
-    let stop = fact_id(&memory, "Topup voucher feature is stopped by compliance");
+    let stop = fact_id(&memory, "Harbor voucher feature is stopped by compliance");
     questions::retract(
         &fixture.kb,
         &FactId::new(stop),
@@ -645,14 +645,14 @@ fn retraction_hides_the_summary_immediately_on_read() {
     )
     .unwrap();
     assert!(
-        read(&fixture.kb, &topup_scope()).unwrap().is_none(),
+        read(&fixture.kb, &harbor_scope()).unwrap().is_none(),
         "retracted support must hide the summary before any job runs"
     );
 }
 
 #[test]
 fn changed_alias_invalidates_the_summary() {
-    let (fixture, _) = published_topup();
+    let (fixture, _) = published_harbor();
     let batch = new_batch_id();
     store::append_batch(
         &fixture.kb,
@@ -661,7 +661,7 @@ fn changed_alias_invalidates_the_summary() {
         &[EntityRecord {
             batch: batch.clone(),
             op: EntityOp::Alias {
-                id: EntityId::new("project/topup"),
+                id: EntityId::new("project/harbor"),
                 alias: "Reload".into(),
             },
             status: Status::Confirmed,
@@ -672,14 +672,14 @@ fn changed_alias_invalidates_the_summary() {
     )
     .unwrap();
     assert!(
-        read(&fixture.kb, &topup_scope()).unwrap().is_none(),
+        read(&fixture.kb, &harbor_scope()).unwrap().is_none(),
         "a changed alias must hide the stored summary"
     );
 }
 
 #[test]
 fn new_contradiction_invalidates_without_a_prior_dependency_edge() {
-    let (fixture, draft) = published_topup();
+    let (fixture, draft) = published_harbor();
     let cited: Vec<_> = draft
         .sentences
         .iter()
@@ -687,52 +687,52 @@ fn new_contradiction_invalidates_without_a_prior_dependency_edge() {
         .collect();
     let note = common::add(
         &fixture.kb,
-        "Topup voucher feature is in progress",
+        "Harbor voucher feature is in progress",
         common::t0() + common::secs(50),
     );
     personal::file_note(
         &fixture.kb,
-        &fixture.dir.path().join("topup-contradiction"),
+        &fixture.dir.path().join("harbor-contradiction"),
         &note,
         vec![json!({
-            "type": "item", "op": "status", "item": "Topup voucher feature", "project": "Topup",
-            "to_status": "in_progress", "quote": "Topup voucher feature is in progress"
+            "type": "item", "op": "status", "item": "Harbor voucher feature", "project": "Harbor",
+            "to_status": "in_progress", "quote": "Harbor voucher feature is in progress"
         })],
     );
     let memory = Memory::load(&fixture.kb).unwrap();
-    let contrary = fact_id(&memory, "Topup voucher feature is in progress");
+    let contrary = fact_id(&memory, "Harbor voucher feature is in progress");
     assert!(
         !cited.iter().any(|id| id == &contrary),
         "the new contrary fact was not a prior dependency"
     );
     assert!(
-        read(&fixture.kb, &topup_scope()).unwrap().is_none(),
+        read(&fixture.kb, &harbor_scope()).unwrap().is_none(),
         "newly arrived contrary evidence must hide the summary"
     );
 }
 
 #[test]
 fn undo_invalidates_or_restores_according_to_current_evidence() {
-    let (fixture, original) = published_topup();
+    let (fixture, original) = published_harbor();
     let memory = Memory::load(&fixture.kb).unwrap();
-    let stop = fact_id(&memory, "Topup voucher feature is stopped by compliance");
+    let stop = fact_id(&memory, "Harbor voucher feature is stopped by compliance");
     let batch = questions::retract(
         &fixture.kb,
         &FactId::new(stop.clone()),
         common::t0() + common::secs(60),
     )
     .unwrap();
-    assert!(read(&fixture.kb, &topup_scope()).unwrap().is_none());
+    assert!(read(&fixture.kb, &harbor_scope()).unwrap().is_none());
     questions::undo_batch(&fixture.kb, &batch, common::t0() + common::secs(61)).unwrap();
     let after = Memory::load(&fixture.kb).unwrap();
     assert!(after.st.facts.contains_key(&FactId::new(stop)));
-    match read(&fixture.kb, &topup_scope()).unwrap() {
+    match read(&fixture.kb, &harbor_scope()).unwrap() {
         Some(draft) => {
             validate(&after, &draft).unwrap();
             assert_eq!(draft.scope, original.scope);
         }
         None => {
-            let restored = republish(&fixture.kb, &topup_scope()).unwrap();
+            let restored = republish(&fixture.kb, &harbor_scope()).unwrap();
             assert!(restored.is_some(), "undo restored evidence must republish");
             validate(&after, restored.as_ref().unwrap()).unwrap();
         }
@@ -741,38 +741,38 @@ fn undo_invalidates_or_restores_according_to_current_evidence() {
 
 #[test]
 fn late_sync_and_duplicate_winning_note_invalidate() {
-    let (fixture, _) = published_topup();
+    let (fixture, _) = published_harbor();
     let remote = Kb {
         root: fixture.kb.root.clone(),
         device: "d_other".into(),
     };
     let late = common::add(
         &remote,
-        "Topup voucher feature remains blocked after review",
+        "Harbor voucher feature remains blocked after review",
         common::t0() + common::secs(70),
     );
     personal::file_note(
         &remote,
-        &fixture.dir.path().join("topup-late-sync"),
+        &fixture.dir.path().join("harbor-late-sync"),
         &late,
         vec![json!({
-            "type": "item", "op": "status", "item": "Topup voucher feature", "project": "Topup",
-            "to_status": "blocked", "quote": "Topup voucher feature remains blocked after review"
+            "type": "item", "op": "status", "item": "Harbor voucher feature", "project": "Harbor",
+            "to_status": "blocked", "quote": "Harbor voucher feature remains blocked after review"
         })],
     );
     jobs::after_sync(&fixture.kb).unwrap();
     assert!(
-        read(&fixture.kb, &topup_scope()).unwrap().is_none(),
+        read(&fixture.kb, &harbor_scope()).unwrap().is_none(),
         "late synced evidence must hide the summary"
     );
 
-    let (fixture, _) = published_topup();
+    let (fixture, _) = published_harbor();
     let memory = Memory::load(&fixture.kb).unwrap();
     let stop = memory
         .st
         .facts
         .values()
-        .find(|fact| fact.quote == "Topup voucher feature is stopped by compliance")
+        .find(|fact| fact.quote == "Harbor voucher feature is stopped by compliance")
         .unwrap()
         .clone();
     let remote = Kb {
@@ -787,7 +787,7 @@ fn late_sync_and_duplicate_winning_note_invalidate() {
         body: stop.body.clone(),
         when: stop.when.clone(),
         when_text: stop.when_text.clone(),
-        quote: "Topup voucher feature is stopped by compliance".into(),
+        quote: "Harbor voucher feature is stopped by compliance".into(),
         speaker: stop.speaker.clone(),
         status: Status::Confirmed,
         doubts: vec![],
@@ -810,27 +810,27 @@ fn late_sync_and_duplicate_winning_note_invalidate() {
     .unwrap();
     jobs::after_sync(&fixture.kb).unwrap();
     assert!(
-        read(&fixture.kb, &topup_scope()).unwrap().is_none(),
+        read(&fixture.kb, &harbor_scope()).unwrap().is_none(),
         "a duplicate winning note must hide the previous summary"
     );
 }
 
 #[test]
 fn interrupted_publish_does_not_leave_a_readable_stale_payload() {
-    let (fixture, _) = published_topup();
+    let (fixture, _) = published_harbor();
     let path = fixture.kb.pith_dir().join("summaries.sqlite");
     let db = rusqlite::Connection::open(&path).unwrap();
     db.execute("DELETE FROM support", []).unwrap();
     drop(db);
     assert!(
-        read(&fixture.kb, &topup_scope()).unwrap().is_none(),
+        read(&fixture.kb, &harbor_scope()).unwrap().is_none(),
         "a payload without dependencies must stay hidden"
     );
 
-    let (fixture, _) = published_topup();
+    let (fixture, _) = published_harbor();
     let memory = Memory::load(&fixture.kb).unwrap();
-    let saved = current_scope_revision(&memory, &topup_scope(), Generation::default());
-    let stop = fact_id(&memory, "Topup voucher feature is stopped by compliance");
+    let saved = current_scope_revision(&memory, &harbor_scope(), Generation::default());
+    let stop = fact_id(&memory, "Harbor voucher feature is stopped by compliance");
     questions::retract(
         &fixture.kb,
         &FactId::new(stop),
@@ -839,7 +839,7 @@ fn interrupted_publish_does_not_leave_a_readable_stale_payload() {
     .unwrap();
     let job = Job {
         kind: KIND_SUMMARY.into(),
-        object_id: summary_id(&topup_scope()),
+        object_id: summary_id(&harbor_scope()),
         revision: saved,
         generation: Jobs::open(&fixture.kb)
             .unwrap()
@@ -851,15 +851,15 @@ fn interrupted_publish_does_not_leave_a_readable_stale_payload() {
         next_run: 0,
     };
     assert!(!publish_job(&fixture.kb, &job).unwrap());
-    assert!(read(&fixture.kb, &topup_scope()).unwrap().is_none());
+    assert!(read(&fixture.kb, &harbor_scope()).unwrap().is_none());
 }
 
 #[test]
 fn stale_vector_and_semantic_return_are_hidden() {
-    let (fixture, _) = published_topup();
-    let id = summary_id(&topup_scope());
+    let (fixture, _) = published_harbor();
+    let id = summary_id(&harbor_scope());
     let memory = Memory::load(&fixture.kb).unwrap();
-    let revision = current_scope_revision(&memory, &topup_scope(), Generation::default());
+    let revision = current_scope_revision(&memory, &harbor_scope(), Generation::default());
     assert!(semantic_visible(&fixture.kb, &id, &revision).unwrap());
     assert!(semantic_hits(&fixture.kb).unwrap().contains(&id));
     assert!(pith_core::semantic::vectors::keep_summary_hit(
@@ -868,7 +868,7 @@ fn stale_vector_and_semantic_return_are_hidden() {
         &revision
     ));
 
-    let stop = fact_id(&memory, "Topup voucher feature is stopped by compliance");
+    let stop = fact_id(&memory, "Harbor voucher feature is stopped by compliance");
     questions::retract(
         &fixture.kb,
         &FactId::new(stop),
@@ -884,8 +884,8 @@ fn stale_vector_and_semantic_return_are_hidden() {
     ));
     let hits = pith_core::semantic::nearest_checked(
         &fixture.kb,
-        "Topup voucher feature is blocked",
-        Some("project/topup"),
+        "Harbor voucher feature is blocked",
+        Some("project/harbor"),
         8,
         None,
     )
@@ -897,7 +897,7 @@ fn stale_vector_and_semantic_return_are_hidden() {
 
 #[test]
 fn rebuild_of_summaries_sqlite_leaves_source_checksums_unchanged() {
-    let (fixture, _) = published_topup();
+    let (fixture, _) = published_harbor();
     let before = source_checksums(&fixture.kb);
     rebuild(&fixture.kb).unwrap();
     assert!(fixture.kb.pith_dir().join("summaries.sqlite").exists());
@@ -911,13 +911,13 @@ fn rebuild_of_summaries_sqlite_leaves_source_checksums_unchanged() {
 fn surviving_independent_support_is_reevaluated_before_republish() {
     let (_dir, kb) = common::setup();
     std::fs::write(kb.facts_root().join("FORMAT"), "2\n").unwrap();
-    let first = common::add(&kb, "Topup payment retry is blocked", common::t0());
+    let first = common::add(&kb, "Harbor payment retry is blocked", common::t0());
     let second = common::add(
         &kb,
-        "Topup payment retry remains blocked",
+        "Harbor payment retry remains blocked",
         common::t0() + common::secs(1),
     );
-    let project = EntityId::new("project/topup");
+    let project = EntityId::new("project/harbor");
     let item = entity_id(EntityKind::Item, "Payment retry");
     let batch = new_batch_id();
     let blocked = new_fact_id();
@@ -941,7 +941,7 @@ fn surviving_independent_support_is_reevaluated_before_republish() {
                 },
                 when: None,
                 when_text: None,
-                quote: "Topup payment retry is blocked".into(),
+                quote: "Harbor payment retry is blocked".into(),
                 speaker: None,
                 status: Status::Confirmed,
                 doubts: vec![],
@@ -963,7 +963,7 @@ fn surviving_independent_support_is_reevaluated_before_republish() {
                 },
                 when: None,
                 when_text: None,
-                quote: "Topup payment retry remains blocked".into(),
+                quote: "Harbor payment retry remains blocked".into(),
                 speaker: None,
                 status: Status::Confirmed,
                 doubts: vec![],
@@ -977,7 +977,7 @@ fn surviving_independent_support_is_reevaluated_before_republish() {
                 op: EntityOp::Create {
                     id: project,
                     kind: EntityKind::Project,
-                    name: "Topup".into(),
+                    name: "Harbor".into(),
                 },
                 status: Status::Confirmed,
                 at: common::t0(),
@@ -1011,15 +1011,15 @@ fn surviving_independent_support_is_reevaluated_before_republish() {
     )
     .unwrap();
 
-    let draft = publish(&kb, &topup_scope()).unwrap();
+    let draft = publish(&kb, &harbor_scope()).unwrap();
     assert!(draft
         .sentences
         .iter()
         .any(|sentence| sentence.cites.iter().any(|id| id == blocked.as_str())
             || sentence.cites.iter().any(|id| id == again.as_str())));
     questions::retract(&kb, &blocked, common::t0() + common::secs(2)).unwrap();
-    assert!(read(&kb, &topup_scope()).unwrap().is_none());
-    let republished = republish(&kb, &topup_scope()).unwrap().unwrap();
+    assert!(read(&kb, &harbor_scope()).unwrap().is_none());
+    let republished = republish(&kb, &harbor_scope()).unwrap().unwrap();
     assert!(republished
         .sentences
         .iter()
@@ -1037,10 +1037,10 @@ fn idle_priorities(kb: &Kb) {
     let _ = jobs.mark_kind_done(pith_core::jobs::KIND_STATE);
 }
 
-fn topup_search(project: Option<&str>) -> SearchRequest {
+fn harbor_search(project: Option<&str>) -> SearchRequest {
     SearchRequest {
         intent: Intent::Discovery,
-        text: "Topup voucher feature blocked".into(),
+        text: "Harbor voucher feature blocked".into(),
         anchors: vec![],
         allowed_ids: None,
         project: project.map(str::to_string),
@@ -1064,7 +1064,7 @@ impl Model for FailingModel {
 
 #[test]
 fn work_yields_while_filing_or_state_jobs_are_pending() {
-    let (fixture, _) = published_topup();
+    let (fixture, _) = published_harbor();
     enable(&fixture.kb).unwrap();
     idle_priorities(&fixture.kb);
     let jobs = Jobs::open(&fixture.kb).unwrap();
@@ -1078,7 +1078,7 @@ fn work_yields_while_filing_or_state_jobs_are_pending() {
     .unwrap();
     jobs.enqueue(
         KIND_SUMMARY,
-        &summary_id(&topup_scope()),
+        &summary_id(&harbor_scope()),
         "r-summary",
         "local",
         jobs::now_secs(),
@@ -1099,7 +1099,7 @@ fn work_yields_while_filing_or_state_jobs_are_pending() {
 
 #[test]
 fn maintenance_processes_one_scope_at_a_time() {
-    let fixture = seed_topup();
+    let fixture = seed_harbor();
     enable(&fixture.kb).unwrap();
     idle_priorities(&fixture.kb);
     let ran = maintain_at(&fixture.kb, jobs::now_secs(), None).unwrap();
@@ -1108,16 +1108,16 @@ fn maintenance_processes_one_scope_at_a_time() {
 
 #[test]
 fn fake_clock_recovers_a_deferred_summary_job() {
-    let fixture = seed_topup();
+    let fixture = seed_harbor();
     enable(&fixture.kb).unwrap();
     idle_priorities(&fixture.kb);
     let memory = Memory::load(&fixture.kb).unwrap();
-    let revision = current_scope_revision(&memory, &topup_scope(), Generation::default());
+    let revision = current_scope_revision(&memory, &harbor_scope(), Generation::default());
     let jobs = Jobs::open(&fixture.kb).unwrap();
     let generation = jobs.active_generation().unwrap();
     jobs.enqueue(
         KIND_SUMMARY,
-        &summary_id(&topup_scope()),
+        &summary_id(&harbor_scope()),
         &revision,
         &generation,
         100,
@@ -1131,12 +1131,12 @@ fn fake_clock_recovers_a_deferred_summary_job() {
     let later = 100 + pith_core::jobs::backoff_secs(job.attempts);
     idle_priorities(&fixture.kb);
     assert!(drain_at(&fixture.kb, 1, later, None).unwrap() <= 1);
-    assert!(read(&fixture.kb, &topup_scope()).unwrap().is_some());
+    assert!(read(&fixture.kb, &harbor_scope()).unwrap().is_some());
 }
 
 #[test]
 fn full_disk_does_not_corrupt_sources() {
-    let (fixture, _) = published_topup();
+    let (fixture, _) = published_harbor();
     let before = source_checksums(&fixture.kb);
     enable(&fixture.kb).unwrap();
     idle_priorities(&fixture.kb);
@@ -1154,15 +1154,15 @@ fn full_disk_does_not_corrupt_sources() {
 
 #[test]
 fn unavailable_model_falls_back_to_extractive_summaries() {
-    let fixture = seed_topup();
+    let fixture = seed_harbor();
     enable(&fixture.kb).unwrap();
     set_generation(&fixture.kb, true).unwrap();
     idle_priorities(&fixture.kb);
     let _ = maintain_at(&fixture.kb, jobs::now_secs(), Some(&FailingModel)).unwrap();
     let memory = Memory::load(&fixture.kb).unwrap();
-    let draft = read(&fixture.kb, &topup_scope())
+    let draft = read(&fixture.kb, &harbor_scope())
         .unwrap()
-        .unwrap_or_else(|| render(&memory, &topup_scope()));
+        .unwrap_or_else(|| render(&memory, &harbor_scope()));
     validate(&memory, &draft).unwrap();
     assert!(draft
         .sentences
@@ -1172,19 +1172,19 @@ fn unavailable_model_falls_back_to_extractive_summaries() {
 
 #[test]
 fn ask_reserves_at_most_one_thousand_of_six_thousand_and_keeps_original_evidence() {
-    let (fixture, draft) = published_topup();
+    let (fixture, draft) = published_harbor();
     enable(&fixture.kb).unwrap();
     let memory = Memory::load(&fixture.kb).unwrap();
     let idx = Index::open(&fixture.kb).unwrap();
     let plan = QueryPlan {
         mode: Mode::Current,
-        entities: vec!["Topup".into()],
+        entities: vec!["Harbor".into()],
         types: vec![],
         from: None,
         to: None,
         known_at: None,
         effective_on: None,
-        terms: vec!["Topup".into(), "voucher".into()],
+        terms: vec!["Harbor".into(), "voucher".into()],
     };
     let bundle = memory
         .retrieve_on(&fixture.kb, &idx, &plan, SHARED_TOKENS)
@@ -1231,7 +1231,7 @@ fn ask_reserves_at_most_one_thousand_of_six_thousand_and_keeps_original_evidence
 
 #[test]
 fn summary_sentences_that_displace_their_support_are_omitted() {
-    let (fixture, draft) = published_topup();
+    let (fixture, draft) = published_harbor();
     enable(&fixture.kb).unwrap();
     let memory = Memory::load(&fixture.kb).unwrap();
     let support = draft.sentences[0].cites[0].clone();
@@ -1255,7 +1255,7 @@ fn summary_sentences_that_displace_their_support_are_omitted() {
         items: vec![item],
         truncated: None,
     };
-    let attached = attach_ask_bundle(&fixture.kb, &memory, bundle.clone(), 8, Some("project/topup"));
+    let attached = attach_ask_bundle(&fixture.kb, &memory, bundle.clone(), 8, Some("project/harbor"));
     assert!(
         attached.items.iter().all(|row| row.kind != "summary"),
         "{attached:?}"
@@ -1265,19 +1265,19 @@ fn summary_sentences_that_displace_their_support_are_omitted() {
 
 #[test]
 fn ask_answers_cite_original_evidence_never_summary_ids() {
-    let (fixture, _) = published_topup();
+    let (fixture, _) = published_harbor();
     enable(&fixture.kb).unwrap();
     let memory = Memory::load(&fixture.kb).unwrap();
     let idx = Index::open(&fixture.kb).unwrap();
     let plan = QueryPlan {
         mode: Mode::Current,
-        entities: vec!["Topup".into()],
+        entities: vec!["Harbor".into()],
         types: vec![],
         from: None,
         to: None,
         known_at: None,
         effective_on: None,
-        terms: vec!["Topup".into()],
+        terms: vec!["Harbor".into()],
     };
     let bundle = memory
         .retrieve_on(&fixture.kb, &idx, &plan, SHARED_TOKENS)
@@ -1294,13 +1294,13 @@ fn ask_answers_cite_original_evidence_never_summary_ids() {
         .iter()
         .find(|item| item.kind == "summary")
         .map(|item| item.id.clone())
-        .unwrap_or_else(|| summary_id(&topup_scope()));
+        .unwrap_or_else(|| summary_id(&harbor_scope()));
     let bad = ask::verify(
         Answer {
-            summary: "Topup is blocked.".into(),
+            summary: "Harbor is blocked.".into(),
             summary_flag: None,
             claims: vec![Claim {
-                text: "Topup is blocked.".into(),
+                text: "Harbor is blocked.".into(),
                 cites: vec![summary],
                 flag: None,
             }],
@@ -1312,10 +1312,10 @@ fn ask_answers_cite_original_evidence_never_summary_ids() {
     assert_eq!(bad.claims[0].flag, Some(Flag::Unsupported));
     let good = ask::verify(
         Answer {
-            summary: "Topup is blocked.".into(),
+            summary: "Harbor is blocked.".into(),
             summary_flag: None,
             claims: vec![Claim {
-                text: "Topup is blocked.".into(),
+                text: "Harbor is blocked.".into(),
                 cites: vec![original],
                 flag: None,
             }],
@@ -1324,36 +1324,36 @@ fn ask_answers_cite_original_evidence_never_summary_ids() {
         },
         &bundle,
     );
-    assert_ne!(good.claims[0].cites[0], summary_id(&topup_scope()));
+    assert_ne!(good.claims[0].cites[0], summary_id(&harbor_scope()));
     assert!(!pith_core::summaries::is_summary_id(&good.claims[0].cites[0]));
 }
 
 #[test]
-fn topup_discovery_hints_omit_gift() {
-    let fixture = seed_topup();
-    let gift = Scope::parse("project/gift", ["2026-12-01", "2026-12-31"]).unwrap();
-    publish(&fixture.kb, &topup_scope()).unwrap();
-    publish(&fixture.kb, &gift).unwrap();
+fn harbor_discovery_hints_omit_meadow() {
+    let fixture = seed_harbor();
+    let meadow = Scope::parse("project/meadow", ["2026-12-01", "2026-12-31"]).unwrap();
+    publish(&fixture.kb, &harbor_scope()).unwrap();
+    publish(&fixture.kb, &meadow).unwrap();
     enable(&fixture.kb).unwrap();
-    let hints = current_hints(&fixture.kb, Some("project/topup")).unwrap();
+    let hints = current_hints(&fixture.kb, Some("project/harbor")).unwrap();
     assert!(
-        hints.iter().all(|hint| hint.scope != "project/gift"
-            && !hint.text.to_lowercase().contains("gift")),
+        hints.iter().all(|hint| hint.scope != "project/meadow"
+            && !hint.text.to_lowercase().contains("meadow")),
         "{hints:?}"
     );
     let memory = Memory::load(&fixture.kb).unwrap();
     let page = memory
-        .search(&fixture.kb, topup_search(Some("project/topup")))
+        .search(&fixture.kb, harbor_search(Some("project/harbor")))
         .unwrap();
     assert!(
         page.rows.iter().all(|row| {
-            !row.excerpt.to_lowercase().contains("gift")
+            !row.excerpt.to_lowercase().contains("meadow")
                 && row.source_ids.iter().all(|id| {
                     memory
                         .notes
                         .iter()
                         .find(|note| note.id.as_str() == id)
-                        .map(|note| !note.text.to_lowercase().contains("gift cards"))
+                        .map(|note| !note.text.to_lowercase().contains("meadow cards"))
                         .unwrap_or(true)
                 })
         }),
@@ -1363,21 +1363,21 @@ fn topup_discovery_hints_omit_gift() {
 
 #[test]
 fn disabling_summaries_restores_evidence_only_ask_and_search() {
-    let (fixture, _) = published_topup();
+    let (fixture, _) = published_harbor();
     let memory = Memory::load(&fixture.kb).unwrap();
     let before = memory
-        .search(&fixture.kb, topup_search(Some("project/topup")))
+        .search(&fixture.kb, harbor_search(Some("project/harbor")))
         .unwrap();
     let idx = Index::open(&fixture.kb).unwrap();
     let plan = QueryPlan {
         mode: Mode::Current,
-        entities: vec!["Topup".into()],
+        entities: vec!["Harbor".into()],
         types: vec![],
         from: None,
         to: None,
         known_at: None,
         effective_on: None,
-        terms: vec!["Topup".into()],
+        terms: vec!["Harbor".into()],
     };
     let before_bundle = memory
         .retrieve_on(&fixture.kb, &idx, &plan, SHARED_TOKENS)
@@ -1385,7 +1385,7 @@ fn disabling_summaries_restores_evidence_only_ask_and_search() {
     enable(&fixture.kb).unwrap();
     disable(&fixture.kb).unwrap();
     let after = memory
-        .search(&fixture.kb, topup_search(Some("project/topup")))
+        .search(&fixture.kb, harbor_search(Some("project/harbor")))
         .unwrap();
     let after_bundle = memory
         .retrieve_on(&fixture.kb, &idx, &plan, SHARED_TOKENS)
@@ -1411,30 +1411,30 @@ fn disabling_summaries_restores_evidence_only_ask_and_search() {
 
 #[test]
 fn clear_local_cache_leaves_sources_intact() {
-    let (fixture, _) = published_topup();
+    let (fixture, _) = published_harbor();
     let before = source_checksums(&fixture.kb);
     enable(&fixture.kb).unwrap();
     clear_local_cache(&fixture.kb).unwrap();
     assert_eq!(source_checksums(&fixture.kb), before);
-    assert!(read(&fixture.kb, &topup_scope()).unwrap().is_none());
+    assert!(read(&fixture.kb, &harbor_scope()).unwrap().is_none());
     rebuild(&fixture.kb).unwrap();
     assert_eq!(source_checksums(&fixture.kb), before);
 }
 
 #[test]
 fn kb_close_cancels_summary_work() {
-    let fixture = seed_topup();
+    let fixture = seed_harbor();
     enable(&fixture.kb).unwrap();
     idle_priorities(&fixture.kb);
     jobs::close(&fixture.kb).unwrap();
     assert_eq!(drain(&fixture.kb, 4).unwrap(), 0);
     assert_eq!(maintain_at(&fixture.kb, jobs::now_secs(), None).unwrap(), 0);
-    assert!(inspect(&fixture.kb).unwrap().is_empty() || read(&fixture.kb, &topup_scope()).unwrap().is_none());
+    assert!(inspect(&fixture.kb).unwrap().is_empty() || read(&fixture.kb, &harbor_scope()).unwrap().is_none());
 }
 
 #[test]
 fn inspect_shows_updated_time_uncertainty_and_source_links() {
-    let (fixture, _) = published_topup();
+    let (fixture, _) = published_harbor();
     enable(&fixture.kb).unwrap();
     let views = inspect(&fixture.kb).unwrap();
     assert!(!views.is_empty(), "{views:?}");
@@ -1447,18 +1447,18 @@ fn inspect_shows_updated_time_uncertainty_and_source_links() {
 }
 
 #[test]
-fn ask_current_topup_omits_gift_entity_summary_and_originals() {
-    let fixture = seed_topup();
-    publish_gift_item_and_topup(&fixture);
+fn ask_current_harbor_omits_meadow_entity_summary_and_originals() {
+    let fixture = seed_harbor();
+    publish_meadow_item_and_harbor(&fixture);
     let memory = Memory::load(&fixture.kb).unwrap();
-    let gift_fact = fact_id(&memory, "Gift: Voucher UI (done)");
-    assert_eq!(gift_fact, "f_history_002");
-    let hints = current_hints(&fixture.kb, Some("project/topup")).unwrap();
+    let meadow_fact = fact_id(&memory, "Meadow: Voucher UI (done)");
+    assert_eq!(meadow_fact, "f_history_002");
+    let hints = current_hints(&fixture.kb, Some("project/harbor")).unwrap();
     assert!(
         hints.iter().all(|hint| {
-            hint.scope != "item/gift-voucher-ui"
-                && hint.project.as_deref() != Some("project/gift")
-                && !gift_leaked(&hint.text)
+            hint.scope != "item/meadow-voucher-ui"
+                && hint.project.as_deref() != Some("project/meadow")
+                && !meadow_leaked(&hint.text)
                 && hint.cites.iter().all(|cite| cite != "f_history_002")
         }),
         "{hints:?}"
@@ -1466,13 +1466,13 @@ fn ask_current_topup_omits_gift_entity_summary_and_originals() {
     let idx = Index::open(&fixture.kb).unwrap();
     let plan = QueryPlan {
         mode: Mode::Current,
-        entities: vec!["Topup".into()],
+        entities: vec!["Harbor".into()],
         types: vec![],
         from: None,
         to: None,
         known_at: None,
         effective_on: None,
-        terms: vec!["Topup".into(), "voucher".into()],
+        terms: vec!["Harbor".into(), "voucher".into()],
     };
     let bundle = memory
         .retrieve_on(&fixture.kb, &idx, &plan, SHARED_TOKENS)
@@ -1480,19 +1480,19 @@ fn ask_current_topup_omits_gift_entity_summary_and_originals() {
     assert!(
         bundle.items.iter().all(|item| {
             item.id != "f_history_002"
-                && !item.id.contains("gift-voucher-ui")
-                && item.quote.as_deref() != Some("Gift: Voucher UI (done)")
-                && !gift_leaked(&item.text)
-                && !gift_leaked(&item.id)
+                && !item.id.contains("meadow-voucher-ui")
+                && item.quote.as_deref() != Some("Meadow: Voucher UI (done)")
+                && !meadow_leaked(&item.text)
+                && !meadow_leaked(&item.id)
         }),
         "{bundle:?}"
     );
 }
 
 #[test]
-fn topup_scoped_search_omits_gift_entity_summary() {
-    let fixture = seed_topup();
-    publish_gift_item_and_topup(&fixture);
+fn harbor_scoped_search_omits_meadow_entity_summary() {
+    let fixture = seed_harbor();
+    publish_meadow_item_and_harbor(&fixture);
     let memory = Memory::load(&fixture.kb).unwrap();
     let page = memory
         .search(
@@ -1502,7 +1502,7 @@ fn topup_scoped_search_omits_gift_entity_summary() {
                 text: "voucher".into(),
                 anchors: vec![],
                 allowed_ids: None,
-                project: Some("project/topup".into()),
+                project: Some("project/harbor".into()),
                 effective_on: None,
                 known_at: None,
                 limit: 32,
@@ -1512,24 +1512,24 @@ fn topup_scoped_search_omits_gift_entity_summary() {
         .unwrap();
     assert!(
         page.rows.iter().all(|row| {
-            row.id != "summary:item/gift-voucher-ui:2026-12-01:2026-12-31:0"
-                && !row.id.contains("gift-voucher-ui")
-                && !gift_leaked(&row.excerpt)
+            row.id != "summary:item/meadow-voucher-ui:2026-12-01:2026-12-31:0"
+                && !row.id.contains("meadow-voucher-ui")
+                && !meadow_leaked(&row.excerpt)
         }),
         "{page:?}"
     );
 }
 
 #[test]
-fn topup_investigation_search_omits_gift_entity_summary() {
-    let fixture = seed_topup();
-    publish_gift_item_and_topup(&fixture);
+fn harbor_investigation_search_omits_meadow_entity_summary() {
+    let fixture = seed_harbor();
+    publish_meadow_item_and_harbor(&fixture);
     let memory = Memory::load(&fixture.kb).unwrap();
     let idx = Index::checked(&fixture.kb, &memory.k, &memory.notes).unwrap();
     let mut session = Session::new(
         fixture.kb.clone(),
         None,
-        Some(BTreeSet::from(["project/topup".into()])),
+        Some(BTreeSet::from(["project/harbor".into()])),
         snapshot_revision(&memory),
     );
     let result = dispatch_json(
@@ -1549,9 +1549,9 @@ fn topup_investigation_search_omits_gift_entity_summary() {
         ToolResult::SearchMemory { evidence, .. } => {
             assert!(
                 evidence.iter().all(|row| {
-                    row.id != "summary:item/gift-voucher-ui:2026-12-01:2026-12-31:0"
-                        && !row.id.contains("gift-voucher-ui")
-                        && !gift_leaked(&row.excerpt)
+                    row.id != "summary:item/meadow-voucher-ui:2026-12-01:2026-12-31:0"
+                        && !row.id.contains("meadow-voucher-ui")
+                        && !meadow_leaked(&row.excerpt)
                 }),
                 "{evidence:?}"
             );

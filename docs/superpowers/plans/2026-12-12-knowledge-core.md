@@ -268,7 +268,7 @@ A header line matches exactly `^## (\d{2}:\d{2}:\d{2})([+-]\d{2}:\d{2}) · (n_\d
 
 - [ ] **Step 1: Write failing tests** using `fixtures/public/prep/*.md`. Write these files with made-up names in the style of the private sample: a chat paste, a multi-assignment note with Jira links, and a todo list.
   - `"… https://jira.example.com/browse/ABC-1506 …"` → `ticket_keys == ["ABC-1506"]`.
-  - `"@Nhật Quân @Lan có 2 cái task"` → `mentions == ["Nhật Quân", "Lan"]`.
+  - `"@Nhật Khoa @Lan có 2 cái task"` → `mentions == ["Nhật Khoa", "Lan"]`.
   - Chat paste → 3 `ChatLine`s with speakers `["Lan","Minh","Minh"]` and timestamps. A continuation line joins the previous speaker's text.
   - A plain todo list → one line, `speaker: None`.
 - [ ] **Step 2: Run** `cargo test -p pith-core --test prep`. Expected: FAIL.
@@ -287,18 +287,18 @@ A header line matches exactly `^## (\d{2}:\d{2}:\d{2})([+-]\d{2}:\d{2}) · (n_\d
 **Interfaces:**
 - Consumes: `EntityRecord`, `EntityOp`, `EntityKind` (Task 4), `text::fold`.
 - Produces:
-  - `entity_id(kind: EntityKind, name: &str) -> EntityId` = `"{person|project|item}/" + fold(name)` with spaces → `-`, diacritics kept (`person/nhật-quân`). Ticket keys lowercase (`item/abc-1506`).
+  - `entity_id(kind: EntityKind, name: &str) -> EntityId` = `"{person|project|item}/" + fold(name)` with spaces → `-`, diacritics kept (`person/nhật-khoa`). Ticket keys lowercase (`item/abc-1506`).
   - `Registry::from_records(recs: &[EntityRecord]) -> Registry`, applying creates, aliases and merges (a merge maps `from` to `into` everywhere).
   - `Registry::resolve(&self, kind: EntityKind, name: &str) -> Resolution`.
   - `enum Resolution { Known(EntityId), New(EntityId), Ambiguous { best: EntityId, candidates: Vec<EntityId> } }`.
   - `Registry::get(&self, id: &EntityId) -> Option<&Entity>` with `Entity { id, kind, name, aliases: Vec<String>, confirmed: bool }`; `Registry::all(&self) -> impl Iterator<Item=&Entity>`.
 - Resolution rules:
   - Exactly one entity whose name or alias folds equal to `name` → `Known`.
-  - Otherwise, candidates whose folded name equals `name` after stripping diacritics, or where one is a word-prefix of the other ("Al"/"Alex", "Quân"/"Nhật Quân"), or with Levenshtein ≤ 1 on names ≥ 4 chars → `Ambiguous` (best = the most recently created).
+  - Otherwise, candidates whose folded name equals `name` after stripping diacritics, or where one is a word-prefix of the other ("Al"/"Alex", "Khoa"/"Nhật Khoa"), or with Levenshtein ≤ 1 on names ≥ 4 chars → `Ambiguous` (best = the most recently created).
   - No candidate → `New(entity_id(kind, name))`.
   - Owner aliases on `person/me` resolve `Known`.
 
-- [ ] **Step 1: Write failing tests**: `exact_alias_is_known`; `owner_alias_resolves_me`; `prefix_is_ambiguous` ("Quân" vs existing "Nhật Quân"); `diacritic_variant_is_ambiguous_not_known` ("Loc" vs "Lộc"); `unknown_is_new_with_slug` (`person/nhật-quân`); `merge_redirects` (after a Merge of `person/al` into `person/alex`, resolving "Al" → Known(`person/alex`)).
+- [ ] **Step 1: Write failing tests**: `exact_alias_is_known`; `owner_alias_resolves_me`; `prefix_is_ambiguous` ("Khoa" vs existing "Nhật Khoa"); `diacritic_variant_is_ambiguous_not_known` ("Loc" vs "Lộc"); `unknown_is_new_with_slug` (`person/nhật-khoa`); `merge_redirects` (after a Merge of `person/al` into `person/alex`, resolving "Al" → Known(`person/alex`)).
 - [ ] **Step 2: Run** `cargo test -p pith-core --test entities`. Expected: FAIL.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run** the tests. Expected: PASS.
@@ -434,7 +434,7 @@ A header line matches exactly `^## (\d{2}:\d{2}:\d{2})([+-]\d{2}:\d{2}) · (n_\d
   - `chat_timestamp_overrides_model_date`: model says 12-12, line says 08/12 → when 2026-12-08.
   - `relative_date_disagreement_flags` ("giữa tuần sau": model says Day(12-16), code says Range → Range plus RelativeDate).
   - `new_person_unconfirmed_and_created`.
-  - `ambiguous_person_best_guess` ("Quân" → `person/nhật-quân`, AmbiguousEntity).
+  - `ambiguous_person_best_guess` ("Khoa" → `person/nhật-khoa`, AmbiguousEntity).
   - `ticket_key_from_link_confirmed`.
   - `speaker_from_chat_line` (Minh's line → speaker `person/me` when Minh is the owner alias).
   - `correction_needs_existing_target`.
@@ -512,7 +512,7 @@ A header line matches exactly `^## (\d{2}:\d{2}:\d{2})([+-]\d{2}:\d{2}) · (n_\d
 - Produces:
   - `Question { id: String /*stable: hash of kind+key*/, kind: Doubt, prompt: String, entity: Option<EntityId>, facts: Vec<FactId>, options: Vec<AnswerOption> }`; `enum AnswerOption { Yes, NoNewEntity, PickEntity(EntityId), Drop, KeepDate, SetDate(When) }`.
   - `questions::derive(k: &Knowledge, reg: &Registry, state: &State) -> Vec<Question>`. Grouping:
-    - AmbiguousEntity → one per (name as written, best entity): "Is "Quân" the same as Nhật Quân?" with Yes / NoNewEntity / PickEntity(candidates) / Drop.
+    - AmbiguousEntity → one per (name as written, best entity): "Is "Khoa" the same as Nhật Khoa?" with Yes / NoNewEntity / PickEntity(candidates) / Drop.
     - NewEntity → one per entity: "New person: Lan?" with Yes / PickEntity(similar) / Drop.
     - RelativeDate, Conflict, ModelUnsure, and model corrections → one per fact, with the quote in the prompt.
     - Ordered by newest first.
@@ -525,7 +525,7 @@ A header line matches exactly `^## (\d{2}:\d{2}:\d{2})([+-]\d{2}:\d{2}) · (n_\d
   - `questions::retract(kb, fact: &FactId, now) -> Result<BatchId>`; `questions::replace_field(kb, fact, field: &str, value: &str, now) -> Result<BatchId>` (fields: `owner`, `status`, `when`, `due`, `project`); `questions::undo_batch(kb, batch: &BatchId, now) -> Result<BatchId>` retracts every fact of that batch and reverses its entity creates. Each of these then runs rebuild and commits (reuse the filer's post-write step as `filer::after_write(kb, message)`).
   - The CLI `questions` lists questions numbered, and reads a choice per question (Enter = skip).
 
-- [ ] **Step 1: Write failing tests**: `ambiguous_grouped_once` (3 facts with "Quân" → 1 question); `answer_yes_confirms_and_aliases` (afterwards `derive` is empty and resolve("Quân") is Known); `drop_retracts`; `undo_batch_restores_previous_owner`; `ignored_questions_keep_best_guess` (state still uses the guess, marked unconfirmed).
+- [ ] **Step 1: Write failing tests**: `ambiguous_grouped_once` (3 facts with "Khoa" → 1 question); `answer_yes_confirms_and_aliases` (afterwards `derive` is empty and resolve("Khoa") is Known); `drop_retracts`; `undo_batch_restores_previous_owner`; `ignored_questions_keep_best_guess` (state still uses the guess, marked unconfirmed).
 - [ ] **Step 2: Run** `cargo test -p pith-core --test questions`. Expected: FAIL.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run** the tests. Expected: PASS.
@@ -601,7 +601,7 @@ A header line matches exactly `^## (\d{2}:\d{2}:\d{2})([+-]\d{2}:\d{2}) · (n_\d
   5. assign → finished "it" (unnamed reference);
   6. a correction note ("không phải của Lan");
   7. a metric note;
-  8. a nickname ("Quân" vs "Nhật Quân").
+  8. a nickname ("Khoa" vs "Nhật Khoa").
 
 - [ ] **Step 1: Write failing test** `eval_offline_meets_bar`: `eval::run(&Replay::from_dir(...), "fixtures/public", "Minh")` → `unsupported_claims == 0` and `fact_precision >= 0.95` (runs in CI, no network).
 - [ ] **Step 2: Run** `cargo test -p pith-core --test eval`. Expected: FAIL.

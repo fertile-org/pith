@@ -22,8 +22,8 @@
         {
           "item": "ABC-1530",
           "op": "assign",
-          "quote": "ABC-1530 không phải của Lan, của Bảo",
-          "to": "Bảo",
+          "quote": "ABC-1530 không phải của Lan, của Huy",
+          "to": "Huy",
           "type": "item",
           "when": "2026-12-09"
         }

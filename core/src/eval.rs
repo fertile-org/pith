@@ -251,6 +251,9 @@ fn run_case(model: &dyn Model, case: &Path, owner: &str, t: &mut Tally) -> Resul
 
     let dir = tempfile::tempdir()?;
     let kb = Kb::init_with_device(&dir.path().join("kb"), owner, &[], EVAL_DEVICE)?;
+    // Public recordings were captured on format 1. Keep that control even
+    // though new knowledge bases now start on format 2.
+    std::fs::write(kb.facts_root().join("FORMAT"), "1\n")?;
     let cfg = Config::default();
     let batch: Vec<Note> =
         notes.iter().map(|(at, text)| inbox::append(&kb, text, *at)).collect::<Result<_>>()?;

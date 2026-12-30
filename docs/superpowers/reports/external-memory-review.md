@@ -4,7 +4,7 @@ This review is the Phase 6.0 gate. Planning alone grants no access. No listener,
 
 ## User problem
 
-A local tool on the same machine may need a narrow, revocable read of Pith memory, for example confirmed Topup item status, without opening the whole knowledge base. The owner still needs capture, Ask, and Memory to work if that tool is absent, revoked, or misbehaving.
+A local tool on the same machine may need a narrow, revocable read of Pith memory, for example confirmed Harbor item status, without opening the whole knowledge base. The owner still needs capture, Ask, and Memory to work if that tool is absent, revoked, or misbehaving.
 
 ## Receiving application
 
@@ -24,7 +24,7 @@ Each session binds one canonical KB identity. A KB switch, replacement, lock, or
 
 ## Project allowlist
 
-A grant names explicit project IDs. Newly added projects get no implicit access. Mixed-scope evidence is private: every underlying source must be in the grant. Unscoped data stays out. Gift evidence must not appear in a Topup-only grant.
+A grant names explicit project IDs. Newly added projects get no implicit access. Mixed-scope evidence is private: every underlying source must be in the grant. Unscoped data stays out. Meadow evidence must not appear in a Harbor-only grant.
 
 ## Exposed fields
 
@@ -48,7 +48,7 @@ Revoke all grants, terminate sessions, disable the `external-memory` feature, an
 
 ## Synthetic preview
 
-A Topup-only grant on the synthetic Topup/Gift fixture may return confirmed Topup item fields such as `Topup voucher feature` blocked. It must not return Gift item `Voucher UI`, Gift notes, Gift summaries, raw quotes, or unscoped rows. A mixed Topup+Gift source is denied. An empty source list is denied.
+A Harbor-only grant on the synthetic Harbor/Meadow fixture may return confirmed Harbor item fields such as `Harbor voucher feature` blocked. It must not return Meadow item `Voucher UI`, Meadow notes, Meadow summaries, raw quotes, or unscoped rows. A mixed Harbor+Meadow source is denied. An empty source list is denied.
 
 ## Owner decision
 
@@ -64,6 +64,6 @@ If a later request widens this scope, stop and review again before changing code
 
 - Date: 2026-12-29
 - Tested build: local `feature/memory-relationships` after `0a3a230`
-- Synthetic checks: default `pith --help` has no external command; default `pith-core` builds do not ship `pith-external-test-stdio`; feature-build stdio stays refused for a real client; a Topup-only grant hid Gift, mixed-scope, unscoped, quoted, and summary rows; audit metadata omitted query strings and content; canonical files stayed unchanged
+- Synthetic checks: default `pith --help` has no external command; default `pith-core` builds do not ship `pith-external-test-stdio`; feature-build stdio stays refused for a real client; a Harbor-only grant hid Meadow, mixed-scope, unscoped, quoted, and summary rows; audit metadata omitted query strings and content; canonical files stayed unchanged
 - Decision: keep external access default-deny and default-off. Real-client connection, owner-KB use, and any broadening of fields, projects, or transport remain withheld until a separate approval of a tested build and exposure preview
 - Rollback: revoke grants, terminate sessions, clear device-local audit metadata, and disable the `external-memory` feature. Local capture, internal JSON investigation, and Ask stay independent

@@ -511,8 +511,8 @@ pub fn gather(
 
     // A mixed multi-note request must not export an alias that any named project
     // excludes, even if another note in the same batch still allows that alias.
-    // A single mixed note keeps clause-local aliases so Gift evidence can still
-    // export a name that only Topup excludes.
+    // A single mixed note keeps clause-local aliases so Meadow evidence can still
+    // export a name that only Harbor excludes.
     if notes.len() > 1 {
         for entry in matched.values_mut() {
             if let Some(e) = reg.get(&entry.id) {

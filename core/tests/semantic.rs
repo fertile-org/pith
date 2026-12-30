@@ -13,9 +13,9 @@ fn assert_unit(vec: &[f32]) {
 fn fake_encoder_runs_offline_for_english_vietnamese_and_mixed() {
     let encoder = FakeEncoder;
     let texts = [
-        "Where is the Topup voucher UI?".to_string(),
-        "Giao diện voucher Topup ở đâu?".to_string(),
-        "Topup voucher UI lỗi hiển thị trên iPhone.".to_string(),
+        "Where is the Harbor voucher UI?".to_string(),
+        "Giao diện voucher Harbor ở đâu?".to_string(),
+        "Harbor voucher UI lỗi hiển thị trên iPhone.".to_string(),
     ];
     let queries = encode_queries(&encoder, &texts).unwrap();
     let passages = encode_passages(&encoder, &texts).unwrap();
@@ -224,11 +224,11 @@ mod real {
         }
         let int8 = OnnxEncoder::open().unwrap();
         let texts = [
-            "query: Where is the Topup voucher UI?",
-            "passage: The Topup voucher screen is under Settings.",
-            "query: Giao diện voucher Topup ở đâu?",
-            "passage: Màn hình voucher Topup nằm trong Cài đặt.",
-            "passage: Topup voucher UI lỗi hiển thị trên iPhone.",
+            "query: Where is the Harbor voucher UI?",
+            "passage: The Harbor voucher screen is under Settings.",
+            "query: Giao diện voucher Harbor ở đâu?",
+            "passage: Màn hình voucher Harbor nằm trong Cài đặt.",
+            "passage: Harbor voucher UI lỗi hiển thị trên iPhone.",
             "query: Hi.",
             "passage: Payment retry is blocked because the card processor timed out.",
         ]
@@ -368,7 +368,7 @@ mod vectors {
         assert!(sidecar_path(&kb).ends_with(".pith/semantic.sqlite"));
         reader.put_generation(&spec("g1"), true).unwrap();
         reader
-            .put_passage("g1", &passage("note-a", "gift", unit(0, 0.0)))
+            .put_passage("g1", &passage("note-a", "meadow", unit(0, 0.0)))
             .unwrap();
         let before = std::fs::read(sidecar_path(&kb)).unwrap();
         rebuild_lexical(&kb);
@@ -386,9 +386,9 @@ mod vectors {
         reader.put_generation(&spec("g1"), true).unwrap();
         let encoder = FakeEncoder;
         let texts = [
-            "Gift voucher screen",
-            "Topup payment retry",
-            "Gift checkout latency",
+            "Meadow voucher screen",
+            "Harbor payment retry",
+            "Meadow checkout latency",
             "Unrelated calendar note",
         ];
         for (i, text) in texts.iter().enumerate() {
@@ -397,13 +397,13 @@ mod vectors {
                 .unwrap()
                 .pop()
                 .unwrap();
-            let project = if i % 2 == 0 { "gift" } else { "topup" };
+            let project = if i % 2 == 0 { "meadow" } else { "harbor" };
             reader
                 .put_passage("g1", &passage(&format!("p{i}"), project, embedding))
                 .unwrap();
         }
         let query = encoder
-            .encode(&["query: Gift voucher screen".into()])
+            .encode(&["query: Meadow voucher screen".into()])
             .unwrap()
             .pop()
             .unwrap();
@@ -429,36 +429,36 @@ mod vectors {
                 .put_passage(
                     "g1",
                     &passage(
-                        &format!("gift-{i}"),
-                        "gift",
+                        &format!("meadow-{i}"),
+                        "meadow",
                         unit(0, 0.01 * (i as f32 + 1.0)),
                     ),
                 )
                 .unwrap();
         }
         reader
-            .put_passage("g1", &passage("topup-only", "topup", unit(1, 0.0)))
+            .put_passage("g1", &passage("harbor-only", "harbor", unit(1, 0.0)))
             .unwrap();
         let query = unit(0, 0.0);
         let global = reader.nearest("g1", &query, None, 3).unwrap();
         assert!(
-            global.iter().all(|hit| hit.0.starts_with("gift-")),
-            "global top-k should be gift distractors, got {global:?}"
+            global.iter().all(|hit| hit.0.starts_with("meadow-")),
+            "global top-k should be meadow distractors, got {global:?}"
         );
         let filtered_after_global: Vec<_> = global
             .iter()
-            .filter(|hit| hit.0.starts_with("topup-"))
+            .filter(|hit| hit.0.starts_with("harbor-"))
             .cloned()
             .collect();
         assert!(
             filtered_after_global.is_empty(),
-            "global top-k then filter must drop the only topup neighbour"
+            "global top-k then filter must drop the only harbor neighbour"
         );
-        let scoped = reader.nearest("g1", &query, Some("topup"), 3).unwrap();
+        let scoped = reader.nearest("g1", &query, Some("harbor"), 3).unwrap();
         let oracle = reader
-            .exact_nearest("g1", &query, Some("topup"), 3)
+            .exact_nearest("g1", &query, Some("harbor"), 3)
             .unwrap();
-        assert_eq!(ids(&scoped), vec![passage_id("topup-only", 0)]);
+        assert_eq!(ids(&scoped), vec![passage_id("harbor-only", 0)]);
         assert_eq!(ids(&scoped), ids(&oracle));
         assert!((scoped[0].1 - oracle[0].1).abs() < 1e-5);
     }
@@ -470,10 +470,10 @@ mod vectors {
         reader.put_generation(&spec("old"), false).unwrap();
         reader.put_generation(&spec("new"), true).unwrap();
         reader
-            .put_passage("old", &passage("old-hit", "gift", unit(1, 0.0)))
+            .put_passage("old", &passage("old-hit", "meadow", unit(1, 0.0)))
             .unwrap();
         reader
-            .put_passage("new", &passage("new-hit", "gift", unit(0, 0.0)))
+            .put_passage("new", &passage("new-hit", "meadow", unit(0, 0.0)))
             .unwrap();
         let query = unit(0, 0.0);
         let old = reader.nearest("old", &query, None, 3).unwrap();
@@ -490,10 +490,10 @@ mod vectors {
         reader.put_generation(&spec("g1"), true).unwrap();
         let same = unit(0, 0.0);
         reader
-            .put_passage("g1", &passage("zeta", "gift", same.clone()))
+            .put_passage("g1", &passage("zeta", "meadow", same.clone()))
             .unwrap();
         reader
-            .put_passage("g1", &passage("alpha", "gift", same.clone()))
+            .put_passage("g1", &passage("alpha", "meadow", same.clone()))
             .unwrap();
         let hits = reader.nearest("g1", &same, None, 2).unwrap();
         assert_eq!(
@@ -510,10 +510,10 @@ mod vectors {
         let mut reader = VectorReader::create_at(&path).unwrap();
         reader.put_generation(&spec("g1"), true).unwrap();
         let first = reader
-            .put_passage("g1", &passage("note-a", "gift", unit(0, 0.0)))
+            .put_passage("g1", &passage("note-a", "meadow", unit(0, 0.0)))
             .unwrap();
         let again = reader
-            .put_passage("g1", &passage("note-a", "gift", unit(0, 0.2)))
+            .put_passage("g1", &passage("note-a", "meadow", unit(0, 0.2)))
             .unwrap();
         assert_eq!(first, again);
         reader.delete_passage("g1", "note-a", "r1", 0).unwrap();
@@ -535,17 +535,17 @@ mod vectors {
         let mut reader = VectorReader::create_at(&dir.path().join("semantic.sqlite")).unwrap();
         reader.put_generation(&spec("g1"), true).unwrap();
         reader
-            .put_passage("g1", &passage("gift-a", "gift", unit(0, 0.0)))
+            .put_passage("g1", &passage("meadow-a", "meadow", unit(0, 0.0)))
             .unwrap();
         reader
-            .put_passage("g1", &passage("topup-a", "topup", unit(1, 0.0)))
+            .put_passage("g1", &passage("harbor-a", "harbor", unit(1, 0.0)))
             .unwrap();
         assert!(reader.nearest("missing", &unit(0, 0.0), None, 1).is_err());
         assert!(reader.nearest("g1", &[1.0, 0.0], None, 1).is_err());
         let scoped = reader
-            .nearest("g1", &unit(0, 0.0), Some("gift"), 5)
+            .nearest("g1", &unit(0, 0.0), Some("meadow"), 5)
             .unwrap();
-        assert_eq!(ids(&scoped), vec![passage_id("gift-a", 0)]);
+        assert_eq!(ids(&scoped), vec![passage_id("meadow-a", 0)]);
     }
 
     #[test]
@@ -579,7 +579,7 @@ mod vectors {
         reader.put_generation(&spec("g1"), true).unwrap();
         const N: usize = 64;
         for i in 0..N {
-            let project = if i % 5 == 0 { "topup" } else { "gift" };
+            let project = if i % 5 == 0 { "harbor" } else { "meadow" };
             reader
                 .put_passage(
                     "g1",
@@ -595,10 +595,10 @@ mod vectors {
         let knn = reader.nearest("g1", &query, None, 5).unwrap();
         let knn_us = start.elapsed().as_micros();
         let start = Instant::now();
-        let scoped = reader.nearest("g1", &query, Some("topup"), 5).unwrap();
+        let scoped = reader.nearest("g1", &query, Some("harbor"), 5).unwrap();
         let scoped_us = start.elapsed().as_micros();
         let scoped_oracle = reader
-            .exact_nearest("g1", &query, Some("topup"), 5)
+            .exact_nearest("g1", &query, Some("harbor"), 5)
             .unwrap();
         assert_eq!(ids(&knn), ids(&oracle));
         assert_eq!(ids(&scoped), ids(&scoped_oracle));
@@ -876,8 +876,8 @@ fn two_devices_keep_separate_model_generations() {
         pith_core::kb::Kb::init_with_device(&dir.path().join("b"), "Minh", &[], "d_bbbbbbbbbbbbb")
             .unwrap();
     let at = chrono::DateTime::parse_from_rfc3339("2026-12-12T10:00:00+07:00").unwrap();
-    pith_core::inbox::append(&a, "Gift voucher screen", at).unwrap();
-    pith_core::inbox::append(&b, "Gift voucher screen", at).unwrap();
+    pith_core::inbox::append(&a, "Meadow voucher screen", at).unwrap();
+    pith_core::inbox::append(&b, "Meadow voucher screen", at).unwrap();
     pith_core::jobs::Jobs::open(&a)
         .unwrap()
         .set_active_generation("model-a")
@@ -1302,18 +1302,18 @@ fn project_filtered_nearest_returns_worker_written_in_scope_passages() {
     }
     let (_dir, kb) = disposable_kb();
     let at = chrono::DateTime::parse_from_rfc3339("2026-12-12T10:00:00+07:00").unwrap();
-    let topup_id = file_project_decision(
+    let harbor_id = file_project_decision(
         &kb,
-        "project/topup",
-        "Topup",
-        "Topup payment retry is blocked on the voucher screen",
+        "project/harbor",
+        "Harbor",
+        "Harbor payment retry is blocked on the voucher screen",
         at,
     );
-    let gift_id = file_project_decision(
+    let meadow_id = file_project_decision(
         &kb,
-        "project/gift",
-        "Gift",
-        "Gift checkout latency is unrelated to vouchers",
+        "project/meadow",
+        "Meadow",
+        "Meadow checkout latency is unrelated to vouchers",
         at,
     );
     drain_all(&kb);
@@ -1322,35 +1322,35 @@ fn project_filtered_nearest_returns_worker_written_in_scope_passages() {
         .prepare("SELECT object_id, project FROM passages WHERE object_id=?1 OR object_id=?2")
         .unwrap();
     let rows: Vec<(String, Option<String>)> = stmt
-        .query_map([&topup_id, &gift_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .query_map([&harbor_id, &meadow_id], |r| Ok((r.get(0)?, r.get(1)?)))
         .unwrap()
         .map(|row| row.unwrap())
         .collect();
     assert!(
         rows.iter()
-            .any(|(id, project)| id == &topup_id && project.as_deref() == Some("project/topup")),
-        "worker must persist project/topup on the topup fact, got {rows:?}"
+            .any(|(id, project)| id == &harbor_id && project.as_deref() == Some("project/harbor")),
+        "worker must persist project/harbor on the harbor fact, got {rows:?}"
     );
     assert!(
         rows.iter()
-            .any(|(id, project)| id == &gift_id && project.as_deref() == Some("project/gift")),
-        "worker must persist project/gift on the gift fact, got {rows:?}"
+            .any(|(id, project)| id == &meadow_id && project.as_deref() == Some("project/meadow")),
+        "worker must persist project/meadow on the meadow fact, got {rows:?}"
     );
-    let topup_hits = pith_core::semantic::nearest_checked(
+    let harbor_hits = pith_core::semantic::nearest_checked(
         &kb,
-        "Topup payment retry is blocked on the voucher screen",
-        Some("project/topup"),
+        "Harbor payment retry is blocked on the voucher screen",
+        Some("project/harbor"),
         8,
         None,
     )
     .unwrap();
     assert!(
-        topup_hits.iter().any(|hit| hit.0.starts_with(&topup_id)),
-        "project-filtered nearest must return the in-scope worker-written passage, got {topup_hits:?}"
+        harbor_hits.iter().any(|hit| hit.0.starts_with(&harbor_id)),
+        "project-filtered nearest must return the in-scope worker-written passage, got {harbor_hits:?}"
     );
     assert!(
-        topup_hits.iter().all(|hit| !hit.0.starts_with(&gift_id)),
-        "project-filtered nearest must not return a different project's passages, got {topup_hits:?}"
+        harbor_hits.iter().all(|hit| !hit.0.starts_with(&meadow_id)),
+        "project-filtered nearest must not return a different project's passages, got {harbor_hits:?}"
     );
 }
 
@@ -1527,10 +1527,10 @@ fn search_finds_lexical_alias_and_state_without_vectors() {
     let at = chrono::DateTime::parse_from_rfc3339("2026-12-12T10:00:00+07:00").unwrap();
     let (item, _) = file_item(
         &kb,
-        "project/topup",
-        "Topup",
+        "project/harbor",
+        "Harbor",
         "Payment retry",
-        "Topup payment retry is blocked on the voucher screen",
+        "Harbor payment retry is blocked on the voucher screen",
         at,
     );
     rebuild_lexical(&kb);
@@ -1538,7 +1538,7 @@ fn search_finds_lexical_alias_and_state_without_vectors() {
         &kb,
         "Payment retry",
         pith_core::memory::Intent::Current,
-        Some("project/topup"),
+        Some("project/harbor"),
         None,
     );
     assert!(
@@ -1561,20 +1561,20 @@ fn search_finds_lexical_alias_and_state_without_vectors() {
 fn project_scope_hides_other_project_unless_compare() {
     let (_dir, kb) = disposable_kb();
     let at = chrono::DateTime::parse_from_rfc3339("2026-12-12T10:00:00+07:00").unwrap();
-    let (topup, _) = file_item(
+    let (harbor, _) = file_item(
         &kb,
-        "project/topup",
-        "Topup",
+        "project/harbor",
+        "Harbor",
         "Payment retry",
-        "Topup payment retry is blocked on the voucher screen",
+        "Harbor payment retry is blocked on the voucher screen",
         at,
     );
-    let (gift, _) = file_item(
+    let (meadow, _) = file_item(
         &kb,
-        "project/gift",
-        "Gift",
+        "project/meadow",
+        "Meadow",
         "Checkout latency",
-        "Gift checkout latency is unrelated to vouchers",
+        "Meadow checkout latency is unrelated to vouchers",
         at,
     );
     rebuild_lexical(&kb);
@@ -1582,73 +1582,73 @@ fn project_scope_hides_other_project_unless_compare() {
         &kb,
         "voucher checkout latency payment",
         pith_core::memory::Intent::Current,
-        Some("project/topup"),
+        Some("project/harbor"),
         None,
     );
     assert!(
-        scoped.rows.iter().all(|row| row.canonical_id != gift),
-        "Gift evidence leaked into Topup scope: {scoped:?}"
+        scoped.rows.iter().all(|row| row.canonical_id != meadow),
+        "Meadow evidence leaked into Harbor scope: {scoped:?}"
     );
     assert!(
         scoped.rows.iter().all(|row| {
             !row.excerpt
-                .contains("Gift checkout latency is unrelated to vouchers")
+                .contains("Meadow checkout latency is unrelated to vouchers")
         }),
-        "Gift note excerpt leaked into Topup scope: {scoped:?}"
+        "Meadow note excerpt leaked into Harbor scope: {scoped:?}"
     );
     let compare = search_page(
         &kb,
         "voucher checkout latency payment",
         pith_core::memory::Intent::Compare,
-        Some("project/topup"),
+        Some("project/harbor"),
         None,
     );
     assert!(
         compare
             .rows
             .iter()
-            .any(|row| row.canonical_id == gift || row.canonical_id == topup),
+            .any(|row| row.canonical_id == meadow || row.canonical_id == harbor),
         "{compare:?}"
     );
 }
 
 #[test]
-fn gift_distractors_do_not_outrank_scoped_topup() {
+fn meadow_distractors_do_not_outrank_scoped_harbor() {
     let (_dir, kb) = disposable_kb();
     let at = chrono::DateTime::parse_from_rfc3339("2026-12-12T10:00:00+07:00").unwrap();
-    let (topup, _) = file_item(
+    let (harbor, _) = file_item(
         &kb,
-        "project/topup",
-        "Topup",
+        "project/harbor",
+        "Harbor",
         "Voucher screen",
-        "Topup voucher screen is blocked",
+        "Harbor voucher screen is blocked",
         at,
     );
     file_item(
         &kb,
-        "project/gift",
-        "Gift",
+        "project/meadow",
+        "Meadow",
         "Voucher screen",
-        "Gift voucher screen looks similar but is unrelated",
+        "Meadow voucher screen looks similar but is unrelated",
         at,
     );
     rebuild_lexical(&kb);
     let page = search_page(
         &kb,
-        "Topup voucher screen",
+        "Harbor voucher screen",
         pith_core::memory::Intent::Current,
-        Some("project/topup"),
+        Some("project/harbor"),
         None,
     );
     assert!(
-        page.rows.iter().any(|row| row.canonical_id == topup),
+        page.rows.iter().any(|row| row.canonical_id == harbor),
         "{page:?}"
     );
     assert!(
         page.rows
             .iter()
             .filter(|row| row.canonical_id.starts_with("item/"))
-            .all(|row| row.canonical_id == topup),
+            .all(|row| row.canonical_id == harbor),
         "{page:?}"
     );
 }
@@ -1696,10 +1696,10 @@ fn stale_and_excluded_evidence_are_filtered() {
     let at = chrono::DateTime::parse_from_rfc3339("2026-12-12T10:00:00+07:00").unwrap();
     let (_item, fact_id) = file_item(
         &kb,
-        "project/topup",
-        "Topup",
+        "project/harbor",
+        "Harbor",
         "Payment retry",
-        "Topup payment retry is blocked",
+        "Harbor payment retry is blocked",
         at,
     );
     let retract_batch = pith_core::ids::new_batch_id();
@@ -1729,7 +1729,7 @@ fn stale_and_excluded_evidence_are_filtered() {
         &kb,
         "payment retry blocked",
         pith_core::memory::Intent::Current,
-        Some("project/topup"),
+        Some("project/harbor"),
         None,
     );
     assert!(
@@ -1792,20 +1792,20 @@ fn hostile_text_is_treated_as_plain_query() {
 fn search_score_does_not_authorize_identity() {
     let (_dir, kb) = disposable_kb();
     let at = chrono::DateTime::parse_from_rfc3339("2026-12-12T10:00:00+07:00").unwrap();
-    let (topup, _) = file_item(
+    let (harbor, _) = file_item(
         &kb,
-        "project/topup",
-        "Topup",
+        "project/harbor",
+        "Harbor",
         "Lan voucher",
-        "Topup: Lan voucher is blocked",
+        "Harbor: Lan voucher is blocked",
         at,
     );
-    let (gift, _) = file_item(
+    let (meadow, _) = file_item(
         &kb,
-        "project/gift",
-        "Gift",
+        "project/meadow",
+        "Meadow",
         "Lan voucher copy",
-        "Gift: Lan voucher copy is unrelated",
+        "Meadow: Lan voucher copy is unrelated",
         at,
     );
     rebuild_lexical(&kb);
@@ -1817,20 +1817,20 @@ fn search_score_does_not_authorize_identity() {
         None,
     );
     for row in &page.rows {
-        if row.excerpt.contains("Gift") {
+        if row.excerpt.contains("Meadow") {
             assert_ne!(
-                row.canonical_id, topup,
-                "Gift evidence was authorized as Topup identity: {row:?}"
+                row.canonical_id, harbor,
+                "Meadow evidence was authorized as Harbor identity: {row:?}"
             );
         }
-        if row.canonical_id == gift {
-            assert_ne!(row.canonical_id, topup);
+        if row.canonical_id == meadow {
+            assert_ne!(row.canonical_id, harbor);
         }
     }
     assert!(
         page.rows
             .iter()
-            .any(|row| row.canonical_id == topup || row.canonical_id == gift),
+            .any(|row| row.canonical_id == harbor || row.canonical_id == meadow),
         "{page:?}"
     );
 }
@@ -1841,10 +1841,10 @@ fn excluded_alias_does_not_authorize_identity() {
     let at = chrono::DateTime::parse_from_rfc3339("2026-12-12T10:00:00+07:00").unwrap();
     let (item, _) = file_item(
         &kb,
-        "project/topup",
-        "Topup",
+        "project/harbor",
+        "Harbor",
         "Payment retry",
-        "Topup payment retry is blocked",
+        "Harbor payment retry is blocked",
         at,
     );
     let alias_batch = pith_core::ids::new_batch_id();
@@ -1894,7 +1894,7 @@ fn excluded_alias_does_not_authorize_identity() {
         &kb,
         "RetryLane",
         pith_core::memory::Intent::Current,
-        Some("project/topup"),
+        Some("project/harbor"),
         None,
     );
     assert!(
@@ -1906,23 +1906,23 @@ fn excluded_alias_does_not_authorize_identity() {
 }
 
 #[test]
-fn topup_scoped_search_omits_gift_note_excerpt() {
+fn harbor_scoped_search_omits_meadow_note_excerpt() {
     let (_dir, kb) = disposable_kb();
     let at = chrono::DateTime::parse_from_rfc3339("2026-12-12T10:00:00+07:00").unwrap();
     file_item(
         &kb,
-        "project/topup",
-        "Topup",
+        "project/harbor",
+        "Harbor",
         "Payment retry",
-        "Topup payment retry is blocked on the voucher screen",
+        "Harbor payment retry is blocked on the voucher screen",
         at,
     );
     file_item(
         &kb,
-        "project/gift",
-        "Gift",
+        "project/meadow",
+        "Meadow",
         "Checkout latency",
-        "Gift checkout latency is unrelated to vouchers",
+        "Meadow checkout latency is unrelated to vouchers",
         at,
     );
     rebuild_lexical(&kb);
@@ -1930,15 +1930,15 @@ fn topup_scoped_search_omits_gift_note_excerpt() {
         &kb,
         "voucher checkout latency payment",
         pith_core::memory::Intent::Current,
-        Some("project/topup"),
+        Some("project/harbor"),
         None,
     );
     assert!(
         scoped.rows.iter().all(|row| {
             !row.excerpt
-                .contains("Gift checkout latency is unrelated to vouchers")
+                .contains("Meadow checkout latency is unrelated to vouchers")
         }),
-        "Gift note excerpt leaked into Topup-scoped page: {scoped:?}"
+        "Meadow note excerpt leaked into Harbor-scoped page: {scoped:?}"
     );
 }
 
@@ -1948,10 +1948,10 @@ fn filing_request_includes_fused_search_evidence() {
     let start = chrono::DateTime::parse_from_rfc3339("2026-12-12T10:00:00+07:00").unwrap();
     file_item(
         &kb,
-        "project/topup",
-        "Topup",
+        "project/harbor",
+        "Harbor",
         "Payment retry",
-        "Topup payment retry is blocked on the voucher screen unique-old-token",
+        "Harbor payment retry is blocked on the voucher screen unique-old-token",
         start,
     );
     for i in 0..21 {
@@ -1978,7 +1978,7 @@ fn filing_request_includes_fused_search_evidence() {
     rebuild_lexical(&kb);
     let follow = pith_core::inbox::append(
         &kb,
-        "Topup payment retry is still blocked",
+        "Harbor payment retry is still blocked",
         start + chrono::Duration::seconds(40),
     )
     .unwrap();
@@ -2018,10 +2018,10 @@ fn ask_current_bundle_includes_validated_search_note() {
     let at = chrono::DateTime::parse_from_rfc3339("2026-12-12T10:00:00+07:00").unwrap();
     file_item(
         &kb,
-        "project/topup",
-        "Topup",
+        "project/harbor",
+        "Harbor",
         "Payment retry",
-        "Topup payment retry is blocked on the voucher screen",
+        "Harbor payment retry is blocked on the voucher screen",
         at,
     );
     rebuild_lexical(&kb);
@@ -2057,15 +2057,15 @@ fn ask_current_bundle_includes_validated_search_note() {
     assert!(
         page.rows.iter().any(|row| row
             .excerpt
-            .contains("Topup payment retry is blocked on the voucher screen")),
+            .contains("Harbor payment retry is blocked on the voucher screen")),
         "shared search should return the source note: {page:?}"
     );
     assert!(
         bundle.items.iter().any(|item| {
             item.text
-                .contains("Topup payment retry is blocked on the voucher screen")
+                .contains("Harbor payment retry is blocked on the voucher screen")
                 || item.quote.as_deref().is_some_and(|quote| {
-                    quote.contains("Topup payment retry is blocked on the voucher screen")
+                    quote.contains("Harbor payment retry is blocked on the voucher screen")
                 })
         }),
         "Ask bundle omitted validated search evidence: {bundle:?}"
@@ -2073,30 +2073,30 @@ fn ask_current_bundle_includes_validated_search_note() {
 }
 
 #[test]
-fn ask_current_topup_entity_omits_gift_evidence() {
+fn ask_current_harbor_entity_omits_meadow_evidence() {
     let (_dir, kb) = disposable_kb();
     let at = chrono::DateTime::parse_from_rfc3339("2026-12-12T10:00:00+07:00").unwrap();
     file_item(
         &kb,
-        "project/topup",
-        "Topup",
+        "project/harbor",
+        "Harbor",
         "Payment retry",
-        "Topup payment retry is blocked on the voucher screen",
+        "Harbor payment retry is blocked on the voucher screen",
         at,
     );
     file_item(
         &kb,
-        "project/gift",
-        "Gift",
+        "project/meadow",
+        "Meadow",
         "Checkout latency",
-        "Gift checkout latency is unrelated to vouchers unique-gift-token",
+        "Meadow checkout latency is unrelated to vouchers unique-meadow-token",
         at,
     );
     rebuild_lexical(&kb);
     let memory = pith_core::memory::Memory::load(&kb).unwrap();
     let idx = pith_core::index::Index::open(&kb).unwrap();
     let plan = pith_core::ask::QueryPlan {
-        entities: vec!["Topup".into()],
+        entities: vec!["Harbor".into()],
         types: vec![],
         from: None,
         to: None,
@@ -2113,39 +2113,39 @@ fn ask_current_topup_entity_omits_gift_evidence() {
                 .items
                 .iter()
                 .any(|item| item.id == "row:item/payment-retry"),
-            "Topup Current Ask lost the in-scope row: {bundle:?}"
+            "Harbor Current Ask lost the in-scope row: {bundle:?}"
         );
         assert!(
             bundle.items.iter().all(|item| {
-                !item.text.contains("unique-gift-token")
+                !item.text.contains("unique-meadow-token")
                     && !item
                         .quote
                         .as_deref()
-                        .is_some_and(|quote| quote.contains("unique-gift-token"))
+                        .is_some_and(|quote| quote.contains("unique-meadow-token"))
             }),
-            "Topup Current Ask leaked Gift evidence: {bundle:?}"
+            "Harbor Current Ask leaked Meadow evidence: {bundle:?}"
         );
     }
 }
 
 #[test]
-fn filing_topup_follow_up_omits_gift_outside_recent_window() {
+fn filing_harbor_follow_up_omits_meadow_outside_recent_window() {
     let (_dir, kb) = disposable_kb();
     let start = chrono::DateTime::parse_from_rfc3339("2026-12-12T10:00:00+07:00").unwrap();
     file_item(
         &kb,
-        "project/topup",
-        "Topup",
+        "project/harbor",
+        "Harbor",
         "Payment retry",
-        "Topup payment retry is blocked on the voucher screen unique-topup-token",
+        "Harbor payment retry is blocked on the voucher screen unique-harbor-token",
         start,
     );
     file_item(
         &kb,
-        "project/gift",
-        "Gift",
+        "project/meadow",
+        "Meadow",
         "Checkout latency",
-        "Gift checkout latency is unrelated to vouchers unique-gift-token",
+        "Meadow checkout latency is unrelated to vouchers unique-meadow-token",
         start + chrono::Duration::seconds(1),
     );
     for i in 0..21 {
@@ -2172,7 +2172,7 @@ fn filing_topup_follow_up_omits_gift_outside_recent_window() {
     rebuild_lexical(&kb);
     let follow = pith_core::inbox::append(
         &kb,
-        "Topup payment retry is still blocked on the voucher screen",
+        "Harbor payment retry is still blocked on the voucher screen",
         start + chrono::Duration::seconds(40),
     )
     .unwrap();
@@ -2191,21 +2191,21 @@ fn filing_topup_follow_up_omits_gift_outside_recent_window() {
         .unwrap();
     let filing_request = pith_core::extract::request(&ctx).user;
     assert!(
-        !gather_request.contains("unique-gift-token"),
-        "gather unexpectedly kept the Gift note: {gather_request}"
+        !gather_request.contains("unique-meadow-token"),
+        "gather unexpectedly kept the Meadow note: {gather_request}"
     );
     assert!(
         page.rows
             .iter()
-            .all(|row| !row.excerpt.contains("unique-gift-token")),
-        "Topup filing search leaked Gift evidence: {page:?}"
+            .all(|row| !row.excerpt.contains("unique-meadow-token")),
+        "Harbor filing search leaked Meadow evidence: {page:?}"
     );
     assert!(
-        !filing_request.contains("unique-gift-token"),
-        "Topup filing request leaked Gift evidence: {filing_request}"
+        !filing_request.contains("unique-meadow-token"),
+        "Harbor filing request leaked Meadow evidence: {filing_request}"
     );
     assert!(
-        filing_request.contains("unique-topup-token"),
-        "Topup filing request discarded in-scope search evidence: {filing_request}"
+        filing_request.contains("unique-harbor-token"),
+        "Harbor filing request discarded in-scope search evidence: {filing_request}"
     );
 }

@@ -103,20 +103,20 @@ fn fixture_labels_are_consistent() {
 }
 
 #[test]
-fn topup_block_and_plan_are_recovered_without_inventing_a_restart() {
-    let case = personal::topup();
+fn harbor_block_and_plan_are_recovered_without_inventing_a_restart() {
+    let case = personal::harbor();
     let f = Fixture::seed(&case);
     let snapshot = Memory::load(&f.kb).unwrap();
     let ui = &f.sources["ui"];
-    let gift = &f.sources["gift"];
-    assert_ne!(ui.item, gift.item);
+    let meadow = &f.sources["meadow"];
+    assert_ne!(ui.item, meadow.item);
     assert_eq!(
         snapshot.reg.get(&ui.item).unwrap().name,
-        snapshot.reg.get(&gift.item).unwrap().name
+        snapshot.reg.get(&meadow.item).unwrap().name
     );
     assert_ne!(
         snapshot.st.items[&ui.item].project,
-        snapshot.st.items[&gift.item].project
+        snapshot.st.items[&meadow.item].project
     );
     assert_eq!(snapshot.notes.len(), case.history.len() + case.gap as usize);
     assert_eq!(
@@ -175,9 +175,9 @@ fn topup_block_and_plan_are_recovered_without_inventing_a_restart() {
         &replay,
         &update,
         vec![
-            json!({"type":"item","op":"status","item":parent,"project":"Topup",
-            "to_status":status,"quote":"Topup voucher feature is stopped by compliance"}),
-            json!({"type":"item","op":"due","item":parent,"project":"Topup",
+            json!({"type":"item","op":"status","item":parent,"project":"Harbor",
+            "to_status":status,"quote":"Harbor voucher feature is stopped by compliance"}),
+            json!({"type":"item","op":"due","item":parent,"project":"Harbor",
             "due":planned,"quote":date_quote}),
         ],
     );
@@ -265,7 +265,7 @@ fn topup_block_and_plan_are_recovered_without_inventing_a_restart() {
         &replay,
         &resumed,
         vec![json!({
-            "type":"item","op":"status","item":parent,"project":"Topup",
+            "type":"item","op":"status","item":parent,"project":"Harbor",
             "to_status":"in_progress","when":"2027-01-03","quote":resumed.text,
         })],
     );
@@ -276,55 +276,55 @@ fn topup_block_and_plan_are_recovered_without_inventing_a_restart() {
     );
 }
 
-/// Format 2 Topup sequence in one disposable KB. Model replies and clocks are
+/// Format 2 Harbor sequence in one disposable KB. Model replies and clocks are
 /// canned: this checks filing, questions, Memory, Graph, Ask and rebuild, not
 /// real model quality, and it does not replace the owner's native app walkthrough.
 #[test]
-fn topup_format_two_sequence_recovers_block_plan_links_and_rebuild() {
-    let case = personal::topup();
+fn harbor_format_two_sequence_recovers_block_plan_links_and_rebuild() {
+    let case = personal::harbor();
     let f = Fixture::seed_with_format(&case, 2);
     let snapshot = Memory::load(&f.kb).unwrap();
     assert!(snapshot.k.scoped_identity);
     let ui = f.sources["ui"].item.clone();
     let sort = f.sources["sort"].item.clone();
-    let gift = f.sources["gift"].item.clone();
-    let topup = EntityId::new("project/topup");
-    assert_ne!(ui, gift);
+    let meadow = f.sources["meadow"].item.clone();
+    let harbor = EntityId::new("project/harbor");
+    assert_ne!(ui, meadow);
     assert_eq!(
         snapshot.reg.get(&ui).unwrap().name,
-        snapshot.reg.get(&gift).unwrap().name
+        snapshot.reg.get(&meadow).unwrap().name
     );
-    assert_eq!(snapshot.st.items[&ui].project.as_ref(), Some(&topup));
-    assert_ne!(snapshot.st.items[&gift].project.as_ref(), Some(&topup));
+    assert_eq!(snapshot.st.items[&ui].project.as_ref(), Some(&harbor));
+    assert_ne!(snapshot.st.items[&meadow].project.as_ref(), Some(&harbor));
     assert_eq!(snapshot.st.items[&ui].status, ItemStatus::Done);
     assert_eq!(snapshot.st.items[&sort].status, ItemStatus::Done);
-    assert_eq!(snapshot.st.items[&gift].status, ItemStatus::Done);
+    assert_eq!(snapshot.st.items[&meadow].status, ItemStatus::Done);
     assert_eq!(snapshot.notes.len(), case.history.len() + case.gap as usize);
 
     let parent_name = case.parent.as_ref().unwrap();
     let planned = case.planned.unwrap();
     let effective = case.effective.unwrap();
     let condition = case.condition.as_ref().unwrap();
-    let blocked_quote = "Topup voucher feature is stopped by compliance";
+    let blocked_quote = "Harbor voucher feature is stopped by compliance";
     let restart_quote = "we will continue to run it again in 1/1/2027 after unblock";
     let update = common::add(&f.kb, &case.text, case.at);
     let capture = snapshot.filing(std::slice::from_ref(&update), &Config::default());
     assert_eq!(capture.today, effective);
     let visible: BTreeSet<_> = capture.entities.iter().map(|entity| &entity.id).collect();
     assert!(visible.contains(&ui) && visible.contains(&sort));
-    assert!(!visible.contains(&gift));
+    assert!(!visible.contains(&meadow));
     personal::file_note(
         &f.kb,
-        &f.dir.path().join("topup-format-two"),
+        &f.dir.path().join("harbor-format-two"),
         &update,
         vec![
             json!({
-                "type": "item", "op": "status", "item": parent_name, "project": "Topup",
+                "type": "item", "op": "status", "item": parent_name, "project": "Harbor",
                 "to_status": case.status, "quote": blocked_quote,
                 "event": { "role": "observed", "basis": case.basis, "reason": "stopped by compliance" }
             }),
             json!({
-                "type": "item", "op": "status", "item": parent_name, "project": "Topup",
+                "type": "item", "op": "status", "item": parent_name, "project": "Harbor",
                 "to_status": "in_progress", "quote": restart_quote,
                 "event": {
                     "role": "planned", "basis": "explicit", "when": planned,
@@ -390,7 +390,7 @@ fn topup_format_two_sequence_recovers_block_plan_links_and_rebuild() {
     let link = question.link.as_ref().unwrap();
     let children: BTreeSet<_> = link.candidates.iter().map(|c| c.child.clone()).collect();
     assert_eq!(children, BTreeSet::from([ui.clone(), sort.clone()]));
-    assert!(link.candidates.iter().all(|c| c.child != gift));
+    assert!(link.candidates.iter().all(|c| c.child != meadow));
     assert!(question.options.contains(&AnswerOption::LinkBoth));
     assert!(!question
         .options
@@ -430,7 +430,7 @@ fn topup_format_two_sequence_recovers_block_plan_links_and_rebuild() {
         confirmed
             .st
             .graph
-            .parents(&ui, Some(&topup))
+            .parents(&ui, Some(&harbor))
             .cloned()
             .collect::<Vec<_>>(),
         [feature.clone()]
@@ -439,12 +439,12 @@ fn topup_format_two_sequence_recovers_block_plan_links_and_rebuild() {
         confirmed
             .st
             .graph
-            .parents(&sort, Some(&topup))
+            .parents(&sort, Some(&harbor))
             .cloned()
             .collect::<Vec<_>>(),
         [feature.clone()]
     );
-    assert_eq!(confirmed.st.graph.parents(&gift, None).count(), 0);
+    assert_eq!(confirmed.st.graph.parents(&meadow, None).count(), 0);
     let hierarchy = confirmed.memory_entries(&MemoryFilter {
         kind: Some("hierarchy".into()),
         confirmed: Some(true),
@@ -461,7 +461,7 @@ fn topup_format_two_sequence_recovers_block_plan_links_and_rebuild() {
             "{hierarchy:?}"
         );
     }
-    assert!(!hierarchy.iter().any(|entry| entry.affected.contains(&gift)));
+    assert!(!hierarchy.iter().any(|entry| entry.affected.contains(&meadow)));
     let parent_page = item_page(&f.kb.root, &confirmed, &feature);
     assert!(parent_page.contains("- Status: blocked"), "{parent_page}");
     assert!(parent_page.contains("## Confirmed links"), "{parent_page}");
@@ -480,8 +480,8 @@ fn topup_format_two_sequence_recovers_block_plan_links_and_rebuild() {
         )),
         "{ui_page}"
     );
-    let gift_page = item_page(&f.kb.root, &confirmed, &gift);
-    assert!(!gift_page.contains("Part of:"), "{gift_page}");
+    let meadow_page = item_page(&f.kb.root, &confirmed, &meadow);
+    assert!(!meadow_page.contains("Part of:"), "{meadow_page}");
 
     let day_at = |date: &str| {
         format!("{date}T10:00:00{}", case.at.offset())
@@ -506,10 +506,10 @@ fn topup_format_two_sequence_recovers_block_plan_links_and_rebuild() {
             "Vietnamese follow-up did not reuse the confirmed parent link: {follow_visible:?}"
         ));
     }
-    assert!(!follow_visible.contains(&gift));
+    assert!(!follow_visible.contains(&meadow));
     personal::file_note(
         &f.kb,
-        &f.dir.path().join("topup-format-two-follow"),
+        &f.dir.path().join("harbor-format-two-follow"),
         &follow_up,
         vec![json!({ "type": "note", "quote": follow_up.text })],
     );
@@ -520,9 +520,9 @@ fn topup_format_two_sequence_recovers_block_plan_links_and_rebuild() {
             .all(|q| q.link.is_none()),
         "settled link question must not repeat"
     );
-    assert_eq!(after_follow.st.graph.parents(&ui, Some(&topup)).count(), 1);
+    assert_eq!(after_follow.st.graph.parents(&ui, Some(&harbor)).count(), 1);
     assert_eq!(
-        after_follow.st.graph.parents(&sort, Some(&topup)).count(),
+        after_follow.st.graph.parents(&sort, Some(&harbor)).count(),
         1
     );
 
@@ -598,10 +598,10 @@ fn topup_format_two_sequence_recovers_block_plan_links_and_rebuild() {
     );
     personal::file_note(
         &f.kb,
-        &f.dir.path().join("topup-format-two-resume"),
+        &f.dir.path().join("harbor-format-two-resume"),
         &resumed,
         vec![json!({
-            "type": "item", "op": "status", "item": parent_name, "project": "Topup",
+            "type": "item", "op": "status", "item": parent_name, "project": "Harbor",
             "to_status": "in_progress", "quote": resumed.text,
             "event": {
                 "role": "observed", "basis": "explicit", "when": "2027-01-03",
@@ -623,8 +623,8 @@ fn topup_format_two_sequence_recovers_block_plan_links_and_rebuild() {
     let undo =
         questions::undo_batch(&f.kb, &decision, day_at("2027-01-03") + common::secs(1)).unwrap();
     let undone = Memory::load(&f.kb).unwrap();
-    assert_eq!(undone.st.graph.parents(&ui, Some(&topup)).count(), 0);
-    assert_eq!(undone.st.graph.parents(&sort, Some(&topup)).count(), 0);
+    assert_eq!(undone.st.graph.parents(&ui, Some(&harbor)).count(), 0);
+    assert_eq!(undone.st.graph.parents(&sort, Some(&harbor)).count(), 0);
     assert_eq!(
         questions::derive(&undone.k, &undone.reg, &undone.st)
             .iter()
@@ -634,8 +634,8 @@ fn topup_format_two_sequence_recovers_block_plan_links_and_rebuild() {
     );
     questions::undo_batch(&f.kb, &undo, day_at("2027-01-03") + common::secs(2)).unwrap();
     let redone = Memory::load(&f.kb).unwrap();
-    assert_eq!(redone.st.graph.parents(&ui, Some(&topup)).count(), 1);
-    assert_eq!(redone.st.graph.parents(&sort, Some(&topup)).count(), 1);
+    assert_eq!(redone.st.graph.parents(&ui, Some(&harbor)).count(), 1);
+    assert_eq!(redone.st.graph.parents(&sort, Some(&harbor)).count(), 1);
     assert!(questions::derive(&redone.k, &redone.reg, &redone.st)
         .iter()
         .all(|q| q.link.is_none()));
@@ -649,7 +649,7 @@ fn topup_format_two_sequence_recovers_block_plan_links_and_rebuild() {
     );
     personal::file_note(
         &f.kb,
-        &f.dir.path().join("topup-format-two-stale"),
+        &f.dir.path().join("harbor-format-two-stale"),
         &interloper,
         vec![json!({ "type": "note", "quote": interloper.text })],
     );
@@ -699,8 +699,8 @@ fn topup_format_two_sequence_recovers_block_plan_links_and_rebuild() {
     )
     .unwrap();
     let excluded = Memory::load(&f.kb).unwrap();
-    assert_eq!(excluded.st.graph.parents(&ui, Some(&topup)).count(), 0);
-    assert_eq!(excluded.st.graph.parents(&sort, Some(&topup)).count(), 1);
+    assert_eq!(excluded.st.graph.parents(&ui, Some(&harbor)).count(), 0);
+    assert_eq!(excluded.st.graph.parents(&sort, Some(&harbor)).count(), 1);
     assert!(!pith_core::relationships::active_exclusions(
         &excluded.k.assertions,
         day_at("2027-01-03").date_naive()
@@ -708,12 +708,12 @@ fn topup_format_two_sequence_recovers_block_plan_links_and_rebuild() {
     .is_empty());
     let retry = common::add(
         &f.kb,
-        "Voucher UI is part of Topup voucher feature",
+        "Voucher UI is part of Harbor voucher feature",
         day_at("2027-01-03") + common::secs(6),
     );
     personal::file_note(
         &f.kb,
-        &f.dir.path().join("topup-format-two-exclude"),
+        &f.dir.path().join("harbor-format-two-exclude"),
         &retry,
         vec![json!({ "type": "note", "quote": retry.text })],
     );
@@ -1288,10 +1288,13 @@ fn lexical_search_survives_missing_and_corrupt_semantic_sidecar() {
 #[test]
 fn format_two_seed_keeps_the_same_source_identities() {
     let (_, gapless) = personal::dataset().find(|(_, case)| case.gap == 0).unwrap();
-    for case in [gapless, personal::topup()] {
+    for case in [gapless, personal::harbor()] {
         let format_one = Fixture::seed(&case);
         let format_two = Fixture::seed_with_format(&case, 2);
-        assert!(!format_one.kb.facts_root().join("FORMAT").exists());
+        assert_eq!(
+            std::fs::read_to_string(format_one.kb.facts_root().join("FORMAT")).unwrap(),
+            "1\n"
+        );
         assert_eq!(
             std::fs::read_to_string(format_two.kb.facts_root().join("FORMAT")).unwrap(),
             "2\n"

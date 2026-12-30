@@ -14,6 +14,10 @@ fn init_creates_layout() {
     assert!(std::fs::read_to_string(root.join(".gitignore")).unwrap().contains(".pith/"));
     assert!(root.join("AGENTS.md").is_file());
     assert!(root.join(".git").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("facts/FORMAT")).unwrap(),
+        "2\n"
+    );
     let ents = std::fs::read_to_string(kb.facts_dir().join("entities.jsonl")).unwrap();
     let rows: Vec<serde_json::Value> = ents.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!(rows[0]["op"], "create");
@@ -50,7 +54,7 @@ fn config_defaults_when_missing() {
     assert_eq!(c.batch_max, 10);
     assert!(c.day_first);
     assert_eq!(c.bundle_budget_tokens, 30_000);
-    assert_eq!(c.capture_hotkey, if cfg!(target_os = "macos") { "Ctrl+Alt+P" } else { "Ctrl+Alt+Space" });
+    assert_eq!(c.capture_hotkey, if cfg!(target_os = "macos") { "Ctrl+Alt+Super+N" } else { "Ctrl+Alt+Space" });
     assert_eq!(c.provider, Provider::Connector { id: "claude-code".into(), model: None });
 }
 
@@ -101,6 +105,31 @@ fn invalid_batch_window_secs_rejected() {
     let save_err = c.save_to(&path).unwrap_err().to_string();
     assert!(save_err.contains("batch_window_secs"), "{save_err}");
     assert!(!path.exists());
+}
+
+#[test]
+fn open_upgrades_an_unmarked_knowledge_base_to_format_two() {
+    let d = tempfile::tempdir().unwrap();
+    let kb = Kb::init(d.path(), "Hung", &[]).unwrap();
+    std::fs::remove_file(kb.facts_root().join("FORMAT")).unwrap();
+    assert!(!kb.facts_root().join("FORMAT").exists());
+    Kb::open(d.path()).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(kb.facts_root().join("FORMAT")).unwrap(),
+        "2\n"
+    );
+}
+
+#[test]
+fn open_keeps_an_explicit_format_one_marker() {
+    let d = tempfile::tempdir().unwrap();
+    let kb = Kb::init(d.path(), "Hung", &[]).unwrap();
+    std::fs::write(kb.facts_root().join("FORMAT"), "1\n").unwrap();
+    Kb::open(d.path()).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(kb.facts_root().join("FORMAT")).unwrap(),
+        "1\n"
+    );
 }
 
 #[test]

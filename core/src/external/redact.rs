@@ -379,8 +379,8 @@ mod tests {
 
     #[test]
     fn mixed_scope_is_private() {
-        assert!(!permitted(&["topup"], &["topup", "gift"]));
-        assert!(!permitted(&["topup"], &[]));
-        assert!(permitted(&["topup"], &["topup"]));
+        assert!(!permitted(&["harbor"], &["harbor", "meadow"]));
+        assert!(!permitted(&["harbor"], &[]));
+        assert!(permitted(&["harbor"], &["harbor"]));
     }
 }

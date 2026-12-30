@@ -20,7 +20,7 @@ fn base() -> Registry {
     Registry::from_records(&[
         rec(EntityOp::Create { id: id("person/me"), kind: EntityKind::Person, name: "Hung".into() }, 0, Status::Confirmed),
         rec(EntityOp::Alias { id: id("person/me"), alias: "Hùng Nguyễn".into() }, 0, Status::Confirmed),
-        create("person/nhật-quân", EntityKind::Person, "Nhật Quân", 1),
+        create("person/nhật-khoa", EntityKind::Person, "Nhật Khoa", 1),
         create("person/lộc", EntityKind::Person, "Lộc", 2),
         create("person/alex", EntityKind::Person, "Alex", 3),
         create("person/al", EntityKind::Person, "Al", 4),
@@ -43,10 +43,10 @@ fn owner_alias_resolves_me() {
 
 #[test]
 fn prefix_is_ambiguous() {
-    match base().resolve(EntityKind::Person, "Quân") {
+    match base().resolve(EntityKind::Person, "Khoa") {
         Resolution::Ambiguous { best, candidates } => {
-            assert_eq!(best, id("person/nhật-quân"));
-            assert_eq!(candidates, vec![id("person/nhật-quân")]);
+            assert_eq!(best, id("person/nhật-khoa"));
+            assert_eq!(candidates, vec![id("person/nhật-khoa")]);
         }
         other => panic!("{other:?}"),
     }
@@ -65,8 +65,8 @@ fn diacritic_variant_is_ambiguous_not_known() {
 #[test]
 fn unknown_is_new_with_slug() {
     assert_eq!(
-        Registry::default().resolve(EntityKind::Person, "Nhật  Quân"),
-        Resolution::New(id("person/nhật-quân"))
+        Registry::default().resolve(EntityKind::Person, "Nhật  Khoa"),
+        Resolution::New(id("person/nhật-khoa"))
     );
     assert_eq!(entity_id(EntityKind::Item, "ABC-1506"), id("item/abc-1506"));
 }
@@ -142,7 +142,7 @@ fn corrections_merge_and_confirm() {
 #[test]
 fn retract_entity_removes_it() {
     let mut r = base();
-    let gone = r.get(&id("person/nhật-quân")).unwrap().clone();
+    let gone = r.get(&id("person/nhật-khoa")).unwrap().clone();
     r.apply_corrections(&[Correction {
         id: FactId::new("c1"),
         batch: BatchId::new("b"),

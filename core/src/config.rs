@@ -49,8 +49,8 @@ impl Default for Provider {
 
 fn default_capture_hotkey() -> String {
     // Accelerator form accepted by tauri-plugin-global-shortcut / global-hotkey (e.g. Ctrl+Alt+Space).
-    // Control-Option-Space often switches input sources on macOS.
-    if cfg!(target_os = "macos") { "Ctrl+Alt+P" } else { "Ctrl+Alt+Space" }.into()
+    // macOS uses Control-Command-Space for the emoji picker, and Space chords also switch input sources.
+    if cfg!(target_os = "macos") { "Ctrl+Alt+Super+N" } else { "Ctrl+Alt+Space" }.into()
 }
 
 fn default_timezone() -> String {

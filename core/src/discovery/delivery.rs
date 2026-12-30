@@ -144,15 +144,15 @@ fn live_candidates(kb: &Kb, on: chrono::NaiveDate) -> Result<Vec<Candidate>> {
                 .all(|id| !summaries::is_summary_id(id))
         })
         .filter(|candidate| {
-            if candidate.project.as_deref() != Some("project/topup") {
+            if candidate.project.as_deref() != Some("project/harbor") {
                 return true;
             }
             let folded = crate::text::fold(&candidate.prompt);
-            !folded.contains("gift")
+            !folded.contains("meadow")
                 && candidate
                     .sources
                     .iter()
-                    .all(|id| !crate::text::fold(id).contains("gift"))
+                    .all(|id| !crate::text::fold(id).contains("meadow"))
         })
         .collect())
 }
@@ -190,7 +190,7 @@ fn source_refs(kb: &Kb, ids: &[String]) -> Result<Vec<CardSource>> {
         if summaries::is_summary_id(id) {
             continue;
         }
-        if crate::text::fold(id).contains("gift") {
+        if crate::text::fold(id).contains("meadow") {
             continue;
         }
         let note = if id.starts_with("n_") {

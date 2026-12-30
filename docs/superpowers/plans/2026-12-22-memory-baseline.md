@@ -102,10 +102,10 @@ fn history(size: usize) -> (Vec<Note>, Knowledge) {
     let mut projects = BTreeSet::new();
     for i in 0..size {
         let (project, title) = match i {
-            0 => ("Topup", "Topup voucher UI".to_owned()),
-            1 => ("Topup", "Topup voucher sorting".to_owned()),
-            2 => ("Gift", "Gift voucher UI".to_owned()),
-            3 => ("Topup", "Topup login".to_owned()),
+            0 => ("Harbor", "Harbor voucher UI".to_owned()),
+            1 => ("Harbor", "Harbor voucher sorting".to_owned()),
+            2 => ("Meadow", "Meadow voucher UI".to_owned()),
+            3 => ("Harbor", "Harbor login".to_owned()),
             4 => ("Travel", "Duyệt chi phí công tác".to_owned()),
             5 => ("Travel", "Đặt vé máy bay".to_owned()),
             _ if i % 2 == 0 => ("Ops", format!("Kiểm tra báo cáo {i}")),
@@ -193,10 +193,10 @@ fn bilingual_probe() {
 ```rust
 fn cases() -> Vec<(&'static str, &'static str, Vec<usize>, Vec<usize>)> {
     vec![
-        ("literal", "Topup voucher UI", vec![0], vec![2]),
-        ("topic", "Topup voucher", vec![0, 1], vec![2, 3]),
-        ("filing", "Topup voucher feature stopped by compliance", vec![0, 1], vec![2]),
-        ("mixed", "Voucher Topup bị chặn", vec![0, 1], vec![2]),
+        ("literal", "Harbor voucher UI", vec![0], vec![2]),
+        ("topic", "Harbor voucher", vec![0, 1], vec![2, 3]),
+        ("filing", "Harbor voucher feature stopped by compliance", vec![0, 1], vec![2]),
+        ("mixed", "Voucher Harbor bị chặn", vec![0, 1], vec![2]),
         ("cross_language", "business trip expense approval", vec![4], vec![5]),
     ]
 }
@@ -263,13 +263,13 @@ fn measure(size: usize) {
     index::rebuild(&kb, &k, &notes, &st).unwrap();
     let rebuild_ms = start.elapsed().as_millis();
     let bytes = std::fs::metadata(kb.pith_dir().join("index.sqlite")).unwrap().len();
-    let planner_bytes = ask::plan_request("Topup voucher", &reg, t0().date_naive()).user.len();
+    let planner_bytes = ask::plan_request("Harbor voucher", &reg, t0().date_naive()).user.len();
     let idx = Index::open(&kb).unwrap();
     let start = Instant::now();
-    assert!(!lookup(&idx, &st, &reg, "Topup voucher").is_empty());
+    assert!(!lookup(&idx, &st, &reg, "Harbor voucher").is_empty());
     let first_us = start.elapsed().as_micros();
     let mut times = Vec::new();
-    for term in ["Topup voucher", "inventory", "báo cáo", "chi phí", "missingterm"] {
+    for term in ["Harbor voucher", "inventory", "báo cáo", "chi phí", "missingterm"] {
         let samples = (0..100).map(|_| {
             let start = Instant::now();
             std::hint::black_box(lookup(&idx, &st, &reg, term));
