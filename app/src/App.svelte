@@ -10,6 +10,7 @@
   import Memory from "./lib/Memory.svelte";
   import Library from "./lib/Library.svelte";
   import Settings from "./lib/Settings.svelte";
+  import UpdateBanner from "./lib/UpdateBanner.svelte";
   import ConnectorHelp from "./lib/ConnectorHelp.svelte";
   import {
     captureShow,
@@ -240,6 +241,9 @@
         <span>{hotkeyError}</span>
         <button class="btn btn-sm" type="button" onclick={() => (hotkeyError = "")}>Dismiss</button>
       </div>
+    {/if}
+    {#if !gate}
+      <UpdateBanner />
     {/if}
     {#if gate}
       <header class="topbar">

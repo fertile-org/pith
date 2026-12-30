@@ -453,6 +453,53 @@ export function restartApp(): Promise<void> {
   return invoke("restart_app");
 }
 
+export type UpdateAppInfo = {
+  version: string;
+  platform: string;
+  arch: string;
+  macInPlaceUpdates: boolean;
+  inPlaceUpdates: boolean;
+};
+
+export type UpdateSettings = { automaticUpdates: boolean };
+
+export type UpdateBanner =
+  | { kind: "download"; version: string; url: string; reason?: string }
+  | { kind: "ready"; version: string }
+  | { kind: "linux"; version: string }
+  | { kind: "move"; version: string };
+
+export type UpdateCheck = {
+  status: string;
+  version?: string;
+  reason?: string;
+};
+
+export function updateAppInfo(): Promise<UpdateAppInfo> {
+  return invoke("update_app_info");
+}
+export function getUpdateInfo(): Promise<UpdateBanner | null> {
+  return invoke("get_update_info");
+}
+export function getUpdateSettings(): Promise<UpdateSettings> {
+  return invoke("get_update_settings");
+}
+export function setUpdateSettings(automaticUpdates: boolean): Promise<UpdateSettings> {
+  return invoke("set_update_settings", { automaticUpdates });
+}
+export function checkForUpdates(): Promise<UpdateCheck> {
+  return invoke("check_for_updates");
+}
+export function moveToApplications(): Promise<{ moved: boolean }> {
+  return invoke("move_to_applications");
+}
+export function restartToUpdate(): Promise<void> {
+  return invoke("restart_to_update");
+}
+export function openUpdateUrl(url: string): Promise<void> {
+  return invoke("open_update_url", { url });
+}
+
 export type SemanticStatus = {
   opted_in: boolean;
   paused: boolean;

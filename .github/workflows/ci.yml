@@ -41,6 +41,12 @@ jobs:
       - name: Install frontend
         working-directory: app
         run: npm ci
+      - name: Frontend tests
+        working-directory: app
+        run: npm test
+      - name: Frontend typecheck
+        working-directory: app
+        run: npm run check
       - name: Build desktop app (Linux)
         if: runner.os == 'Linux'
         working-directory: app/src-tauri

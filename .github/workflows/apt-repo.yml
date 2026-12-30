@@ -53,6 +53,12 @@ jobs:
           gh release download "$TAG" --dir artifacts \
             --pattern "Pith-${VERSION}-linux-amd64.deb"
           test -f "artifacts/Pith-${VERSION}-linux-amd64.deb"
+          # Unsigned releases have no updater payloads; latest.json still publishes.
+          gh release download "$TAG" --dir artifacts \
+            --pattern "Pith-${VERSION}-mac-*.app.tar.gz" \
+            --pattern "Pith-${VERSION}-mac-*.app.tar.gz.sig" \
+            --pattern "Pith-${VERSION}-windows-x64.exe" \
+            --pattern "Pith-${VERSION}-windows-x64.exe.sig" || true
       - name: Build the apt repository
         env:
           PITH_APT_SIGNING_KEY: ${{ secrets.PITH_APT_SIGNING_KEY }}
@@ -82,7 +88,30 @@ jobs:
             --passphrase-file "$RUNNER_TEMP/apt-pass"
           rm -f "$RUNNER_TEMP/apt-key.asc" "$RUNNER_TEMP/apt-pass"
           cp app/src-tauri/linux/pith-archive-keyring.gpg site/pith-archive-keyring.gpg
-          printf 'apt.pith.getcoppice.app\n' > site/CNAME
+      - name: Write the update check manifest
+        env:
+          TAG: ${{ steps.rel.outputs.tag }}
+          VERSION: ${{ steps.rel.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p site/updates
+          node scripts/release/updater-feed.mjs \
+            --tag "$TAG" \
+            --repo "$REPO" \
+            --version "$VERSION" \
+            --dir artifacts \
+            --asset-base "https://github.com/${REPO}/releases/download/${TAG}" \
+            --out site/updates/latest.json
+      - name: Write the Pages CNAME
+        env:
+          PITH_UPDATE_BASE: ${{ vars.PITH_UPDATE_BASE }}
+        run: |
+          node --input-type=module <<'EOF'
+          import { writeFileSync } from 'node:fs';
+          import { pagesCname } from './scripts/release/update-endpoints.mjs';
+          writeFileSync('site/CNAME', `${pagesCname(process.env.PITH_UPDATE_BASE)}\n`);
+          EOF
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
