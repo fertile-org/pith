@@ -694,3 +694,38 @@ export function mergeWork(kbPath: string, primary: string, secondary: string, ta
     secondaryVersion: targets[secondary].version,
   });
 }
+
+export type { AppUpdateInfo, UpdateBanner, UpdateCheck } from "./updatesView";
+import type { AppUpdateInfo, UpdateBanner, UpdateCheck } from "./updatesView";
+
+export function updateAppInfo(): Promise<AppUpdateInfo> {
+  return invoke("update_app_info");
+}
+
+export function updateInfo(): Promise<UpdateBanner | null> {
+  return invoke("update_info");
+}
+
+export function updateSettingsGet(): Promise<{ automaticUpdates: boolean }> {
+  return invoke("update_settings_get");
+}
+
+export function updateSettingsSet(automaticUpdates: boolean): Promise<{ automaticUpdates: boolean }> {
+  return invoke("update_settings_set", { automaticUpdates });
+}
+
+export function checkForUpdates(): Promise<UpdateCheck> {
+  return invoke("check_for_updates");
+}
+
+export function restartToUpdate(): Promise<void> {
+  return invoke("restart_to_update");
+}
+
+export function moveToApplications(): Promise<{ moved: boolean }> {
+  return invoke("move_to_applications");
+}
+
+export function openUpdateUrl(url: string): Promise<void> {
+  return invoke("open_update_url", { url });
+}

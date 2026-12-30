@@ -1,4 +1,5 @@
 mod hotkey;
+mod updater;
 mod worker;
 
 use crate::worker::launch_worker;
@@ -1621,15 +1622,19 @@ pub fn run() {
     let state = AppState::new();
     let tick_state = Arc::clone(&state.inner);
     let probe_state = Arc::clone(&state.inner);
+    let updater_state = updater::UpdaterState::new();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .manage(state)
+        .manage(updater_state.clone())
         .setup(move |app| {
             setup_capture_window(app.handle())?;
             setup_tray(app.handle())?;
 
             hotkey::setup(app.handle());
+            updater::setup(app.handle(), &updater_state);
 
             let handle = app.handle().clone();
             let inner = tick_state;
@@ -1736,10 +1741,23 @@ pub fn run() {
             discoveries_open_source,
             capture_show,
             capture_hide,
+            updater::update_app_info,
+            updater::update_info,
+            updater::update_settings_get,
+            updater::update_settings_set,
+            updater::check_for_updates,
+            updater::move_to_applications,
+            updater::restart_to_update,
+            updater::open_update_url,
         ])
         .build(tauri::generate_context!())
         .expect("error while running pith")
         .run(|app, event| {
+            if matches!(event, tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit) {
+                if let Some(updater) = app.try_state::<updater::UpdaterState>() {
+                    updater::install_on_quit(app, &updater);
+                }
+            }
             if matches!(event, tauri::RunEvent::Exit) {
                 if let Some(state) = app.try_state::<AppState>() {
                     if let Ok(mut guard) = state.inner.lock() {

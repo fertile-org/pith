@@ -11,6 +11,7 @@
   import Library from "./lib/Library.svelte";
   import Settings from "./lib/Settings.svelte";
   import ConnectorHelp from "./lib/ConnectorHelp.svelte";
+  import UpdateBanner from "./lib/UpdateBanner.svelte";
   import {
     captureShow,
     hotkeyStatus,
@@ -241,6 +242,7 @@
         <button class="btn btn-sm" type="button" onclick={() => (hotkeyError = "")}>Dismiss</button>
       </div>
     {/if}
+    <UpdateBanner />
     {#if gate}
       <header class="topbar">
         <span class="brand"><img src="/logo.png" alt="" width="24" height="24" /><b>Pith</b></span>

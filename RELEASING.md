@@ -26,6 +26,8 @@ Each installer is uploaded twice (versioned + stable):
 
 `SHA256SUMS` lists both. Stable names keep `releases/latest/download/<file>` fixed across tags.
 
+When `TAURI_SIGNING_PRIVATE_KEY` is set, macOS also uploads `Pith-<version>-mac-<arch>.app.tar.gz` and `.sig`, and Windows uploads `Pith-<version>-windows-x64.exe.sig`. Those payloads stay out of `SHA256SUMS`. Publishing the release writes `updates/latest.json` and, when the payloads exist, `updates/tauri.json` to GitHub Pages at `https://apt.pith.getcoppice.app/updates/`.
+
 ## Signing secrets (optional)
 
 Secrets live on the GitHub Actions **`release`** environment. Use the **same Coppice secret names** so nothing has to be renamed when copying from Coppice:
@@ -37,14 +39,18 @@ Secrets live on the GitHub Actions **`release`** environment. Use the **same Cop
 | `APPLE_API_KEY` | contents of the App Store Connect API key (`.p8`) |
 | `APPLE_API_KEY_ID` | key ID of that API key |
 | `APPLE_API_ISSUER` | issuer ID (UUID) of that API key |
+| `TAURI_SIGNING_PRIVATE_KEY` | Tauri updater private key (`tauri signer generate`) |
+| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | password for that updater key |
 
-The workflow maps those to Tauri’s `APPLE_*` names. Optional repository variable `APPLE_SIGNING_IDENTITY` overrides identity derivation from the imported certificate.
+The workflow maps those to Tauri’s `APPLE_*` names. Optional repository variable `APPLE_SIGNING_IDENTITY` overrides identity derivation from the imported certificate. Optional `PITH_UPDATE_BASE` overrides `https://apt.pith.getcoppice.app`.
+
+macOS in-place updates turn on only when both `CSC_LINK` and `TAURI_SIGNING_PRIVATE_KEY` are present. Windows in-place updates turn on when `TAURI_SIGNING_PRIVATE_KEY` is present. Linux always updates through apt. If the Tauri key is missing, the release still builds and the app offers Download update.
 
 **Human step:** copy the cert / API key material into Pith’s `release` environment yourself — GitHub cannot copy secret values from Coppice.
 
 ### Unsigned builds
 
-If those secrets are missing or empty, macOS builds stay **unsigned** and still succeed. The release notes then include the quarantine / “Open Anyway” install note.
+If those secrets are missing or empty, macOS builds stay **unsigned** and still succeed. The release notes then include the quarantine / “Open Anyway” install note. In-place updates stay off.
 
 ## Apt repository (Linux)
 

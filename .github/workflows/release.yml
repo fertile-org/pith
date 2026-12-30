@@ -32,6 +32,12 @@ name: Release
 #                         → APPLE_API_ISSUER
 # Optional repository variable:
 #   APPLE_SIGNING_IDENTITY  fallback if keychain identity derivation fails
+#   PITH_UPDATE_BASE        https origin for the apt repo and Tauri update feed
+#
+# Tauri updater signatures (macOS + Windows in-place payloads):
+#   TAURI_SIGNING_PRIVATE_KEY
+#   TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+# Missing Tauri keys leave in-place updates off; the build still succeeds.
 
 on:
   push:
@@ -214,22 +220,35 @@ jobs:
           fi
           echo "APPLE_SIGNING_IDENTITY=$identity" >> "$GITHUB_ENV"
           echo "Imported signing identity (name omitted from logs)"
+      - name: Write updater-mode.json
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          PITH_UPDATE_BASE: ${{ vars.PITH_UPDATE_BASE }}
+        run: node scripts/release/updater-mode.mjs --out app/src-tauri/updater-mode.json
       - name: Build installer
         env:
           APPLE_CERTIFICATE: ${{ secrets.CSC_LINK }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           # GHA fills missing secrets with ''; empty values break Tauri signing.
           for var in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_API_KEY \
-                     APPLE_API_KEY_PATH APPLE_API_ISSUER APPLE_SIGNING_IDENTITY; do
+                     APPLE_API_KEY_PATH APPLE_API_ISSUER APPLE_SIGNING_IDENTITY \
+                     TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD; do
             if [ -z "${!var:-}" ]; then
               unset "$var"
             fi
           done
-          npm exec --prefix app -- tauri build --bundles "${{ matrix.bundle }}"
+          extra=()
+          if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] && [ "${{ matrix.bundle }}" != 'deb' ]; then
+            extra+=(--config '{"bundle":{"createUpdaterArtifacts":true}}')
+          fi
+          npm exec --prefix app -- tauri build --bundles "${{ matrix.bundle }}" "${extra[@]}"
       - name: Check apt keyring and stamp Debian Version
         if: matrix.platform == 'linux-amd64'
         env:
@@ -293,7 +312,38 @@ jobs:
             cp "$src" "dist/$versioned"
           fi
           cp "dist/$versioned" "dist/$stable"
-          gh release upload "$TAG" "dist/$versioned" "dist/$stable" --clobber
+          extras=()
+          if [ "$PLATFORM" = 'mac-arm64' ] || [ "$PLATFORM" = 'mac-x64' ]; then
+            while IFS= read -r payload; do
+              extras+=("$payload")
+            done < <(find target app/src-tauri/target -path '*/bundle/macos/*.app.tar.gz' -type f 2>/dev/null | sort)
+            if [ "${#extras[@]}" -gt 0 ]; then
+              payload="${extras[0]}"
+              versioned_payload="dist/Pith-${VERSION}-${PLATFORM}.app.tar.gz"
+              cp "$payload" "$versioned_payload"
+              if [ -f "${payload}.sig" ]; then
+                cp "${payload}.sig" "${versioned_payload}.sig"
+                extras=("$versioned_payload" "${versioned_payload}.sig")
+              else
+                extras=("$versioned_payload")
+              fi
+            fi
+          elif [ "$PLATFORM" = 'windows-x64' ]; then
+            if [ -f "dist/$versioned.sig" ]; then
+              extras=("dist/$versioned.sig")
+            else
+              sig="$(find target app/src-tauri/target -path '*/bundle/nsis/*.exe.sig' -type f 2>/dev/null | sort | head -n 1)"
+              if [ -n "$sig" ]; then
+                cp "$sig" "dist/Pith-${VERSION}-windows-x64.exe.sig"
+                extras=("dist/Pith-${VERSION}-windows-x64.exe.sig")
+              fi
+            fi
+          fi
+          upload=("dist/$versioned" "dist/$stable")
+          if [ "${#extras[@]}" -gt 0 ]; then
+            upload+=("${extras[@]}")
+          fi
+          gh release upload "$TAG" "${upload[@]}" --clobber
 
   finalize:
     needs: [prepare, build]

@@ -168,6 +168,11 @@ kbd { font-family: var(--mono); font-size: 11px; padding: 2px 6px; border: 1px s
   font-size: 13px;
 }
 .banner span { flex: 1; }
+.update-banner { background: var(--accent-soft); color: var(--ink); border-bottom-color: var(--line); }
+.update-guide { display: grid; gap: 10px; }
+.update-guide h2 { margin: 0; font-size: 16px; }
+.linux-command { display: flex; gap: 8px; align-items: flex-start; }
+.linux-command pre { margin: 0; flex: 1; white-space: pre-wrap; word-break: break-all; }
 
 html.capture-window,
 html.capture-window body {

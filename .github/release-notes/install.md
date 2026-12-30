@@ -41,6 +41,10 @@ Then start **Pith** from your applications menu.
 
 Run `Pith-<version>-windows-x64.exe` and follow the installer.
 
+## Updates
+
+Settings › Updates has an **Automatic updates** switch and **Check for updates**. Signed macOS and Windows builds download in the background and install on restart. Unsigned builds offer **Download update**. Linux announces a new version and updates through apt (`sudo apt update && sudo apt install --only-upgrade pith`).
+
 ### Verify the download
 
 Download `SHA256SUMS` next to the installer and run:

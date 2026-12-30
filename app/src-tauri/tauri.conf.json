@@ -24,7 +24,9 @@
   },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": false,
     "targets": ["app", "dmg", "deb", "nsis"],
+    "resources": ["updater-mode.json"],
     "icon": [
       "icons/128x128.png",
       "icons/128x128@2x.png",
@@ -44,6 +46,12 @@
         "postInstallScript": "linux/after-install.sh",
         "postRemoveScript": "linux/after-remove.sh"
       }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDhFQjExNzcwNkQ3RThGRTAKUldUZ2ozNXRjQmV4amhNL3ZxUDNiM3hBNmVSNURTWGd2VXhRdU1uR0dUR1I4aTc2aFBkTjc1WEQK",
+      "endpoints": ["https://apt.pith.getcoppice.app/updates/tauri.json"]
     }
   }
 }

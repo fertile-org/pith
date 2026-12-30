@@ -1,8 +1,9 @@
 name: Apt repository
 
-# Publishes the signed apt repository to GitHub Pages when a release is
-# published, or when someone starts it by hand. Creating a draft does not run
-# it, and this workflow does not create or edit a release.
+# Publishes the signed apt repository and the desktop update feed to GitHub
+# Pages. This runs when a release is published, or when someone starts it by
+# hand. Creating a draft does not run it, and this workflow does not create
+# or edit a release.
 
 on:
   release:
@@ -53,6 +54,12 @@ jobs:
           gh release download "$TAG" --dir artifacts \
             --pattern "Pith-${VERSION}-linux-amd64.deb"
           test -f "artifacts/Pith-${VERSION}-linux-amd64.deb"
+          # Unsigned releases have no Tauri updater payloads.
+          gh release download "$TAG" --dir artifacts \
+            --pattern "Pith-${VERSION}-mac-*.app.tar.gz" \
+            --pattern "Pith-${VERSION}-mac-*.app.tar.gz.sig" \
+            --pattern "Pith-${VERSION}-windows-x64.exe" \
+            --pattern "Pith-${VERSION}-windows-x64.exe.sig" || true
       - name: Build the apt repository
         env:
           PITH_APT_SIGNING_KEY: ${{ secrets.PITH_APT_SIGNING_KEY }}
@@ -83,6 +90,32 @@ jobs:
           rm -f "$RUNNER_TEMP/apt-key.asc" "$RUNNER_TEMP/apt-pass"
           cp app/src-tauri/linux/pith-archive-keyring.gpg site/pith-archive-keyring.gpg
           printf 'apt.pith.getcoppice.app\n' > site/CNAME
+      - name: Write the update check manifest
+        env:
+          TAG: ${{ steps.rel.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: node scripts/release/latest-json.mjs --tag "$TAG" --repo "$REPO" --out site/updates/latest.json
+      - name: Write the Tauri update feed
+        env:
+          TAG: ${{ steps.rel.outputs.tag }}
+          VERSION: ${{ steps.rel.outputs.version }}
+        run: |
+          set -euo pipefail
+          args=(--version "$VERSION" --asset-base "https://github.com/${{ github.repository }}/releases/download/${TAG}" --out site/updates/tauri.json)
+          if [ -f "artifacts/Pith-${VERSION}-mac-arm64.app.tar.gz" ] && [ -f "artifacts/Pith-${VERSION}-mac-arm64.app.tar.gz.sig" ]; then
+            args+=(--darwin-aarch64 "Pith-${VERSION}-mac-arm64.app.tar.gz" --darwin-aarch64-sig "artifacts/Pith-${VERSION}-mac-arm64.app.tar.gz.sig")
+          fi
+          if [ -f "artifacts/Pith-${VERSION}-mac-x64.app.tar.gz" ] && [ -f "artifacts/Pith-${VERSION}-mac-x64.app.tar.gz.sig" ]; then
+            args+=(--darwin-x86_64 "Pith-${VERSION}-mac-x64.app.tar.gz" --darwin-x86_64-sig "artifacts/Pith-${VERSION}-mac-x64.app.tar.gz.sig")
+          fi
+          if [ -f "artifacts/Pith-${VERSION}-windows-x64.exe" ] && [ -f "artifacts/Pith-${VERSION}-windows-x64.exe.sig" ]; then
+            args+=(--windows-x86_64 "Pith-${VERSION}-windows-x64.exe" --windows-x86_64-sig "artifacts/Pith-${VERSION}-windows-x64.exe.sig")
+          fi
+          if [ "${#args[@]}" -eq 6 ]; then
+            echo "No Tauri updater payloads on ${TAG}; tauri.json skipped"
+            exit 0
+          fi
+          node scripts/release/tauri-feed.mjs "${args[@]}"
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
