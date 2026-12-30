@@ -1,4 +1,5 @@
 mod hotkey;
+mod update;
 mod worker;
 
 use crate::worker::launch_worker;
@@ -1624,12 +1625,15 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(state)
         .setup(move |app| {
             setup_capture_window(app.handle())?;
             setup_tray(app.handle())?;
 
             hotkey::setup(app.handle());
+            update::setup(app.handle());
 
             let handle = app.handle().clone();
             let inner = tick_state;
@@ -1736,6 +1740,14 @@ pub fn run() {
             discoveries_open_source,
             capture_show,
             capture_hide,
+            update::engine::update_app_info,
+            update::engine::get_update_info,
+            update::engine::get_update_settings,
+            update::engine::set_update_settings,
+            update::engine::check_for_updates,
+            update::engine::move_to_applications,
+            update::engine::restart_to_update,
+            update::engine::open_update_url,
         ])
         .build(tauri::generate_context!())
         .expect("error while running pith")

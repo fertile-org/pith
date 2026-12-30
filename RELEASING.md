@@ -26,6 +26,16 @@ Each installer is uploaded twice (versioned + stable):
 
 `SHA256SUMS` lists both. Stable names keep `releases/latest/download/<file>` fixed across tags.
 
+When `TAURI_SIGNING_PRIVATE_KEY` is set, the release also uploads the in-place payloads (not listed in `SHA256SUMS`):
+
+| Payload | Signature |
+| --- | --- |
+| `Pith-<version>-mac-arm64.app.tar.gz` | `Pith-<version>-mac-arm64.app.tar.gz.sig` |
+| `Pith-<version>-mac-x64.app.tar.gz` | `Pith-<version>-mac-x64.app.tar.gz.sig` |
+| `Pith-<version>-windows-x64.exe` | `Pith-<version>-windows-x64.exe.sig` |
+
+Publishing the release writes `https://apt.pith.getcoppice.app/updates/latest.json`. That file always has the Coppice-style `tag` / `url` check fields. When the signed payloads are present it also carries Tauri `platforms` entries.
+
 ## Signing secrets (optional)
 
 Secrets live on the GitHub Actions **`release`** environment. Use the **same Coppice secret names** so nothing has to be renamed when copying from Coppice:
@@ -37,6 +47,8 @@ Secrets live on the GitHub Actions **`release`** environment. Use the **same Cop
 | `APPLE_API_KEY` | contents of the App Store Connect API key (`.p8`) |
 | `APPLE_API_KEY_ID` | key ID of that API key |
 | `APPLE_API_ISSUER` | issuer ID (UUID) of that API key |
+| `TAURI_SIGNING_PRIVATE_KEY` | minisign private key from `tauri signer generate` |
+| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | password for that private key |
 
 The workflow maps those to Tauri’s `APPLE_*` names. Optional repository variable `APPLE_SIGNING_IDENTITY` overrides identity derivation from the imported certificate.
 
@@ -45,6 +57,8 @@ The workflow maps those to Tauri’s `APPLE_*` names. Optional repository variab
 ### Unsigned builds
 
 If those secrets are missing or empty, macOS builds stay **unsigned** and still succeed. The release notes then include the quarantine / “Open Anyway” install note.
+
+In-place updates follow the same unsigned path as Coppice. macOS turns them on only when `CSC_LINK` and `TAURI_SIGNING_PRIVATE_KEY` are both set. Windows turns them on when `TAURI_SIGNING_PRIVATE_KEY` is set. Otherwise Settings › Updates offers **Download update**. Linux always updates through apt.
 
 ## Apt repository (Linux)
 

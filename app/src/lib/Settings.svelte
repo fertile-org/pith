@@ -48,6 +48,7 @@
   } from "./commands";
   import Appearance from "./Appearance.svelte";
   import Hotkey from "./Hotkey.svelte";
+  import Updates from "./Updates.svelte";
   import ConnectorHelp from "./ConnectorHelp.svelte";
   import {
     READINESS_LABEL,
@@ -63,7 +64,7 @@
   };
   let { onKbPath }: Props = $props();
 
-  type Tab = "connectors" | "kb" | "filing" | "embeddings" | "summaries" | "discoveries" | "external" | "you" | "appearance";
+  type Tab = "connectors" | "kb" | "filing" | "embeddings" | "summaries" | "discoveries" | "external" | "you" | "appearance" | "updates";
   const TABS: [Tab, string][] = [
     ["connectors", "Connectors"],
     ["kb", "Knowledge base"],
@@ -74,6 +75,7 @@
     ["external", "External access"],
     ["you", "You & hotkey"],
     ["appearance", "Appearance"],
+    ["updates", "Updates"],
   ];
   const FILTERS: [ConnectorFilter, string][] = [
     ["all", "All"],
@@ -593,6 +595,8 @@
           </p>
         {/if}
       </section>
+    {:else if tab === "updates"}
+      <Updates />
     {:else if tab === "appearance"}
       <Appearance />
     {:else if tab === "kb"}

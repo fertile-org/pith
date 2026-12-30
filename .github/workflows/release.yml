@@ -30,8 +30,18 @@ name: Release
 #                         → APPLE_API_KEY  (Tauri: key ID, not file contents)
 #   APPLE_API_ISSUER      issuer UUID
 #                         → APPLE_API_ISSUER
+#   TAURI_SIGNING_PRIVATE_KEY
+#                         minisign private key for Tauri updater artifacts
+#   TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+#                         password for that key
 # Optional repository variable:
 #   APPLE_SIGNING_IDENTITY  fallback if keychain identity derivation fails
+#   PITH_UPDATE_BASE        https origin of the apt/update host
+#
+# In-place updates stay off unless the platform signing secrets are present.
+# macOS needs CSC_LINK and TAURI_SIGNING_PRIVATE_KEY. Windows needs
+# TAURI_SIGNING_PRIVATE_KEY. Missing secrets still produce installers; the
+# app then offers a download link.
 
 on:
   push:
@@ -214,22 +224,43 @@ jobs:
           fi
           echo "APPLE_SIGNING_IDENTITY=$identity" >> "$GITHUB_ENV"
           echo "Imported signing identity (name omitted from logs)"
+      - name: Write updater mode
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          PITH_UPDATE_BASE: ${{ vars.PITH_UPDATE_BASE }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          case "$PLATFORM" in
+            mac-*) platform=darwin ;;
+            windows-*) platform=windows ;;
+            *) platform=linux ;;
+          esac
+          node scripts/release/updater-mode.mjs --platform "$platform" --out app/src-tauri/updater-mode.json
       - name: Build installer
         env:
           APPLE_CERTIFICATE: ${{ secrets.CSC_LINK }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           # GHA fills missing secrets with ''; empty values break Tauri signing.
           for var in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_API_KEY \
-                     APPLE_API_KEY_PATH APPLE_API_ISSUER APPLE_SIGNING_IDENTITY; do
+                     APPLE_API_KEY_PATH APPLE_API_ISSUER APPLE_SIGNING_IDENTITY \
+                     TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD; do
             if [ -z "${!var:-}" ]; then
               unset "$var"
             fi
           done
-          npm exec --prefix app -- tauri build --bundles "${{ matrix.bundle }}"
+          extra=()
+          if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] && [ "${{ matrix.platform }}" != 'linux-amd64' ]; then
+            extra+=(--config '{"bundle":{"createUpdaterArtifacts":true}}')
+          fi
+          npm exec --prefix app -- tauri build --bundles "${{ matrix.bundle }}" "${extra[@]}"
       - name: Check apt keyring and stamp Debian Version
         if: matrix.platform == 'linux-amd64'
         env:
@@ -293,7 +324,31 @@ jobs:
             cp "$src" "dist/$versioned"
           fi
           cp "dist/$versioned" "dist/$stable"
-          gh release upload "$TAG" "dist/$versioned" "dist/$stable" --clobber
+          uploads=("dist/$versioned" "dist/$stable")
+          # Updater payloads stay out of SHA256SUMS, like Coppice macOS zips.
+          if [ "$PLATFORM" = 'mac-arm64' ] || [ "$PLATFORM" = 'mac-x64' ]; then
+            tarball=""
+            while IFS= read -r f; do tarball="$f"; break; done < <(
+              find target app/src-tauri/target -path '*/bundle/macos/*.app.tar.gz' -type f 2>/dev/null | sort)
+            if [ -n "$tarball" ] && [ -f "$tarball.sig" ]; then
+              payload="dist/Pith-${VERSION}-${PLATFORM}.app.tar.gz"
+              cp "$tarball" "$payload"
+              cp "$tarball.sig" "$payload.sig"
+              uploads+=("$payload" "$payload.sig")
+            fi
+          fi
+          if [ "$PLATFORM" = 'windows-x64' ] && [ -f "dist/$versioned.sig" ]; then
+            uploads+=("dist/$versioned.sig")
+          elif [ "$PLATFORM" = 'windows-x64' ]; then
+            sig=""
+            while IFS= read -r f; do sig="$f"; break; done < <(
+              find target app/src-tauri/target -path '*/bundle/nsis/*.exe.sig' -type f 2>/dev/null | sort)
+            if [ -n "$sig" ]; then
+              cp "$sig" "dist/$versioned.sig"
+              uploads+=("dist/$versioned.sig")
+            fi
+          fi
+          gh release upload "$TAG" "${uploads[@]}" --clobber
 
   finalize:
     needs: [prepare, build]
