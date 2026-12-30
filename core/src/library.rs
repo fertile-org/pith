@@ -3,7 +3,7 @@
 use crate::entities::{EntityKind, Registry};
 use crate::ids::{EntityId, FactId, NoteId};
 use crate::inbox::Note;
-use crate::index::{Hit, Index};
+use crate::index::Hit;
 use crate::kb::Kb;
 use crate::questions;
 use crate::records::{Fact, Outcome};
@@ -232,12 +232,47 @@ pub fn state_page(kb: &Kb, rel_path: &str) -> Result<String> {
     std::fs::read_to_string(&canon).with_context(|| format!("reading {}", rel.display()))
 }
 
-/// Thin wrap of [`Index::search`]. Empty query → empty hits.
+/// Discovery search through the shared memory path. Empty query → empty hits.
 pub fn search_notes(kb: &Kb, query: &str, limit: usize) -> Result<Vec<Hit>> {
     if query.trim().is_empty() {
         return Ok(Vec::new());
     }
-    Index::open(kb)?.search(query, limit)
+    let (memory, idx) = crate::memory::consistent(kb)?;
+    let page = memory.search(
+        kb,
+        crate::memory::retrieval::discovery_request(query.to_string(), limit),
+    )?;
+    let mut hits = Vec::new();
+    let mut seen = HashSet::new();
+    for row in page.rows {
+        let (kind, id) = if let Some(fact) = row.id.strip_prefix("fact:") {
+            ("fact", fact.to_string())
+        } else if let Some(note) = row.id.strip_prefix("note:") {
+            ("note", note.to_string())
+        } else if row.id.starts_with("n_") {
+            ("note", row.id.clone())
+        } else if row.id.starts_with("f_") {
+            ("fact", row.id.clone())
+        } else if let Some(note) = row.source_ids.iter().find(|id| id.starts_with("n_")) {
+            ("note", note.clone())
+        } else {
+            continue;
+        };
+        if seen.insert((kind.to_string(), id.clone())) {
+            hits.push(Hit {
+                kind: kind.into(),
+                id,
+                snippet: row.excerpt,
+            });
+        }
+        if hits.len() >= limit {
+            break;
+        }
+    }
+    if hits.is_empty() {
+        return idx.search(query, limit);
+    }
+    Ok(hits)
 }
 
 fn fact_note(state: &State, k: &Knowledge, fact_id: &FactId) -> Result<NoteId> {
@@ -327,9 +362,6 @@ pub fn facts_for_entity(entity: &EntityId, reg: &Registry, state: &State) -> Vec
 
 /// Shared load used by the app bridge.
 pub fn load_world(kb: &Kb) -> Result<(Vec<Note>, Knowledge, Registry, State)> {
-    let notes = crate::inbox::read_all(kb)?;
-    let knowledge = crate::store::load(kb)?;
-    let registry = Registry::from_knowledge(&knowledge);
-    let computed = crate::state::compute(&knowledge, &notes, &registry);
-    Ok((notes, knowledge, registry, computed))
+    let crate::memory::Memory { notes, k, reg, st } = crate::memory::Memory::load(kb)?;
+    Ok((notes, k, reg, st))
 }

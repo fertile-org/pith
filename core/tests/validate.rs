@@ -28,8 +28,8 @@ fn base_entities() -> Vec<EntityRecord> {
         person("person/me", "Hùng"),
         ent(EntityOp::Alias { id: eid("person/me"), alias: "Minh".into() }, Status::Confirmed),
         person("person/lan", "Lan"),
-        person("person/nhật-quân", "Nhật Quân"),
-        person("person/bảo", "Bảo"),
+        person("person/nhật-khoa", "Nhật Khoa"),
+        person("person/huy", "Huy"),
     ]
 }
 fn note(id: &str, text: &str) -> Note {
@@ -37,6 +37,7 @@ fn note(id: &str, text: &str) -> Note {
 }
 fn ctx(notes: &[Note]) -> BatchContext {
     BatchContext {
+        temporal: false,
         notes: notes.iter().map(|n| prepare(n, true)).collect(),
         entities: vec![],
         open_items: vec![],
@@ -182,14 +183,14 @@ fn new_person_unconfirmed_and_created() {
 
 #[test]
 fn ambiguous_person_best_guess() {
-    let n = note("n1", "Quân will fix the build");
+    let n = note("n1", "Khoa will fix the build");
     let v = run(
         &[n],
-        one_fact("n1", json!({"type":"item","op":"assign","item":"fix the build","to":"Quân","quote":"Quân will fix the build"})),
+        one_fact("n1", json!({"type":"item","op":"assign","item":"fix the build","to":"Khoa","quote":"Khoa will fix the build"})),
     );
     let f = facts(&v)[0].clone();
     match &f.body {
-        FactBody::Item { to, .. } => assert_eq!(to, &Some(eid("person/nhật-quân"))),
+        FactBody::Item { to, .. } => assert_eq!(to, &Some(eid("person/nhật-khoa"))),
         _ => panic!(),
     }
     assert!(f.doubts.contains(&Doubt::AmbiguousEntity));
@@ -198,12 +199,12 @@ fn ambiguous_person_best_guess() {
 
 #[test]
 fn ticket_key_from_link_confirmed() {
-    let n = note("n1", "Bảo finished https://jira.example.com/browse/ABC-1506 today");
+    let n = note("n1", "Huy finished https://jira.example.com/browse/ABC-1506 today");
     let v = run(
         &[n],
         one_fact(
             "n1",
-            json!({"type":"item","op":"status","item":"ABC-1506","to_status":"done","quote":"Bảo finished https://jira.example.com/browse/ABC-1506"}),
+            json!({"type":"item","op":"status","item":"ABC-1506","to_status":"done","quote":"Huy finished https://jira.example.com/browse/ABC-1506"}),
         ),
     );
     let created: Vec<_> = v.entities.iter().filter(|e| matches!(&e.op, EntityOp::Create { id, kind: EntityKind::Item, .. } if id.as_str() == "item/abc-1506")).collect();
@@ -311,7 +312,7 @@ fn correction_target_in_recent_is_accepted() {
 
 #[test]
 fn conflicts_become_doubts_and_reasons() {
-    let n = note("n1", "Bảo marked ABC-1 done");
+    let n = note("n1", "Huy marked ABC-1 done");
     let mut k = Knowledge { records: vec![], entities: base_entities(), ..Default::default() };
     k.entities.push(ent(EntityOp::Create { id: eid("item/abc-1"), kind: EntityKind::Item, name: "ABC-1".into() }, Status::Confirmed));
     let create = Fact {
@@ -334,7 +335,7 @@ fn conflicts_become_doubts_and_reasons() {
     let c = ctx(&[n.clone()]);
     let v = run_with(
         &[n],
-        one_fact("n1", json!({"type":"item","op":"status","item":"ABC-1","to_status":"done","quote":"Bảo marked ABC-1 done","speaker":"Bảo"})),
+        one_fact("n1", json!({"type":"item","op":"status","item":"ABC-1","to_status":"done","quote":"Huy marked ABC-1 done","speaker":"Huy"})),
         &reg,
         &st,
         &c,
@@ -357,7 +358,7 @@ fn unsure_flag_makes_unconfirmed() {
 
 #[test]
 fn request_contains_only_context() {
-    let n = note("n1", "Lan is working on ABC-1506 with @Nhật Quân");
+    let n = note("n1", "Lan is working on ABC-1506 with @Nhật Khoa");
     let mut k = Knowledge { records: vec![], entities: base_entities(), ..Default::default() };
     k.entities.push(person("person/zed", "Zed Unrelated"));
     k.entities.push(ent(EntityOp::Create { id: eid("item/abc-1506"), kind: EntityKind::Item, name: "ABC-1506".into() }, Status::Confirmed));
@@ -388,7 +389,7 @@ fn request_contains_only_context() {
     let req = extract::request(&c);
     assert!(req.user.contains("n1"));
     assert!(req.user.contains("Lan"));
-    assert!(req.user.contains("person/nhật-quân"));
+    assert!(req.user.contains("person/nhật-khoa"));
     assert!(req.user.contains("item/abc-1506"));
     assert!(req.user.contains("item/lan-task"), "open item of a mentioned person");
     assert!(!req.user.contains("Zed"), "unrelated entity must be absent");
@@ -490,14 +491,14 @@ fn model_speaker_absent_from_note_is_flagged() {
 
 fn nickname_batch() -> (Vec<Note>, serde_json::Value) {
     let notes = vec![
-        note("n1", "@Nhật Quân làm API export ABC-1540 nhé"),
-        note("n2", "nhắc Quân review PR của Bảo trước thứ 6"),
+        note("n1", "@Nhật Khoa làm API export ABC-1540 nhé"),
+        note("n2", "nhắc Khoa review PR của Huy trước thứ 6"),
     ];
     let out = json!({"notes":[
         {"note":"n1","no_facts":false,"corrections":[],"facts":[
-            {"type":"item","op":"assign","item":"ABC-1540","to":"Nhật Quân","quote":"@Nhật Quân làm API export ABC-1540 nhé"}]},
+            {"type":"item","op":"assign","item":"ABC-1540","to":"Nhật Khoa","quote":"@Nhật Khoa làm API export ABC-1540 nhé"}]},
         {"note":"n2","no_facts":false,"corrections":[],"facts":[
-            {"type":"item","op":"create","item":"review PR của Bảo","to":"Quân","quote":"nhắc Quân review PR của Bảo"}]}
+            {"type":"item","op":"create","item":"review PR của Huy","to":"Khoa","quote":"nhắc Khoa review PR của Huy"}]}
     ]});
     (notes, out)
 }
@@ -513,13 +514,13 @@ fn second_fact_to(v: &Validated) -> (Option<EntityId>, Vec<Doubt>) {
 #[test]
 fn nickname_resolves_to_person_created_earlier_in_the_same_batch() {
     let (notes, out) = nickname_batch();
-    // Nhật Quân is not in the registry yet: the first fact creates him.
-    let reg = Registry::from_records(&base_entities().into_iter().filter(|e| !format!("{e:?}").contains("nhật-quân")).collect::<Vec<_>>());
+    // Nhật Khoa is not in the registry yet: the first fact creates him.
+    let reg = Registry::from_records(&base_entities().into_iter().filter(|e| !format!("{e:?}").contains("nhật-khoa")).collect::<Vec<_>>());
     let v = run_with(&notes, out, &reg, &State::default(), &ctx(&notes));
     let (to, doubts) = second_fact_to(&v);
-    assert_eq!(to, Some(eid("person/nhật-quân")));
+    assert_eq!(to, Some(eid("person/nhật-khoa")));
     assert!(doubts.contains(&Doubt::AmbiguousEntity), "{doubts:?}");
-    assert!(!v.entities.iter().any(|e| format!("{e:?}").contains("person/quân")), "{:?}", v.entities);
+    assert!(!v.entities.iter().any(|e| format!("{e:?}").contains("person/khoa")), "{:?}", v.entities);
 }
 
 #[test]
@@ -527,7 +528,7 @@ fn nickname_resolves_to_person_from_an_earlier_batch() {
     let (notes, out) = nickname_batch();
     let v = run_with(&notes, out, &registry(), &State::default(), &ctx(&notes));
     let (to, doubts) = second_fact_to(&v);
-    assert_eq!(to, Some(eid("person/nhật-quân")));
+    assert_eq!(to, Some(eid("person/nhật-khoa")));
     assert!(doubts.contains(&Doubt::AmbiguousEntity), "{doubts:?}");
 }
 
@@ -681,8 +682,8 @@ fn mention_on_another_speakers_line_stays_unconfirmed() {
 
 #[test]
 fn mention_does_not_override_ambiguity_with_an_existing_person() {
-    let n = note("n1", "@Quân please fix ABC-1");
-    let v = run(&[n], one_fact("n1", json!({"type":"item","op":"assign","item":"ABC-1","to":"Quân","quote":"@Quân please fix ABC-1"})));
+    let n = note("n1", "@Khoa please fix ABC-1");
+    let v = run(&[n], one_fact("n1", json!({"type":"item","op":"assign","item":"ABC-1","to":"Khoa","quote":"@Khoa please fix ABC-1"})));
     assert!(facts(&v)[0].doubts.contains(&Doubt::AmbiguousEntity));
 }
 
@@ -708,8 +709,8 @@ fn capture_date_is_not_trusted_when_the_note_names_another_date() {
 fn extraction_examples_keep_completed_work_and_release_impact_distinct() {
     // Check the actual example facts supplied to the model against the validator.
     let notes = [
-        note("n1", "This week Quan completed: - Topup voucher UI, released"),
-        note("n2", "Released Topup voucher UI to all users, reducing checkout time"),
+        note("n1", "This week Khoa completed: - Harbor voucher UI, released"),
+        note("n2", "Released Harbor voucher UI to all users, reducing checkout time"),
     ];
     let req = extract::request(&ctx(&notes));
     let examples = notes.each_ref().map(|note| {
@@ -727,19 +728,19 @@ fn extraction_examples_keep_completed_work_and_release_impact_distinct() {
     assert_eq!(fs.len(), 2);
     assert!(matches!(&fs[0].body, FactBody::Item {
         op: ItemOp::Create, to: Some(owner), to_status: Some(ItemStatus::Done), ..
-    } if owner == &eid("person/quan")));
+    } if owner == &eid("person/nhật-khoa")));
     assert!(matches!(&fs[1].body, FactBody::Shipped { what, impact: Some(impact), .. }
-        if what == "Topup voucher UI" && impact == "reducing checkout time"));
+        if what == "Harbor voucher UI" && impact == "reducing checkout time"));
 }
 
 #[test]
 fn explicit_future_due_date_does_not_contradict_todays_status() {
-    let quote = "Topup voucher feature is stopped by compliance, restart on 1/1/2027";
+    let quote = "Harbor voucher feature is stopped by compliance, restart on 1/1/2027";
     let n = note("n1", quote);
     let v = run(&[n], json!({"notes":[{"note":"n1","facts":[
-        {"type":"item","op":"status","item":"Topup voucher feature","to_status":"blocked",
-         "quote":"Topup voucher feature is stopped by compliance","when":"2026-12-12"},
-        {"type":"item","op":"due","item":"Topup voucher feature","due":"2027-01-01",
+        {"type":"item","op":"status","item":"Harbor voucher feature","to_status":"blocked",
+         "quote":"Harbor voucher feature is stopped by compliance","when":"2026-12-12"},
+        {"type":"item","op":"due","item":"Harbor voucher feature","due":"2027-01-01",
          "quote":quote,"when":"2026-12-12"}
     ]}]}));
     assert_eq!(facts(&v).len(), 2);

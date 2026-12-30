@@ -184,12 +184,12 @@ describe("resolveFactId", () => {
 
 it("keeps structured task fields separate from the title and citation", () => {
   const view = buildAnswerView({ summary: "", claims: [{ text: "Cleanup", cites: ["f_1"] }] }, {
-    items: [{ id: "f_1", kind: "fact", text: "item create Cleanup to Quân status done project Topup",
+    items: [{ id: "f_1", kind: "fact", text: "item create Cleanup to Khoa status done project Harbor",
       confirmed: true, date: null, quote: null, facts: ["f_1"],
-      fields: { title: "Cleanup", owner: "Quân", project: "Topup", status: "done" } }],
+      fields: { title: "Cleanup", owner: "Khoa", project: "Harbor", status: "done" } }],
     truncated: null,
   });
-  expect(view.rows[0]?.cells).toMatchObject({ title: "Cleanup", owner: "Quân", project: "Topup", status: "done" });
+  expect(view.rows[0]?.cells).toMatchObject({ title: "Cleanup", owner: "Khoa", project: "Harbor", status: "done" });
   expect(view.rows[0]?.citeIds).toEqual(["f_1"]);
   expect(view.columns.map(c => c.key)).toContain("owner");
 });

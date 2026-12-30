@@ -27,12 +27,12 @@ fn ticket_keys_from_urls_deduped_in_order() {
 
 #[test]
 fn mentions_stop_at_non_uppercase_word() {
-    let p = prepare(&note("@Nhật Quân @Lan có 2 cái task"), true);
-    assert_eq!(p.mentions, vec!["Nhật Quân", "Lan"]);
-    let p = prepare(&note("@Minh ơi, nhờ @Bảo."), true);
-    assert_eq!(p.mentions, vec!["Minh", "Bảo"]);
+    let p = prepare(&note("@Nhật Khoa @Lan có 2 cái task"), true);
+    assert_eq!(p.mentions, vec!["Nhật Khoa", "Lan"]);
+    let p = prepare(&note("@Minh ơi, nhờ @Huy."), true);
+    assert_eq!(p.mentions, vec!["Minh", "Huy"]);
     let p = prepare(&note(&fixture("assign.md")), true);
-    assert_eq!(p.mentions, vec!["Nhật Quân", "Lan", "Bảo", "Minh"]);
+    assert_eq!(p.mentions, vec!["Nhật Khoa", "Lan", "Huy", "Minh"]);
 }
 
 #[test]
@@ -94,9 +94,9 @@ fn over_captured_mention_is_kept_as_written() {
 
 #[test]
 fn owner_mentions_exclude_other_speakers_lines() {
-    let p = prepare(&note("@Bảo look at this\n[08/12/2026 14:16] Minh: @Lan ok"), true);
-    assert_eq!(p.mentions, vec!["Bảo", "Lan"]);
-    assert_eq!(p.owner_mentions, vec!["Bảo"]);
+    let p = prepare(&note("@Huy look at this\n[08/12/2026 14:16] Minh: @Lan ok"), true);
+    assert_eq!(p.mentions, vec!["Huy", "Lan"]);
+    assert_eq!(p.owner_mentions, vec!["Huy"]);
     let p = prepare(&note("hi @Lan"), true);
     assert_eq!(p.owner_mentions, vec!["Lan"]);
 }

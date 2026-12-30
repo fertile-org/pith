@@ -2,6 +2,8 @@
 
 Tag-driven draft releases. Pushing `vX.Y.Z` or `vX.Y.Z-rc.N` runs `.github/workflows/release.yml`, which builds four installers into a **draft** GitHub Release. A maintainer reviews the draft and clicks Publish.
 
+Default release builds omit the `external-memory` feature and expose no external stdio or MCP command. Do not ship a real-client connection without a separate approval of the tested build and exposure preview. To roll back external access, revoke grants, terminate sessions, clear device-local audit metadata, and disable the feature. Local capture, internal JSON investigation, and Ask must keep working.
+
 ## Cut a release
 
 ```sh

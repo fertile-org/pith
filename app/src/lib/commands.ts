@@ -76,7 +76,104 @@ export type Question = {
   entity: string | null;
   name: string | null;
   facts: string[];
-  options: { label: string }[];
+  options: QuestionOption[];
+  link?: LinkQuestion | null;
+};
+
+export type QuestionOption = {
+  label: string;
+  picked?: string[] | null;
+  dismiss?: boolean;
+  merge_into?: string | null;
+};
+
+export type SourceExcerpt = { note: string; quote: string; fact: string | null; historical?: boolean };
+export type LinkCandidate = {
+  assertion: string;
+  child: string;
+  child_name: string;
+  parent: string;
+  parent_name: string;
+  explicit: boolean;
+  facts: string[];
+  excerpts: SourceExcerpt[];
+};
+export type LinkQuestion = {
+  project: string | null;
+  parent: string;
+  revision: string;
+  candidate_ids: string[];
+  candidates: LinkCandidate[];
+};
+
+export type MemoryFilter = { project?: string; kind?: string; confirmed?: boolean; search?: string };
+export type MemoryEntry = {
+  key: string;
+  assertion: string | null;
+  batch: string | null;
+  kind: string;
+  belief: string;
+  reason: string | null;
+  project: string | null;
+  confirmed: boolean;
+  active: boolean;
+  origin: string | null;
+  basis: string | null;
+  excerpts: SourceExcerpt[];
+  at: string;
+  affected: string[];
+  offer_exclusion: boolean;
+};
+export type MemoryList = {
+  entries: MemoryEntry[];
+  entities: EntityLists;
+  undoable: string[];
+  writable: boolean;
+};
+export type AssertionBody =
+  | { kind: "alias" | "subtype" | "preference"; subject: string; value: string }
+  | { kind: "part_of" | "related_to" | "depends_on" | "supersedes"; from: string; to: string }
+  | { kind: "blocked_by"; from: string; to: string | null; reason?: string | null };
+export type DecisionPreview = {
+  revision: string;
+  candidate_ids: string[];
+  candidates: MemoryEntry[];
+  offer_exclusion: boolean;
+  body: AssertionBody | null;
+};
+export type DecisionRequest = {
+  expected_revision: string;
+  candidate_ids: string[];
+  confirm?: string[];
+  reject?: string[];
+  dismiss?: string[];
+  forget?: string[];
+  exclude?: boolean;
+};
+export type RegistryAction = "confirm" | "reject" | "forget" | "exclude";
+export type RegistryPreview = {
+  revision: string;
+  entry: MemoryEntry;
+  actions: RegistryAction[];
+};
+type MergeRequest = { from: string; into: string; revision: string };
+export type IdentityImpact = MergeRequest & {
+  from_name: string;
+  into_name: string;
+  compatible: boolean;
+  reversible: boolean;
+  cycle_risk: boolean;
+  aliases_added: string[];
+  aliases_removed: string[];
+  affected_facts: string[];
+  affected_relationships: string[];
+  status_before: string | null;
+  status_after: string | null;
+  project_before: string | null;
+  project_after: string | null;
+  due_before: string | { from: string; to: string } | null;
+  due_after: string | { from: string; to: string } | null;
+  warnings: string[];
 };
 
 export type Batch = { batch: string };
@@ -142,8 +239,50 @@ export function questionsList(): Promise<Question[]> {
   return invoke("questions_list");
 }
 
-export function questionsAnswer(questionId: string, optionIndex: number): Promise<Batch> {
-  return invoke("questions_answer", { questionId, optionIndex });
+export function questionsAnswer(questionId: string, optionIndex: number, merge?: MergeRequest): Promise<Batch> {
+  return invoke("questions_answer", { questionId, optionIndex, merge });
+}
+
+export function questionsLinkPreview(questionId: string, link: LinkQuestion): Promise<LinkQuestion> {
+  return invoke("questions_link_preview", { questionId, revision: link.revision, candidateIds: [...link.candidate_ids] });
+}
+
+export function questionsLinkSave(questionId: string, link: LinkQuestion, picked: string[], dismiss: boolean): Promise<Batch> {
+  return invoke("questions_link_save", {
+    questionId, revision: link.revision, candidateIds: [...link.candidate_ids], picked: [...picked], dismiss,
+  });
+}
+
+export function memoryList(filter: MemoryFilter): Promise<MemoryList> {
+  return invoke("memory_list", { filter });
+}
+
+export function memoryPreview(candidateIds: string[]): Promise<DecisionPreview> {
+  return invoke("memory_preview", { candidateIds });
+}
+
+export function memoryDecide(request: DecisionRequest): Promise<Batch> {
+  return invoke("memory_decide", { write: { action: "decide", request } });
+}
+
+export function memoryRegistryPreview(key: string): Promise<RegistryPreview> {
+  return invoke("memory_registry_preview", { key });
+}
+
+export function memoryRegistryDecide(key: string, revision: string, decision: RegistryAction): Promise<Batch> {
+  return invoke("memory_decide", { write: { action: "registry", key, revision, decision } });
+}
+
+export function memoryEdit(expected_revision: string, target: string, body: AssertionBody): Promise<Batch> {
+  return invoke("memory_decide", { write: { action: "edit", request: { expected_revision, target, body } } });
+}
+
+export function memoryIdentityPreview(from: string, into: string): Promise<IdentityImpact> {
+  return invoke("memory_identity_preview", { from, into });
+}
+
+export function memoryMerge({ from, into, revision }: MergeRequest): Promise<Batch> {
+  return invoke("memory_decide", { write: { action: "merge", request: { from, into, revision } } });
 }
 
 export function factRetract(factId: string): Promise<Batch> {
@@ -312,6 +451,205 @@ export function setCaptureHotkey(shortcut: string): Promise<void> {
 }
 export function restartApp(): Promise<void> {
   return invoke("restart_app");
+}
+
+export type SemanticStatus = {
+  opted_in: boolean;
+  paused: boolean;
+  deferred: boolean;
+  disabled: boolean;
+  downloaded: boolean;
+  download_bytes: number;
+  license: string;
+  storage_bytes: number;
+  provider: string;
+  progress_bytes: number;
+  progress_total: number;
+  error: string | null;
+};
+
+export function semanticStatus(): Promise<SemanticStatus> {
+  return invoke("semantic_status");
+}
+export function semanticDownload(): Promise<SemanticStatus> {
+  return invoke("semantic_download");
+}
+export function semanticPause(): Promise<SemanticStatus> {
+  return invoke("semantic_pause");
+}
+export function semanticRetry(): Promise<SemanticStatus> {
+  return invoke("semantic_retry");
+}
+export function semanticDefer(): Promise<SemanticStatus> {
+  return invoke("semantic_defer");
+}
+export function semanticDisable(): Promise<SemanticStatus> {
+  return invoke("semantic_disable");
+}
+export function semanticRemove(): Promise<SemanticStatus> {
+  return invoke("semantic_remove");
+}
+
+export type SummaryControl = {
+  enabled: boolean;
+  paused: boolean;
+  generation: boolean;
+  pending: number;
+};
+
+export type SummarySentence = {
+  role: string;
+  text: string;
+  cites: string[];
+  notes: string[];
+  uncertain: boolean;
+};
+
+export type InspectSummary = {
+  id: string;
+  scope: string;
+  project: string | null;
+  window: [string, string];
+  updated_at: string;
+  uncertainty: boolean;
+  sentences: SummarySentence[];
+};
+
+export function summariesStatus(): Promise<SummaryControl> {
+  return invoke("summaries_status");
+}
+export function summariesEnable(): Promise<SummaryControl> {
+  return invoke("summaries_enable");
+}
+export function summariesDisable(): Promise<SummaryControl> {
+  return invoke("summaries_disable");
+}
+export function summariesPause(): Promise<SummaryControl> {
+  return invoke("summaries_pause");
+}
+export function summariesResume(): Promise<SummaryControl> {
+  return invoke("summaries_resume");
+}
+export function summariesRebuild(): Promise<SummaryControl> {
+  return invoke("summaries_rebuild");
+}
+export function summariesClearCache(): Promise<SummaryControl> {
+  return invoke("summaries_clear_cache");
+}
+export function summariesList(): Promise<InspectSummary[]> {
+  return invoke("summaries_list");
+}
+export function summariesRegenerate(scope: string, from: string, to: string): Promise<InspectSummary[]> {
+  return invoke("summaries_regenerate", { scope, from, to });
+}
+
+export type ExternalSession = {
+  recipient: string;
+  kb: string;
+  projects: string[];
+  operations: string[];
+  fields: string[];
+  expires: number;
+  revision: string;
+};
+
+export type ExternalStatus = {
+  available: boolean;
+  transport_enabled: boolean;
+  binding_available: boolean;
+  feature_enabled: boolean;
+  sessions: ExternalSession[];
+  approved_fields: string[];
+  recipient: string | null;
+};
+
+export function externalStatus(): Promise<ExternalStatus> {
+  return invoke("external_status");
+}
+export function externalRevoke(): Promise<ExternalStatus> {
+  return invoke("external_revoke");
+}
+export function externalLock(): Promise<ExternalStatus> {
+  return invoke("external_lock");
+}
+
+export type CardSource = { id: string; note: string | null };
+export type FollowUpCard = {
+  key: string;
+  trigger: string;
+  target: string;
+  evidence_revision: string;
+  occurrence: string;
+  kind: string;
+  prompt: string;
+  uncertain: boolean;
+  sources: CardSource[];
+  project: string | null;
+  local_date: string;
+  question_id: string | null;
+};
+export type OwnerDecision = {
+  kind: string;
+  target: string;
+  key: { trigger: string; target: string; evidence_revision: string; occurrence: string } | null;
+  batch: string | null;
+};
+export type DiscoveryStatus = {
+  enabled: boolean;
+  paused: boolean;
+  device: string;
+  selected_device: string | null;
+  epoch: number;
+  quiet_start: number;
+  quiet_end: number;
+  timezone: string;
+  projects: string[];
+  pending: number;
+  shown_today: number;
+  last_decision: OwnerDecision | null;
+};
+
+export function discoveriesStatus(): Promise<DiscoveryStatus> {
+  return invoke("discoveries_status");
+}
+export function discoveriesEnable(): Promise<DiscoveryStatus> {
+  return invoke("discoveries_enable");
+}
+export function discoveriesDisable(): Promise<DiscoveryStatus> {
+  return invoke("discoveries_disable");
+}
+export function discoveriesPause(): Promise<DiscoveryStatus> {
+  return invoke("discoveries_pause");
+}
+export function discoveriesResume(): Promise<DiscoveryStatus> {
+  return invoke("discoveries_resume");
+}
+export function discoveriesSetQuiet(start: number, end: number): Promise<DiscoveryStatus> {
+  return invoke("discoveries_set_quiet", { start, end });
+}
+export function discoveriesSelectProjects(projects: string[]): Promise<DiscoveryStatus> {
+  return invoke("discoveries_select_projects", { projects });
+}
+export function discoveriesCard(): Promise<FollowUpCard | null> {
+  return invoke("discoveries_card");
+}
+export function discoveriesDismiss(key: string): Promise<OwnerDecision> {
+  return invoke("discoveries_dismiss", { key });
+}
+export function discoveriesSnooze(key: string, untilUtc?: number): Promise<OwnerDecision> {
+  return invoke("discoveries_snooze", { key, untilUtc: untilUtc ?? null });
+}
+export function discoveriesStop(target: string): Promise<OwnerDecision> {
+  return invoke("discoveries_stop", { target });
+}
+export function discoveriesExclude(questionId: string): Promise<OwnerDecision> {
+  return invoke("discoveries_exclude", { questionId });
+}
+export function discoveriesUndo(): Promise<OwnerDecision | null> {
+  return invoke("discoveries_undo");
+}
+export function discoveriesOpenSource(sourceId: string): Promise<string> {
+  return invoke("discoveries_open_source", { sourceId });
 }
 
 export type WorkMerge = { primary: string; secondary: string; batch: string };

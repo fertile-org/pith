@@ -4,7 +4,7 @@
       "cites": [
         "row:item/abc-1506"
       ],
-      "text": "Nhật Quân là người giữ (owner) ABC-1506."
+      "text": "Nhật Khoa là người giữ (owner) ABC-1506."
     },
     {
       "cites": [
@@ -15,10 +15,10 @@
   ],
   "data": {
     "item": "ABC-1506",
-    "owner": "Nhật Quân",
+    "owner": "Nhật Khoa",
     "since": "2026-12-08",
     "status": "in_progress"
   },
   "suggested_view": "state/items",
-  "summary": "Theo ghi chú của bạn, ABC-1506 do Nhật Quân giữ và ở trạng thái in_progress từ 2026-12-08. Thông tin này chưa được xác nhận."
+  "summary": "Theo ghi chú của bạn, ABC-1506 do Nhật Khoa giữ và ở trạng thái in_progress từ 2026-12-08. Thông tin này chưa được xác nhận."
 }

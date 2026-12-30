@@ -64,6 +64,11 @@ impl ConnectorModel {
     }
 }
 
+/// Native memory reads stay on JSON unless this connector/version is verified.
+pub fn memory_reads_use_json(id: &str, version: Option<&str>) -> bool {
+    crate::memory_adapter::transport_for(id, version) == crate::memory_adapter::Transport::Json
+}
+
 fn parse(id: &str, raw: &str) -> Vec<String> {
     let mut ids: Vec<String> = if id == crate::CODEX {
         let value: serde_json::Value = serde_json::from_str(raw).unwrap_or_default();

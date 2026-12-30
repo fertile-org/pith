@@ -82,8 +82,7 @@ fn knowledge_from(facts: Vec<Fact>, ents: Vec<EntityRecord>, filed: Vec<FiledLin
         records: facts.into_iter().map(Record::Fact).collect(),
         entities: ents,
         filed,
-        batch_ends: Default::default(),
-        warnings: vec![],
+        ..Knowledge::default()
     }
 }
 
@@ -92,7 +91,7 @@ fn status_matrix_queued_filed_needs_yes_no_failed() {
     let notes = vec![
         hand_note("n_queued", "d1", ts(12, 10, 0), "still waiting"),
         hand_note("n_filed", "d1", ts(12, 11, 0), "Alex takes ABC"),
-        hand_note("n_doubt", "d1", ts(12, 12, 0), "Quân takes ABC"),
+        hand_note("n_doubt", "d1", ts(12, 12, 0), "Khoa takes ABC"),
         hand_note("n_failed", "d1", ts(12, 13, 0), "broken note"),
     ];
     let ents = vec![
@@ -194,6 +193,7 @@ fn fixtures_public_ledger_status_and_facts_after_replay() {
         let dir = tempfile::tempdir().unwrap();
         ids::with_seed(eval::seed_for(&case), || {
             let kb = Kb::init_with_device(&dir.path().join("kb"), "Minh", &[], "d_evalcasedevic").unwrap();
+            std::fs::write(kb.facts_root().join("FORMAT"), "1\n").unwrap();
             let batch: Vec<Note> = parsed
                 .iter()
                 .map(|(at, text)| inbox::append(&kb, text, *at).unwrap())
@@ -251,22 +251,22 @@ fn vietnamese_search_keeps_diacritics() {
     let (dir, kb) = setup();
     let note = add(
         &kb,
-        "@Nhật Quân làm API export ABC-1540 nhé",
+        "@Nhật Khoa làm API export ABC-1540 nhé",
         t0(),
     );
     let reply = json!({"notes":[
         {"note": note.id, "no_facts": false, "corrections": [], "facts": [
-            {"type":"item","op":"assign","item":"ABC-1540","to":"Nhật Quân","quote":"@Nhật Quân làm API export ABC-1540 nhé"}
+            {"type":"item","op":"assign","item":"ABC-1540","to":"Nhật Khoa","quote":"@Nhật Khoa làm API export ABC-1540 nhé"}
         ]}
     ]});
     let report = file(&kb, &dir.path().join("rec"), &[note.clone()], reply, t0() + secs(600));
     assert!(report.failed.is_empty(), "{:?}", report.failed);
 
     // Diacritics are kept (remove_diacritics 0); searching with the exact token finds the note.
-    let hits = library::search_notes(&kb, "Quân", 10).unwrap();
+    let hits = library::search_notes(&kb, "Khoa", 10).unwrap();
     assert!(
         hits.iter().any(|h| h.kind == "note" && h.id == note.id.as_str()),
-        "expected note hit for Quân, got {hits:?}"
+        "expected note hit for Khoa, got {hits:?}"
     );
     let hits2 = Index::open(&kb).unwrap().search("Nhật", 10).unwrap();
     assert!(
@@ -280,26 +280,29 @@ fn vietnamese_search_keeps_diacritics() {
 fn state_page_and_cite_resolve() {
     let (dir, kb) = setup();
     let notes = vec![
-        add(&kb, "Alex will fix PROJ-12 the login bug by Friday", t0()),
+        add(&kb, "Alex is fixing PROJ-12 the login bug by Friday", t0()),
         add(&kb, "Decision: we use weekly releases from now on", t0() + secs(1)),
     ];
     let reply = json!({"notes":[
         {"note": notes[0].id, "no_facts": false, "corrections": [], "facts": [
-            {"type":"item","op":"create","item":"PROJ-12","text":"Fix the login bug","quote":"fix PROJ-12 the login bug"},
-            {"type":"item","op":"assign","item":"PROJ-12","to":"Alex","quote":"Alex will fix"}]},
+            {"type":"item","op":"create","item":"PROJ-12","text":"Fix the login bug","quote":"fixing PROJ-12 the login bug"},
+            {"type":"item","op":"assign","item":"PROJ-12","to":"Alex","quote":"Alex is fixing"}]},
         {"note": notes[1].id, "no_facts": false, "corrections": [], "facts": [
             {"type":"decision","op":"make","text":"Use weekly releases","quote":"we use weekly releases"}]}
     ]});
     file(&kb, &dir.path().join("rec"), &notes, reply, t0() + secs(600));
 
-    let page = library::state_page(&kb, "state/people/alex.md").unwrap();
+    let (_n, k, reg, st) = library::load_world(&kb).unwrap();
+    let ents = library::list_entities(&reg, &st);
+    let alex = ents
+        .people
+        .iter()
+        .find(|p| p.name == "Alex" && p.state_path.is_some())
+        .expect("Alex person page");
+    let page = library::state_page(&kb, alex.state_path.as_ref().unwrap()).unwrap();
     assert!(page.contains("Alex"));
     assert!(library::state_page(&kb, "../etc/passwd").is_err());
     assert!(library::state_page(&kb, "state/people/missing.md").is_err());
-
-    let (_n, k, reg, st) = library::load_world(&kb).unwrap();
-    let ents = library::list_entities(&reg, &st);
-    assert!(ents.people.iter().any(|p| p.name == "Alex" && p.state_path.is_some()));
 
     let note_cite = library::note_id_for_cite(notes[0].id.as_str(), &st, &k, &[]).unwrap();
     assert_eq!(note_cite, notes[0].id);

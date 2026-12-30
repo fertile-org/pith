@@ -47,9 +47,9 @@ Completed work and releases:
   release alongside the task with its own quote and any stated impact.
 
 Example facts for a newly reported task:
-[{"type":"item","op":"create","item":"Topup voucher UI","to":"Quan","to_status":"done","when_text":"This week","quote":"This week Quan completed: - Topup voucher UI, released"}]
+[{"type":"item","op":"create","item":"Harbor voucher UI","to":"Khoa","to_status":"done","when_text":"This week","quote":"This week Khoa completed: - Harbor voucher UI, released"}]
 Example facts for a separate rollout:
-[{"type":"shipped","what":"Topup voucher UI","impact":"reducing checkout time","quote":"Released Topup voucher UI to all users, reducing checkout time"}]
+[{"type":"shipped","what":"Harbor voucher UI","impact":"reducing checkout time","quote":"Released Harbor voucher UI to all users, reducing checkout time"}]
 
 Corrections: emit one only when a note explicitly corrects earlier knowledge. Each is
 `{"op":"retract","fact":<fact id from the context>,"quote":<exact quote from this note>}` or

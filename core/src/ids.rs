@@ -34,6 +34,7 @@ macro_rules! id_type {
 
 id_type!(NoteId);
 id_type!(FactId);
+id_type!(AssertionId);
 id_type!(BatchId);
 id_type!(EntityId);
 
@@ -74,6 +75,10 @@ pub fn new_note_id(at: NaiveDateTime) -> NoteId {
 
 pub fn new_fact_id() -> FactId {
     FactId(format!("f_{}", random_suffix()))
+}
+
+pub fn new_assertion_id() -> AssertionId {
+    AssertionId(format!("a_{}", random_suffix()))
 }
 
 pub fn new_batch_id() -> BatchId {

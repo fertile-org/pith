@@ -2,18 +2,19 @@
 //! Shared helpers: a throwaway KB, notes, and recorded model replies built
 //! through the same request path the filer uses.
 
+pub mod personal;
+
 use chrono::{DateTime, Duration, FixedOffset};
 use pith_core::config::Config;
-use pith_core::entities::Registry;
 use pith_core::extract::{self, BatchContext};
 use pith_core::filer::{self, BatchReport};
 use pith_core::inbox::{self, Note};
 use pith_core::kb::Kb;
 use pith_core::llm::replay::{Recorder, Replay};
 use pith_core::llm::{JsonRequest, Model, ModelError};
-use pith_core::{state, store};
 use serde_json::Value;
 use std::path::Path;
+use std::process::Command;
 use tempfile::TempDir;
 
 pub fn t0() -> DateTime<FixedOffset> {
@@ -24,10 +25,27 @@ pub fn secs(s: i64) -> Duration {
     Duration::seconds(s)
 }
 
+fn disable_git_auto_maintenance(kb: &Kb) {
+    for (key, value) in [("gc.auto", "0"), ("maintenance.auto", "false")] {
+        let status = Command::new("git")
+            .args(["config", "--local", key, value])
+            .current_dir(&kb.root)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git config --local {key} {value} failed");
+    }
+}
+
 pub fn setup() -> (TempDir, Kb) {
     let dir = TempDir::new().unwrap();
     let kb = Kb::init(&dir.path().join("kb"), "Minh", &[]).unwrap();
+    disable_git_auto_maintenance(&kb);
     (dir, kb)
+}
+
+/// Pin a disposable knowledge base to format 1. New stores start on format 2.
+pub fn format_one(kb: &Kb) {
+    std::fs::write(kb.facts_root().join("FORMAT"), "1\n").unwrap();
 }
 
 pub fn add(kb: &Kb, text: &str, at: DateTime<FixedOffset>) -> Note {
@@ -36,11 +54,11 @@ pub fn add(kb: &Kb, text: &str, at: DateTime<FixedOffset>) -> Note {
 
 /// The extraction context the filer will build for `batch` right now.
 pub fn ctx(kb: &Kb, batch: &[Note]) -> BatchContext {
-    let notes = inbox::read_all(kb).unwrap();
-    let k = store::load(kb).unwrap();
-    let reg = Registry::from_knowledge(&k);
-    let st = state::compute(&k, &notes, &reg);
-    extract::gather(&k, &notes, batch, &reg, &st, &Config::default())
+    pith_core::memory::Memory::load(kb)
+        .unwrap()
+        .filing_search(kb, batch, &Config::default())
+        .unwrap()
+        .0
 }
 
 struct Canned(Value);

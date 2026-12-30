@@ -8,6 +8,10 @@ license.workspace = true
 name = "pith"
 path = "src/main.rs"
 
+[features]
+semantic = ["pith-core/semantic"]
+external-memory = ["pith-core/external-memory"]
+
 [dependencies]
 anyhow = "1"
 chrono = "0.4.46"

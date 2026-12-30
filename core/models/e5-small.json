@@ -1,0 +1,68 @@
+{
+  "id": "multilingual-e5-small",
+  "dimensions": 384,
+  "max_tokens": 512,
+  "pooling": "masked-mean-l2",
+  "prefixes": {
+    "query": "query: ",
+    "passage": "passage: "
+  },
+  "license": {
+    "spdx": "MIT",
+    "source": "intfloat/multilingual-e5-small model card",
+    "redistribution": "allowed with copyright notice and permission notice",
+    "xenova_note": "Xenova/multilingual-e5-small is an ONNX export of the MIT base model; the Xenova card lists no separate license"
+  },
+  "runtime": {
+    "crate": "ort",
+    "version": "=2.0.0-rc.15",
+    "onnxruntime": "1.31.0",
+    "provider": "CPUExecutionProvider",
+    "tokenizer_crate": "tokenizers",
+    "tokenizer_version": "=0.23.2"
+  },
+  "tokenizer": {
+    "file": "tokenizer.json",
+    "sha256": "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39",
+    "class": "XLMRobertaTokenizer",
+    "sentencepiece_sha256": "cfc8146abe2a0488e9e2a0c56de7952f7c11ab059eca145a0a727afce0db2865",
+    "tokenizer_config_sha256": "a1d6bc8734a6f635dc158508bef000f8e2e5a759c7d92f984b2c86e5ff53425b",
+    "special_tokens_map_sha256": "d05497f1da52c5e09554c0cd874037a083e1dc1b9cfd48034d1c717f1afc07a7",
+    "pad_token_id": 1,
+    "bos_token_id": 0,
+    "eos_token_id": 2
+  },
+  "artifacts": {
+    "int8": {
+      "repo": "Xenova/multilingual-e5-small",
+      "revision": "761b726dd34fb83930e26aab4e9ac3899aa1fa78",
+      "file": "onnx/model_quantized.onnx",
+      "sha256": "f80102d3f2a1229f387d3c81909990d8945513e347b0eab049f7de3c6f98c193",
+      "size": 118308185,
+      "weight_type": "QInt8"
+    },
+    "int8_alternate": {
+      "repo": "Xenova/multilingual-e5-small",
+      "revision": "761b726dd34fb83930e26aab4e9ac3899aa1fa78",
+      "file": "onnx/model_int8.onnx",
+      "sha256": "4d24e2bc01a447951524466ef533e52944bf48509e6552810bcee1a2711cb02c",
+      "size": 118054593
+    },
+    "fp32": {
+      "repo": "intfloat/multilingual-e5-small",
+      "revision": "614241f622f53c4eeff9890bdc4f31cfecc418b3",
+      "file": "onnx/model.onnx",
+      "sha256": "ca456c06b3a9505ddfd9131408916dd79290368331e7d76bb621f1cba6bc8665",
+      "size": 470268510
+    }
+  },
+  "graph": {
+    "inputs": ["input_ids", "attention_mask", "token_type_ids"],
+    "input_dtype": "int64",
+    "input_shape": ["batch_size", "sequence_length"],
+    "output": "last_hidden_state",
+    "output_dtype": "float32",
+    "output_shape": ["batch_size", "sequence_length", 384],
+    "opset": 11
+  }
+}

@@ -6,6 +6,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 pub fn init(root: &Path) -> Result<()> {
+    crate::knowledge_format::check(root)?;
     let out = Command::new("git")
         .arg("init")
         .arg("--quiet")
@@ -34,6 +35,7 @@ pub fn commit(root: &Path, message: &str) -> Result<CommitOutcome> {
 /// `commit` with extra environment variables for every git child process.
 /// Tests use this to run without a global identity; no global state changes.
 pub fn commit_with_env(root: &Path, message: &str, env: &[(&str, &str)]) -> Result<CommitOutcome> {
+    crate::knowledge_format::check(root)?;
     let git = |args: &[&str]| -> std::io::Result<Output> {
         Command::new("git").args(args).envs(env.iter().copied()).current_dir(root).output()
     };
@@ -74,6 +76,7 @@ pub fn commit_with_env(root: &Path, message: &str, env: &[(&str, &str)]) -> Resu
         args.extend(["-c", "user.name=Pith", "-c", "user.email=pith@localhost"]);
     }
     args.extend(["commit", "--quiet", "-m", message]);
+    crate::knowledge_format::check(root)?;
     match git(&args) {
         Ok(o) if o.status.success() => Ok(CommitOutcome::Committed),
         Ok(o) => bail!("`git commit` failed: {}", String::from_utf8_lossy(&o.stderr).trim()),

@@ -1,0 +1,70 @@
+{
+  "notes": [
+    {
+      "corrections": [],
+      "facts": [
+        {
+          "op": "make",
+          "quote": "ok chốt, dùng Postgres, bỏ Mongo nhé",
+          "speaker": "Minh",
+          "text": "Service báo cáo dùng Postgres, bỏ Mongo",
+          "type": "decision",
+          "when": "2026-12-08"
+        },
+        {
+          "due": {
+            "from": "2026-12-07",
+            "to": "2026-12-13"
+          },
+          "item": "viết migration schema",
+          "op": "create",
+          "quote": "Lan viết migration schema",
+          "speaker": "Minh",
+          "text": "Lan viết migration schema (plan tuần này)",
+          "to": "Lan",
+          "to_status": "open",
+          "type": "item",
+          "unsure": true,
+          "when": "2026-12-08",
+          "when_text": "tuần này"
+        },
+        {
+          "due": {
+            "from": "2026-12-07",
+            "to": "2026-12-13"
+          },
+          "item": "làm API export",
+          "op": "create",
+          "quote": "Nhật Khoa làm API export",
+          "speaker": "Minh",
+          "text": "Nhật Khoa làm API export (plan tuần này)",
+          "to": "Nhật Khoa",
+          "to_status": "open",
+          "type": "item",
+          "unsure": true,
+          "when": "2026-12-08",
+          "when_text": "tuần này"
+        },
+        {
+          "due": {
+            "from": "2026-12-11",
+            "to": "2026-12-13"
+          },
+          "item": "review cuối tuần",
+          "op": "create",
+          "quote": "Huy review cuối tuần",
+          "speaker": "Minh",
+          "text": "Huy review cuối tuần",
+          "to": "Huy",
+          "to_status": "open",
+          "type": "item",
+          "unsure": true,
+          "when": "2026-12-08",
+          "when_text": "cuối tuần"
+        }
+      ],
+      "no_facts": false,
+      "note": "n_20261208142000_eywdnqatncpl6"
+    }
+  ]
+}

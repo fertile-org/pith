@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onDestroy, tick } from "svelte";
   import {
     batchesList,
     failedNotes,
@@ -8,12 +8,17 @@
     type FailedNote,
   } from "./commands";
 
+  let { revision }: { revision: number } = $props();
   let batches = $state<BatchSummary[]>([]);
   let failed = $state<FailedNote[]>([]);
   let loading = $state(true);
   let error = $state("");
   let undoing = $state(false);
   let confirmBatch = $state<BatchSummary | null>(null);
+  let dialog: HTMLDialogElement;
+  let heading: HTMLHeadingElement;
+  let request = 0;
+  onDestroy(() => { request++; });
 
   function message(err: unknown): string {
     if (typeof err === "string") return err;
@@ -33,17 +38,26 @@
   }
 
   async function load() {
-    loading = true;
+    const current = ++request;
     error = "";
     try {
       const [b, f] = await Promise.all([batchesList(), failedNotes()]);
+      if (current !== request) return;
       batches = b;
       failed = f;
     } catch (err) {
-      error = message(err);
+      if (current === request) error = message(err);
     } finally {
-      loading = false;
+      if (current === request) loading = false;
     }
+  }
+
+  async function reviewUndo(batch: BatchSummary) {
+    confirmBatch = batch;
+    await tick();
+    if (!dialog?.isConnected) return;
+    dialog.showModal();
+    heading.focus();
   }
 
   async function confirmUndo() {
@@ -53,17 +67,18 @@
     error = "";
     try {
       await undoBatch(id);
-      confirmBatch = null;
+      dialog.close();
       await load();
     } catch (err) {
       error = message(err);
-      confirmBatch = null;
+      dialog.close();
     } finally {
       undoing = false;
     }
   }
 
-  onMount(() => {
+  $effect(() => {
+    void revision;
     void load();
   });
 </script>
@@ -128,7 +143,7 @@
                   class="btn btn-sm"
                   type="button"
                   disabled={undoing}
-                  onclick={() => (confirmBatch = batch)}
+                  onclick={() => void reviewUndo(batch)}
                 >
                   Undo this batch
                 </button>
@@ -155,26 +170,23 @@
   {/if}
 </main>
 
-{#if confirmBatch}
-  <div
-    class="scrim"
-    role="presentation"
-    onclick={() => {
-      if (!undoing) confirmBatch = null;
-    }}
-  ></div>
-  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="undo-title">
-    <h2 id="undo-title">Undo this batch?</h2>
+<dialog class="owner-review" bind:this={dialog} aria-labelledby="undo-title"
+  oncancel={(event) => { if (undoing) event.preventDefault(); }}
+  onclose={(event) => { if (!event.currentTarget.open) confirmBatch = null; }}>
+    <h2 id="undo-title" tabindex="-1" bind:this={heading}>Undo this batch?</h2>
     <p class="muted">
-      This retracts the facts and entity creates from that filing. You can undo the undo later.
+      This reverses the batch’s changes, including any memory decisions or exclusions it wrote.
+      Source notes and Git history are retained. You can undo the reversal later.
     </p>
+    {#if confirmBatch?.facts.length}
+      <ul>{#each confirmBatch.facts as fact}<li>{fact}</li>{/each}</ul>
+    {/if}
     <div class="row">
-      <button class="btn" type="button" disabled={undoing} onclick={() => (confirmBatch = null)}>
+      <button class="btn" type="button" disabled={undoing} onclick={() => dialog.close()}>
         Cancel
       </button>
       <button class="btn btn-primary" type="button" disabled={undoing} onclick={() => void confirmUndo()}>
         Undo batch
       </button>
     </div>
-  </div>
-{/if}
+</dialog>

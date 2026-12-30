@@ -1,0 +1,64 @@
+{
+  "notes": [
+    {
+      "corrections": [],
+      "facts": [
+        {
+          "due": {
+            "from": "2027-01-01",
+            "to": "2027-03-31"
+          },
+          "item": "migration sang Postgres",
+          "op": "create",
+          "quote": "hoàn thành migration sang Postgres",
+          "text": "Mục tiêu quý 1: hoàn thành migration sang Postgres",
+          "to": "Huy",
+          "type": "item",
+          "unsure": true,
+          "when_text": "quý 1"
+        },
+        {
+          "due": {
+            "from": "2027-01-01",
+            "to": "2027-03-31"
+          },
+          "item": "giảm build time xuống dưới 10 phút",
+          "op": "create",
+          "quote": "giảm build time xuống dưới 10 phút",
+          "text": "Mục tiêu quý 1: giảm build time xuống dưới 10 phút",
+          "to": "Huy",
+          "type": "item",
+          "unsure": true,
+          "when_text": "quý 1"
+        },
+        {
+          "due": {
+            "from": "2026-12-14",
+            "to": "2026-12-20"
+          },
+          "item": "setup CI cache",
+          "op": "create",
+          "quote": "tuần sau Huy setup CI cache",
+          "to": "Huy",
+          "type": "item",
+          "when_text": "tuần sau"
+        },
+        {
+          "due": {
+            "from": "2026-12-14",
+            "to": "2026-12-20"
+          },
+          "item": "review CI cache",
+          "op": "create",
+          "quote": "anh sẽ review",
+          "text": "Người viết ghi chú sẽ review phần setup CI cache của Huy",
+          "type": "item",
+          "unsure": true,
+          "when_text": "tuần sau"
+        }
+      ],
+      "no_facts": false,
+      "note": "n_20261209084500_ldxkfhj3gqnjr"
+    }
+  ]
+}

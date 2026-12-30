@@ -20,7 +20,7 @@ Preserve the [knowledge core](2026-12-12-knowledge-core-design.md) guarantees of
 
 ### Acceptance scenario
 
-Use a synthetic fixture with two completed Topup tasks, voucher UI and voucher sorting. On December 22 a note says compliance stopped the voucher feature and a restart is planned for January 1 after clearance. Insert more than 20 unrelated notes between the earlier tasks and the update.
+Use a synthetic fixture with two completed Harbor tasks, voucher UI and voucher sorting. On December 22 a note says compliance stopped the voucher feature and a restart is planned for January 1 after clearance. Insert more than 20 unrelated notes between the earlier tasks and the update.
 
 1. Retrieve both completed tasks and distinguish a similarly named voucher in another project.
 2. Preserve both completions. Record the feature's blocked status separately. Attach the quoted reason. If the effective date comes from capture, label it inferred.

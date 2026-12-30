@@ -74,3 +74,16 @@ fn vietnamese_ordinals_are_not_weekdays() {
     assert_eq!(resolve_relative("Đây là lần thứ 2 build fail", cap()), None);
     assert_eq!(resolve_relative("lần thứ 3 rồi, họp thứ 5", cap()), day(2026, 12, 17));
 }
+
+#[test]
+fn explicit_dates_keep_written_years_and_both_range_endpoints() {
+    use pith_core::dates::explicit_dates;
+
+    let date = |s: &str| s.parse::<chrono::NaiveDate>().unwrap();
+    assert_eq!(explicit_dates("Jan 1, 2027", 2026), [date("2027-01-01")]);
+    assert_eq!(explicit_dates("Jan. 1, 2027", 2026), [date("2027-01-01")]);
+    assert_eq!(explicit_dates("1.1.2027", 2026), [date("2027-01-01")]);
+    assert!(explicit_dates("Metric: 1.2", 2026).is_empty());
+    assert_eq!(explicit_dates("3 tháng 1 năm 2027", 2026), [date("2027-01-03")]);
+    assert_eq!(explicit_dates("28/12/2026-3/1/2027", 2026), [date("2026-12-28"), date("2027-01-03")]);
+}

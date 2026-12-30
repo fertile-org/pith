@@ -1,0 +1,39 @@
+{
+  "notes": [
+    {
+      "corrections": [],
+      "facts": [
+        {
+          "item": "ABC-1540",
+          "op": "assign",
+          "quote": "@Nhật Khoa làm API export ABC-1540 nhé",
+          "text": "làm API export",
+          "to": "Nhật Khoa",
+          "type": "item",
+          "when": "2026-12-10"
+        }
+      ],
+      "no_facts": false,
+      "note": "n_20261210100000_b7ttsggtfkhv3"
+    },
+    {
+      "corrections": [],
+      "facts": [
+        {
+          "due": "2026-12-11",
+          "item": "review PR của Huy",
+          "op": "create",
+          "quote": "nhắc Khoa review PR của Huy trước thứ 6",
+          "text": "nhắc Khoa review PR của Huy trước thứ 6",
+          "to": "Khoa",
+          "type": "item",
+          "unsure": true,
+          "when": "2026-12-10",
+          "when_text": "trước thứ 6"
+        }
+      ],
+      "no_facts": false,
+      "note": "n_20261210174000_pgthgauzgm4sy"
+    }
+  ]
+}

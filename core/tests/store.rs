@@ -120,6 +120,34 @@ fn owner_lines_deserialize() {
 }
 
 #[test]
+fn late_device_winner_matches_full_replay() {
+    use pith_core::{entities::Registry, memory::Memory, state};
+    let tmp = tempfile::tempdir().unwrap();
+    let a = kb_for(tmp.path(), "d_a");
+    let b = kb_for(tmp.path(), "d_b");
+    let n = NoteId::new("n_conflict");
+    let loser = write(&a, &n, "2026-12-12T12:00:00+07:00");
+    let prior = Memory::from_parts(vec![], load(&a).unwrap());
+    assert!(prior.st.facts.contains_key(&loser.id));
+
+    let partial = BatchId::new("b_partial");
+    let at = "2026-12-12T09:00:00+07:00";
+    append_batch_without_end_marker(
+        &b, &partial, &[Record::Fact(fact(&partial, &n, at))], &[], &[filed(&n, &partial, at)], t(at),
+    )
+    .unwrap();
+    assert_eq!(load(&a).unwrap(), prior.k);
+
+    let winner = write(&b, &n, "2026-12-12T10:00:00+07:00");
+    let k = load(&a).unwrap();
+    let reg = Registry::from_knowledge(&k);
+    let (next, _) = state::advance(&prior, &k, &[], &reg);
+    assert_eq!(next, state::compute(&k, &[], &reg));
+    assert!(!next.facts.contains_key(&loser.id));
+    assert!(next.facts.contains_key(&winner.id));
+}
+
+#[test]
 fn incomplete_batch_ignored() {
     let dir = tempfile::tempdir().unwrap();
     let kb = kb_for(dir.path(), "d_a");

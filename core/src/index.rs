@@ -1,5 +1,4 @@
-//! SQLite index over notes and effective facts, with full-text search.
-//! A derived file: always rebuilt from the facts, never edited.
+//! SQLite projections of notes, effective facts, and relationships with full-text search.
 
 use crate::entities::Registry;
 use crate::ids::EntityId;
@@ -13,14 +12,34 @@ use chrono::NaiveDate;
 use rusqlite::{params, Connection, OpenFlags};
 use std::collections::HashSet;
 
+mod refresh;
+pub use refresh::append_locked;
+
+pub(crate) fn source_id(k: &Knowledge, notes: &[Note]) -> Result<Vec<u8>> {
+    refresh::source(k, notes)
+}
+
+const VERSION: i64 = 2;
+
 const SCHEMA: &str = "
 CREATE TABLE notes(id TEXT PRIMARY KEY, device TEXT, captured_at TEXT, text TEXT, filed INTEGER);
 CREATE TABLE facts(id TEXT PRIMARY KEY, note TEXT, type TEXT, op TEXT, entity TEXT,
                    when_from TEXT, when_to TEXT, quote TEXT, status TEXT, json TEXT);
 CREATE TABLE items(id TEXT PRIMARY KEY, owner TEXT, status TEXT, since TEXT, due TEXT,
                    project TEXT, confirmed INTEGER);
+CREATE TABLE edges(assertion_id TEXT PRIMARY KEY, src TEXT, dst TEXT, kind TEXT,
+                   project TEXT, confirmed INTEGER);
+CREATE INDEX edges_forward ON edges(src, project, kind);
+CREATE INDEX edges_reverse ON edges(dst, project, kind);
 CREATE VIRTUAL TABLE search USING fts5(kind UNINDEXED, ref_id UNINDEXED, text,
                                        tokenize = 'unicode61 remove_diacritics 0');
+CREATE TABLE manifest(
+  kind TEXT NOT NULL, id TEXT NOT NULL, digest BLOB NOT NULL,
+  search_id INTEGER UNIQUE, PRIMARY KEY(kind,id)
+) WITHOUT ROWID;
+CREATE TABLE checkpoint(singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                        source BLOB NOT NULL);
+PRAGMA user_version=2;
 ";
 
 fn path(kb: &Kb) -> std::path::PathBuf {
@@ -44,8 +63,20 @@ fn is_filed(l: &FiledLine) -> bool {
 
 /// Drop and recreate the index from `k`, `notes` and the computed `state`.
 pub fn rebuild(kb: &Kb, k: &Knowledge, notes: &[Note], state: &State) -> Result<()> {
+    crate::knowledge_format::check(&kb.root)?;
     std::fs::create_dir_all(kb.pith_dir())?;
     let dest = path(kb);
+    if dest.try_exists()? {
+        // Read the version before replacing the index. Opening read-write also lets
+        // SQLite recover a hot journal before the replacement takes over its path.
+        let old = Connection::open_with_flags(&dest, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        match old.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)) {
+            Ok(version) => ensure_known_version(version)?,
+            Err(error) if matches!(error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
     // Build beside the live index and rename over it, so a failure keeps the old one.
     let p = dest.with_file_name("index.sqlite.tmp");
     for f in [p.clone(), p.with_file_name("index.sqlite.tmp-journal")] {
@@ -53,75 +84,50 @@ pub fn rebuild(kb: &Kb, k: &Knowledge, notes: &[Note], state: &State) -> Result<
             std::fs::remove_file(&f).with_context(|| format!("removing {}", f.display()))?;
         }
     }
-    let reg = Registry::from_knowledge(k);
-    let canon = |id: &EntityId| reg.get(id).map(|e| e.id.clone()).unwrap_or_else(|| id.clone());
-    let filed: HashSet<_> = k.filed.iter().filter(|l| is_filed(l)).map(|l| &l.note).collect();
-    let captured: std::collections::HashMap<_, _> = notes.iter().map(|n| (&n.id, n.captured_at)).collect();
-
     let mut conn = Connection::open(&p).with_context(|| format!("creating {}", p.display()))?;
     conn.execute_batch(SCHEMA)?;
     let tx = conn.transaction()?;
-    {
-        let mut n_ins = tx.prepare("INSERT INTO notes VALUES (?1,?2,?3,?4,?5)")?;
-        let mut s_ins = tx.prepare("INSERT INTO search(kind, ref_id, text) VALUES (?1,?2,?3)")?;
-        for n in notes {
-            n_ins.execute(params![
-                n.id.as_str(),
-                n.device,
-                n.captured_at.to_rfc3339(),
-                n.text,
-                filed.contains(&n.id) as i64
-            ])?;
-            s_ins.execute(params!["note", n.id.as_str(), n.text])?;
-        }
-        let mut f_ins = tx.prepare("INSERT INTO facts VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)")?;
-        for f in state.facts.values() {
-            let mut ents: Vec<EntityId> = f.body.entities().iter().map(|e| canon(e)).collect();
-            ents.extend(f.speaker.iter().map(|e| canon(e)));
-            ents.sort();
-            ents.dedup();
-            let entity = format!("|{}|", ents.iter().map(|e| e.as_str()).collect::<Vec<_>>().join("|"));
-            let (from, to) = match &f.when {
-                Some(w) => day(w),
-                None => {
-                    let d = captured.get(&f.note).map_or(f.at.date_naive(), |c| c.date_naive());
-                    (d, d)
-                }
-            };
-            let op = serde_json::to_value(&f.body)
-                .ok()
-                .and_then(|v| v.get("op").and_then(|o| o.as_str().map(str::to_string)));
-            f_ins.execute(params![
-                f.id.as_str(),
-                f.note.as_str(),
-                f.body.type_name(),
-                op,
-                entity,
-                from.to_string(),
-                to.to_string(),
-                f.quote,
-                tag(&f.status),
-                serde_json::to_string(f)?
-            ])?;
-            s_ins.execute(params!["fact", f.id.as_str(), f.quote])?;
-        }
-        let mut i_ins = tx.prepare("INSERT INTO items VALUES (?1,?2,?3,?4,?5,?6,?7)")?;
-        for (id, it) in &state.items {
-            i_ins.execute(params![
-                id.as_str(),
-                it.owner.as_ref().map(|o| o.as_str()),
-                tag(&it.status),
-                it.since.map(|d| d.to_string()),
-                it.due.as_ref().map(|w| day(w).0.to_string()),
-                it.project.as_ref().map(|p| p.as_str()),
-                it.confirmed as i64
-            ])?;
-        }
-    }
+    refresh::apply(&tx, k, notes, state)?;
     tx.commit()?;
     drop(conn);
     std::fs::rename(&p, &dest).with_context(|| format!("replacing {}", dest.display()))?;
+    // Index replacement rewrites `.pith/index.sqlite` only. Vector rows stay in
+    // `.pith/semantic.sqlite` and are not part of this rebuild.
     Ok(())
+}
+
+fn ensure_known_version(version: i64) -> Result<()> {
+    anyhow::ensure!(matches!(version, 0 | 1 | VERSION), "unsupported index version {version}");
+    Ok(())
+}
+
+/// Refresh the index while holding the knowledge base write lock.
+/// Returns the changed row count or None for a missing or legacy index rebuilt in full.
+pub fn refresh_locked(
+    kb: &Kb,
+    k: &Knowledge,
+    notes: &[Note],
+    state: &State,
+) -> Result<Option<usize>> {
+    crate::knowledge_format::check(&kb.root)?;
+    let file = path(kb);
+    if !file.try_exists()? {
+        rebuild(kb, k, notes, state)?;
+        return Ok(None);
+    }
+    let mut db = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    db.busy_timeout(std::time::Duration::from_secs(2))?;
+    let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    ensure_known_version(version)?;
+    if version != VERSION {
+        drop(db);
+        rebuild(kb, k, notes, state)?;
+        return Ok(None);
+    }
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let changed = refresh::apply(&tx, k, notes, state)?;
+    tx.commit()?;
+    Ok(Some(changed))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,7 +150,81 @@ pub struct Index {
     conn: Connection,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum NeedsRefresh {
+    #[error("missing index")]
+    Missing,
+    #[error("index migration required")]
+    Legacy,
+    #[error("stale index")]
+    Stale,
+    #[error("index rollback required")]
+    Rollback,
+}
+
 impl Index {
+    /// Pin the verified snapshot until this reader drops. Keep it local to retrieval.
+    pub fn checked(kb: &Kb, k: &Knowledge, notes: &[Note]) -> Result<Self> {
+        Ok(Self::checked_open(kb, k, notes, None)?.0)
+    }
+
+    /// Use a digest remembered for this exact snapshot Arc after a fresh observation.
+    /// A mismatch falls back to hashing the supplied knowledge and notes.
+    pub(crate) fn checked_snapshot(
+        kb: &Kb,
+        snapshot: &std::sync::Arc<crate::memory::Memory>,
+    ) -> Result<Self> {
+        let cached = crate::memory::verified_digest(snapshot);
+        let used_cache = cached.is_some();
+        match Self::checked_open(kb, &snapshot.k, &snapshot.notes, cached) {
+            Ok((idx, digest)) => {
+                crate::memory::remember_digest(snapshot, digest);
+                Ok(idx)
+            }
+            Err(error) if used_cache && error.is::<NeedsRefresh>() => {
+                let (idx, digest) = Self::checked_open(kb, &snapshot.k, &snapshot.notes, None)?;
+                crate::memory::remember_digest(snapshot, digest);
+                Ok(idx)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn checked_open(
+        kb: &Kb,
+        k: &Knowledge,
+        notes: &[Note],
+        cached: Option<Vec<u8>>,
+    ) -> Result<(Self, Vec<u8>)> {
+        use rusqlite::OptionalExtension;
+        if !path(kb).try_exists()? {
+            return Err(NeedsRefresh::Missing.into());
+        }
+        let expected = match cached {
+            Some(digest) => digest,
+            None => refresh::source(k, notes)?,
+        };
+        let idx = Self::open(kb)?;
+        idx.conn.execute_batch("BEGIN DEFERRED")?;
+        let version: i64 = match idx.conn.query_row("PRAGMA user_version", [], |r| r.get(0)) {
+            Err(e) if e.sqlite_error().is_some_and(|sql| {
+                sql.extended_code.get() == rusqlite::ffi::SQLITE_READONLY_ROLLBACK
+            }) => return Err(NeedsRefresh::Rollback.into()),
+            result => result?,
+        };
+        ensure_known_version(version)?;
+        if version != VERSION {
+            return Err(NeedsRefresh::Legacy.into());
+        }
+        let actual: Option<Vec<u8>> = idx.conn.query_row(
+            "SELECT source FROM checkpoint WHERE singleton=1", [], |r| r.get(0)
+        ).optional()?;
+        if actual.as_ref() != Some(&expected) {
+            return Err(NeedsRefresh::Stale.into());
+        }
+        Ok((idx, expected))
+    }
+
     pub fn open(kb: &Kb) -> Result<Index> {
         let p = path(kb);
         let conn = Connection::open_with_flags(&p, OpenFlags::SQLITE_OPEN_READ_ONLY)

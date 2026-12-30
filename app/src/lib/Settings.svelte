@@ -11,11 +11,40 @@
     kbOpen,
     ownerAddAliases,
     ownerGet,
+    semanticDefer,
+    semanticDisable,
+    semanticDownload,
+    semanticPause,
+    semanticRemove,
+    semanticRetry,
+    semanticStatus,
     splitAliases,
+    externalRevoke,
+    externalStatus,
+    summariesClearCache,
+    summariesDisable,
+    summariesEnable,
+    summariesPause,
+    summariesRebuild,
+    summariesResume,
+    summariesStatus,
+    discoveriesDisable,
+    discoveriesEnable,
+    discoveriesPause,
+    discoveriesResume,
+    discoveriesSelectProjects,
+    discoveriesSetQuiet,
+    discoveriesStatus,
+    libraryEntities,
     type Config,
+    type DiscoveryStatus,
+    type EntityLists,
     type ConnectorInfo,
     type OwnerInfo,
     type Provider,
+    type SemanticStatus,
+    type SummaryControl,
+    type ExternalStatus,
   } from "./commands";
   import Appearance from "./Appearance.svelte";
   import Hotkey from "./Hotkey.svelte";
@@ -34,11 +63,15 @@
   };
   let { onKbPath }: Props = $props();
 
-  type Tab = "connectors" | "kb" | "filing" | "you" | "appearance";
+  type Tab = "connectors" | "kb" | "filing" | "embeddings" | "summaries" | "discoveries" | "external" | "you" | "appearance";
   const TABS: [Tab, string][] = [
     ["connectors", "Connectors"],
     ["kb", "Knowledge base"],
     ["filing", "Filing"],
+    ["embeddings", "Embeddings"],
+    ["summaries", "Summaries"],
+    ["discoveries", "Discoveries"],
+    ["external", "External access"],
     ["you", "You & hotkey"],
     ["appearance", "Appearance"],
   ];
@@ -97,6 +130,125 @@
   let owner = $state<OwnerInfo | null>(null);
   let aliasDraft = $state("");
   let ownerBusy = $state(false);
+  let semantic = $state<SemanticStatus | null>(null);
+  let semanticBusy = $state(false);
+  let summaries = $state<SummaryControl | null>(null);
+  let summariesBusy = $state(false);
+  let external = $state<ExternalStatus | null>(null);
+  let externalBusy = $state(false);
+  let discoveries = $state<DiscoveryStatus | null>(null);
+  let discoveriesBusy = $state(false);
+  let discoveryProjects = $state<EntityLists | null>(null);
+  let quietStart = $state("22:00");
+  let quietEnd = $state("08:00");
+
+  function formatBytes(n: number): string {
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  async function refreshSemantic() {
+    semantic = await semanticStatus();
+  }
+
+  async function refreshSummaries() {
+    summaries = await summariesStatus();
+  }
+
+  async function refreshExternal() {
+    external = await externalStatus();
+  }
+
+  function minutesToTime(minute: number): string {
+    const hour = Math.floor(minute / 60).toString().padStart(2, "0");
+    const min = (minute % 60).toString().padStart(2, "0");
+    return `${hour}:${min}`;
+  }
+
+  function timeToMinutes(value: string): number {
+    const [hour, min] = value.split(":").map((part) => Number(part));
+    return (hour || 0) * 60 + (min || 0);
+  }
+
+  async function refreshDiscoveries() {
+    discoveries = await discoveriesStatus();
+    quietStart = minutesToTime(discoveries.quiet_start);
+    quietEnd = minutesToTime(discoveries.quiet_end);
+    try {
+      discoveryProjects = await libraryEntities();
+    } catch {
+      discoveryProjects = { people: [], projects: [], items: [] };
+    }
+  }
+
+  async function runDiscoveries(action: () => Promise<DiscoveryStatus>) {
+    discoveriesBusy = true;
+    error = "";
+    notice = "";
+    try {
+      discoveries = await action();
+      quietStart = minutesToTime(discoveries.quiet_start);
+      quietEnd = minutesToTime(discoveries.quiet_end);
+    } catch (err) {
+      error = message(err);
+      try {
+        await refreshDiscoveries();
+      } catch {
+        /* keep the action error */
+      }
+    } finally {
+      discoveriesBusy = false;
+    }
+  }
+
+  async function revokeExternal() {
+    externalBusy = true;
+    error = "";
+    try {
+      external = await externalRevoke();
+    } catch (err) {
+      error = message(err);
+    } finally {
+      externalBusy = false;
+    }
+  }
+
+  async function runSummaries(action: () => Promise<SummaryControl>) {
+    summariesBusy = true;
+    error = "";
+    notice = "";
+    try {
+      summaries = await action();
+    } catch (err) {
+      error = message(err);
+      try {
+        await refreshSummaries();
+      } catch {
+        /* keep the action error */
+      }
+    } finally {
+      summariesBusy = false;
+    }
+  }
+
+  async function runSemantic(action: () => Promise<SemanticStatus>) {
+    semanticBusy = true;
+    error = "";
+    notice = "";
+    try {
+      semantic = await action();
+    } catch (err) {
+      error = message(err);
+      try {
+        await refreshSemantic();
+      } catch {
+        /* keep the action error */
+      }
+    } finally {
+      semanticBusy = false;
+    }
+  }
 
   function message(err: unknown): string {
     if (typeof err === "string") return err;
@@ -148,6 +300,34 @@
       const cfg = await configGet();
       applyConfig(cfg);
       owner = await ownerGet();
+      await refreshSemantic();
+      try {
+        await refreshSummaries();
+      } catch {
+        summaries = { enabled: false, paused: false, generation: false, pending: 0 };
+      }
+      try {
+        await refreshExternal();
+      } catch {
+        external = {
+          available: false,
+          transport_enabled: false,
+          binding_available: false,
+          feature_enabled: false,
+          sessions: [],
+          approved_fields: [],
+          recipient: null,
+        };
+      }
+      try {
+        await refreshDiscoveries();
+      } catch {
+        discoveries = {
+          enabled: false, paused: false, device: "", selected_device: null, epoch: 0,
+          quiet_start: 22 * 60, quiet_end: 8 * 60, timezone: "UTC", projects: [],
+          pending: 0, shown_today: 0, last_decision: null,
+        };
+      }
     } catch (err) {
       error = message(err);
     } finally {
@@ -425,6 +605,224 @@
           </div>
           <button class="btn" type="button" onclick={() => void changeKb()}>Change</button>
         </div>
+      </section>
+    {:else if tab === "embeddings"}
+      <section id="embeddings" class="settings-section">
+        <h2>Local embeddings</h2>
+        <p class="muted">
+          Search stays lexical until you opt in. Download starts only after you choose Download.
+          Nothing is sent to a cloud embedding service.
+        </p>
+        {#if semantic}
+          <div class="card settings-card">
+            <div>
+              <b>Download size</b>
+              <div class="muted">{formatBytes(semantic.download_bytes)}</div>
+            </div>
+          </div>
+          <div class="card settings-card">
+            <div>
+              <b>License</b>
+              <div class="muted">{semantic.license}</div>
+            </div>
+          </div>
+          <div class="card settings-card">
+            <div>
+              <b>Local storage estimate</b>
+              <div class="muted">{formatBytes(semantic.storage_bytes)}</div>
+            </div>
+          </div>
+          <div class="card settings-card">
+            <div>
+              <b>Provider</b>
+              <div class="muted">{semantic.provider}</div>
+            </div>
+          </div>
+          <div class="card settings-card">
+            <div>
+              <b>Progress</b>
+              <div class="muted">
+                {formatBytes(semantic.progress_bytes)} / {formatBytes(semantic.progress_total)}
+                {#if semantic.downloaded} · verified locally{/if}
+                {#if semantic.paused} · paused{/if}
+                {#if semantic.deferred} · deferred{/if}
+                {#if semantic.disabled} · disabled{/if}
+              </div>
+              {#if semantic.error}
+                <p class="form-error" role="alert">{semantic.error}</p>
+              {/if}
+            </div>
+          </div>
+          <div class="row">
+            <button class="btn btn-primary" type="button" disabled={semanticBusy || semantic.disabled}
+              onclick={() => void runSemantic(semanticDownload)}>Download</button>
+            <button class="btn" type="button" disabled={semanticBusy}
+              onclick={() => void runSemantic(semanticPause)}>Pause</button>
+            <button class="btn" type="button" disabled={semanticBusy || semantic.disabled}
+              onclick={() => void runSemantic(semanticRetry)}>Retry</button>
+            <button class="btn" type="button" disabled={semanticBusy}
+              onclick={() => void runSemantic(semanticDefer)}>Defer</button>
+            <button class="btn" type="button" disabled={semanticBusy}
+              onclick={() => void runSemantic(semanticDisable)}>Disable</button>
+            <button class="btn" type="button" disabled={semanticBusy}
+              onclick={() => void runSemantic(semanticRemove)}>Remove</button>
+          </div>
+        {:else}
+          <p class="muted">Loading embedding status…</p>
+        {/if}
+      </section>
+    {:else if tab === "summaries"}
+      <section id="summaries" class="settings-section">
+        <h2>Evidence-backed summaries</h2>
+        <p class="muted">
+          Summaries stay off until you enable them. They are disposable local cache, never sources.
+          Clearing the cache does not delete notes or facts.
+        </p>
+        {#if summaries}
+          <div class="card settings-card">
+            <div>
+              <b>Status</b>
+              <div class="muted">
+                {summaries.enabled ? "Enabled" : "Off"}
+                {#if summaries.paused} · paused{/if}
+                · {summaries.pending} pending
+              </div>
+            </div>
+          </div>
+          <div class="row">
+            <button class="btn btn-primary" type="button" disabled={summariesBusy || summaries.enabled}
+              onclick={() => void runSummaries(summariesEnable)}>Enable</button>
+            <button class="btn" type="button" disabled={summariesBusy || !summaries.enabled || summaries.paused}
+              onclick={() => void runSummaries(summariesPause)}>Pause</button>
+            <button class="btn" type="button" disabled={summariesBusy || !summaries.enabled || !summaries.paused}
+              onclick={() => void runSummaries(summariesResume)}>Resume</button>
+            <button class="btn" type="button" disabled={summariesBusy || !summaries.enabled}
+              onclick={() => void runSummaries(summariesRebuild)}>Rebuild</button>
+            <button class="btn" type="button" disabled={summariesBusy}
+              onclick={() => void runSummaries(summariesClearCache)}>Clear local cache</button>
+            <button class="btn" type="button" disabled={summariesBusy || !summaries.enabled}
+              onclick={() => void runSummaries(summariesDisable)}>Disable</button>
+          </div>
+        {:else}
+          <p class="muted">Loading summary status…</p>
+        {/if}
+      </section>
+    {:else if tab === "discoveries"}
+      <section id="discoveries" class="settings-section">
+        <h2>In-app follow-ups</h2>
+        <p class="muted">
+          Discoveries stay off per knowledge base and per device until you opt in.
+          The first pilot is in-app only: one selected device, one card per local day,
+          and no operating-system notification.
+        </p>
+        {#if discoveries}
+          <div class="card settings-card">
+            <div>
+              <b>Status</b>
+              <div class="muted">
+                {discoveries.enabled ? "Enabled on this device" : "Off"}
+                {#if discoveries.paused} · paused{/if}
+                · {discoveries.pending} queued
+                · zone {discoveries.timezone}
+              </div>
+            </div>
+          </div>
+          <div class="row">
+            <button class="btn btn-primary" type="button" disabled={discoveriesBusy || discoveries.enabled}
+              onclick={() => void runDiscoveries(discoveriesEnable)}>Opt in</button>
+            <button class="btn" type="button" disabled={discoveriesBusy || !discoveries.enabled || discoveries.paused}
+              onclick={() => void runDiscoveries(discoveriesPause)}>Pause</button>
+            <button class="btn" type="button" disabled={discoveriesBusy || !discoveries.enabled || !discoveries.paused}
+              onclick={() => void runDiscoveries(discoveriesResume)}>Resume</button>
+            <button class="btn" type="button" disabled={discoveriesBusy || !discoveries.enabled}
+              onclick={() => void runDiscoveries(discoveriesDisable)}>Disable</button>
+          </div>
+          <label class="lbl">
+            Quiet hours start
+            <input class="field" type="time" bind:value={quietStart} />
+          </label>
+          <label class="lbl">
+            Quiet hours end
+            <input class="field" type="time" bind:value={quietEnd} />
+          </label>
+          <div class="row">
+            <button class="btn" type="button" disabled={discoveriesBusy}
+              onclick={() => void runDiscoveries(() => discoveriesSetQuiet(timeToMinutes(quietStart), timeToMinutes(quietEnd)))}>
+              Save quiet hours
+            </button>
+          </div>
+          {#if discoveryProjects}
+            <fieldset>
+              <legend>Owner-selected projects</legend>
+              {#each discoveryProjects.projects as project (project.id)}
+                <label class="check">
+                  <input
+                    type="checkbox"
+                    checked={discoveries.projects.includes(project.id)}
+                    disabled={discoveriesBusy}
+                    onchange={(event) => {
+                      const checked = (event.currentTarget as HTMLInputElement).checked;
+                      const next = checked
+                        ? [...discoveries!.projects, project.id]
+                        : discoveries!.projects.filter((id) => id !== project.id);
+                      void runDiscoveries(() => discoveriesSelectProjects(next));
+                    }}
+                  />
+                  <span>{project.name}</span>
+                </label>
+              {/each}
+            </fieldset>
+          {/if}
+        {:else}
+          <p class="muted">Loading discovery status…</p>
+        {/if}
+      </section>
+    {:else if tab === "external"}
+      <section id="external" class="settings-section">
+        <h2>External access</h2>
+        <p class="muted">
+          External reads stay off unless a device-local grant exists. Transport is disabled.
+          A client display name is not identity.
+        </p>
+        {#if !external || !external.available}
+          <p class="muted">Unavailable. No grant is active.</p>
+        {:else}
+          <div class="card settings-card">
+            <div>
+              <b>Recipient</b>
+              <div class="muted">{external.recipient || "—"}</div>
+            </div>
+          </div>
+          <div class="card settings-card">
+            <div>
+              <b>Approved fields</b>
+              <div class="muted">
+                {external.approved_fields.length ? external.approved_fields.join(", ") : "—"}
+              </div>
+            </div>
+          </div>
+          <div class="card settings-card">
+            <div>
+              <b>Active sessions</b>
+              {#if external.sessions.length === 0}
+                <div class="muted">None</div>
+              {:else}
+                {#each external.sessions as session (session.recipient + session.expires)}
+                  <div class="muted">
+                    {session.recipient}
+                    · fields {session.fields.join(", ")}
+                    · expires {session.expires}
+                  </div>
+                {/each}
+              {/if}
+            </div>
+          </div>
+          <div class="row">
+            <button class="btn" type="button" disabled={externalBusy} onclick={() => void revokeExternal()}>
+              Revoke
+            </button>
+          </div>
+        {/if}
       </section>
     {:else if tab === "filing"}
       <section id="filing" class="settings-section">

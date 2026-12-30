@@ -172,49 +172,75 @@ pub fn resolve_relative(text: &str, captured: NaiveDateTime) -> Option<When> {
 
 const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
 
-/// Explicit calendar dates written in `text`: ISO, `d/m[/y]`, `<d> <Mon>`,
-/// `<Mon> <d>` and `<d> tháng <m>`. A missing year is `year`.
+/// Explicit calendar dates written in `text`: ISO, `d/m[/y]`, `d.m.yyyy`,
+/// `<d> <Mon>`, `<Mon> <d>` and `<d> tháng <m>`. A missing year is `year`.
 pub fn explicit_dates(text: &str, year: i32) -> Vec<NaiveDate> {
-    static RES: OnceLock<[Regex; 5]> = OnceLock::new();
+    dated_spans(&nfc(text), year).into_iter().map(|(date, _)| date).collect()
+}
+
+/// Byte ranges refer to the NFC-normalized input.
+pub(crate) fn dated_spans(text: &str, year: i32) -> Vec<(NaiveDate, std::ops::Range<usize>)> {
+    static RES: OnceLock<[Regex; 6]> = OnceLock::new();
     let res = RES.get_or_init(|| {
         let mon = MONTHS.join("|");
         [
             Regex::new(r"\b(\d{4})-(\d{2})-(\d{2})\b").unwrap(),
-            Regex::new(r"(?:^|[^\d/])(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?(?:$|[^\d/])").unwrap(),
-            Regex::new(&format!(r"(?i)\b(\d{{1,2}})(?:st|nd|rd|th)?\s+({mon})[a-z]*\b")).unwrap(),
-            Regex::new(&format!(r"(?i)\b({mon})[a-z]*\s+(\d{{1,2}})\b")).unwrap(),
-            Regex::new(r"(?i)\b(\d{1,2})\s+tháng\s+(\d{1,2})\b").unwrap(),
+            Regex::new(r"\b(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?\b").unwrap(),
+            Regex::new(&format!(r"(?i)\b(\d{{1,2}})(?:st|nd|rd|th)?\s+({mon})[a-z]*(?:,?\s+(\d{{4}}))?\b")).unwrap(),
+            Regex::new(&format!(r"(?i)\b({mon})[a-z]*\.?\s+(\d{{1,2}})(?:st|nd|rd|th)?(?:,?\s+(\d{{4}}))?\b")).unwrap(),
+            Regex::new(r"(?i)\b(\d{1,2})\s+tháng\s+(\d{1,2})(?:\s+năm\s+(\d{4}))?\b").unwrap(),
+            Regex::new(r"\b(\d{1,2})\.(\d{1,2})\.(\d{4})\b").unwrap(),
         ]
     });
-    let text = nfc(text);
     let num = |s: &str| s.parse::<u32>().ok();
     let mon_of = |s: &str| MONTHS.iter().position(|m| s.to_lowercase().starts_with(m)).map(|i| i as u32 + 1);
     let mut out = Vec::new();
-    let mut push = |y: i32, m: Option<u32>, d: Option<u32>| {
+    let mut push = |c: &Captures<'_>, y: i32, m: Option<u32>, d: Option<u32>| {
         if let (Some(m), Some(d)) = (m, d) {
             if let Some(date) = NaiveDate::from_ymd_opt(y, m, d) {
-                out.push(date);
+                out.push((date, c.get(0).expect("date match").range()));
             }
         }
     };
-    for c in res[0].captures_iter(&text) {
-        push(c[1].parse().unwrap_or(0), num(&c[2]), num(&c[3]));
+    for c in res[0].captures_iter(text) {
+        push(&c, c[1].parse().unwrap_or(0), num(&c[2]), num(&c[3]));
     }
-    for c in res[1].captures_iter(&text) {
+    for c in res[1].captures_iter(text) {
         let y = c.get(3).map_or(year, |y| {
             let v: i32 = y.as_str().parse().unwrap_or(0);
             if y.as_str().len() == 2 { 2000 + v } else { v }
         });
-        push(y, num(&c[2]), num(&c[1]));
+        push(&c, y, num(&c[2]), num(&c[1]));
     }
-    for c in res[2].captures_iter(&text) {
-        push(year, mon_of(&c[2]), num(&c[1]));
+    for c in res[2].captures_iter(text) {
+        push(&c, c.get(3).and_then(|m| m.as_str().parse().ok()).unwrap_or(year), mon_of(&c[2]), num(&c[1]));
     }
-    for c in res[3].captures_iter(&text) {
-        push(year, mon_of(&c[1]), num(&c[2]));
+    for c in res[3].captures_iter(text) {
+        push(&c, c.get(3).and_then(|m| m.as_str().parse().ok()).unwrap_or(year), mon_of(&c[1]), num(&c[2]));
     }
-    for c in res[4].captures_iter(&text) {
-        push(year, num(&c[2]), num(&c[1]));
+    for c in res[4].captures_iter(text) {
+        push(&c, c.get(3).and_then(|m| m.as_str().parse().ok()).unwrap_or(year), num(&c[2]), num(&c[1]));
+    }
+    for c in res[5].captures_iter(text) {
+        push(&c, c[3].parse().unwrap_or(0), num(&c[2]), num(&c[1]));
     }
     out
+}
+
+/// Numeric dates with two distinct valid month/day interpretations.
+pub(crate) fn ambiguous_numeric_date(text: &str) -> bool {
+    static NUMERIC: OnceLock<Regex> = OnceLock::new();
+    let regex = NUMERIC.get_or_init(|| Regex::new(
+        r"\b(?:(\d{1,2})/(\d{1,2})(?:/\d{2,4})?|(\d{1,2})\.(\d{1,2})\.\d{4})\b"
+    ).unwrap());
+    regex.captures_iter(text).any(|capture| {
+        let (a, b) = if let Some(day) = capture.get(1) {
+            (day.as_str(), &capture[2])
+        } else {
+            (&capture[3], &capture[4])
+        };
+        let a = a.parse::<u32>().unwrap_or(0);
+        let b = b.parse::<u32>().unwrap_or(0);
+        a != b && (1..=12).contains(&a) && (1..=12).contains(&b)
+    })
 }

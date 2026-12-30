@@ -6,16 +6,18 @@ use anyhow::{Context, Result};
 use coppice_connectors::probe::{self, ProbeEnv};
 use coppice_connectors::sign_in::{self, Readiness};
 use pith_core::ask::Answer;
+use pith_core::assertions::AssertionBody;
 use pith_core::config::{Config, Provider};
-use pith_core::entities::Registry;
-use pith_core::ids::{BatchId, EntityId, FactId, NoteId};
+use pith_core::feedback::{self, DecisionPreview, DecisionRequest, EditRequest, IdentityImpact, MemoryEntry, MemoryFilter};
+use pith_core::ids::{AssertionId, BatchId, EntityId, FactId, NoteId};
 use pith_core::index::Hit;
 use pith_core::kb::Kb;
 use pith_core::library::{
     self, EntityLists, EntityRow, FactLine, LedgerDay, NoteStatus,
 };
+use pith_core::memory::Memory;
 use pith_core::records::Doubt;
-use pith_core::{filer, inbox, questions, state, store};
+use pith_core::{filer, inbox, questions, store};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -42,6 +44,14 @@ struct Inner {
     /// Another kick arrived while a probe was running; run again when it finishes.
     probe_queued: bool,
     last: StatusPayload,
+    external: pith_core::external::Runtime,
+}
+
+fn load_external_runtime() -> pith_core::external::Runtime {
+    pith_core::external::Runtime::open_default().unwrap_or_else(|_| {
+        pith_core::external::Runtime::open(std::env::temp_dir().join("pith-external-unavailable"))
+            .expect("external runtime")
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
@@ -90,6 +100,9 @@ struct AskOut {
 #[derive(Serialize)]
 struct OptionOut {
     label: String,
+    picked: Option<Vec<AssertionId>>,
+    dismiss: bool,
+    merge_into: Option<EntityId>,
 }
 
 #[derive(Serialize)]
@@ -102,6 +115,38 @@ struct QuestionOut {
     facts: Vec<FactId>,
     editable: bool,
     options: Vec<OptionOut>,
+    link: Option<questions::LinkQuestion>,
+}
+
+#[derive(Serialize)]
+struct MemoryListOut {
+    entries: Vec<MemoryEntry>,
+    entities: EntityLists,
+    undoable: Vec<BatchId>,
+    writable: bool,
+}
+
+#[derive(Serialize)]
+struct MemoryPreviewOut {
+    #[serde(flatten)]
+    decision: DecisionPreview,
+    body: Option<AssertionBody>,
+}
+
+#[derive(serde::Deserialize)]
+struct MergeRequest {
+    from: EntityId,
+    into: EntityId,
+    revision: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum MemoryWrite {
+    Decide { request: DecisionRequest },
+    Edit { request: EditRequest },
+    Merge { request: MergeRequest },
+    Registry { key: String, revision: String, decision: feedback::RegistryAction },
 }
 
 #[derive(Serialize)]
@@ -284,6 +329,7 @@ impl AppState {
                 probe_inflight: false,
                 probe_queued: false,
                 last,
+                external: load_external_runtime(),
             })),
         }
     }
@@ -296,10 +342,78 @@ fn show_main(app: &AppHandle) {
     }
 }
 
+struct CaptureReturn {
+    main_visible: bool,
+    previous_pid: Option<i32>,
+}
+
+static CAPTURE_RETURN: Mutex<CaptureReturn> = Mutex::new(CaptureReturn {
+    main_visible: true,
+    previous_pid: None,
+});
+
+fn main_is_visible(app: &AppHandle) -> bool {
+    app.get_webview_window("main")
+        .and_then(|window| window.is_visible().ok())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+fn frontmost_pid() -> Option<i32> {
+    let workspace = objc2_app_kit::NSWorkspace::sharedWorkspace();
+    let app = workspace.frontmostApplication()?;
+    let pid = app.processIdentifier();
+    (pid > 0).then_some(pid)
+}
+
+#[cfg(target_os = "macos")]
+fn activate_pid(pid: i32) {
+    let Some(app) = objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(pid) else {
+        return;
+    };
+    let _ = app.activateWithOptions(objc2_app_kit::NSApplicationActivationOptions::empty());
+}
+
+fn remember_capture_return(app: &AppHandle) {
+    let mut state = CAPTURE_RETURN.lock().expect("capture return");
+    state.main_visible = main_is_visible(app);
+    #[cfg(target_os = "macos")]
+    {
+        state.previous_pid = frontmost_pid();
+    }
+}
+
+fn restore_after_capture(app: &AppHandle) {
+    let state = CAPTURE_RETURN.lock().expect("capture return");
+    let main_visible = state.main_visible;
+    let previous_pid = state.previous_pid;
+    drop(state);
+    if !main_visible {
+        if let Some(main) = app.get_webview_window("main") {
+            let _ = main.hide();
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(pid) = previous_pid {
+        if pid != std::process::id() as i32 {
+            activate_pid(pid);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = previous_pid;
+}
+
 fn show_capture(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("capture") {
+        remember_capture_return(app);
         #[cfg(target_os = "macos")]
         let _ = app.show();
+        let main_visible = CAPTURE_RETURN.lock().expect("capture return").main_visible;
+        if !main_visible {
+            if let Some(main) = app.get_webview_window("main") {
+                let _ = main.hide();
+            }
+        }
         let _ = window.unminimize();
         if let Err(err) = window
             .show()
@@ -315,6 +429,7 @@ fn hide_capture(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("capture") {
         let _ = window.hide();
     }
+    restore_after_capture(app);
 }
 
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
@@ -431,13 +546,10 @@ fn probe_connector(cfg: &Config) -> (ConnectorStatus, String) {
 }
 
 fn read_counts(kb: &Kb) -> Result<(usize, usize, usize)> {
-    let notes = inbox::read_all(kb)?;
-    let knowledge = store::load(kb)?;
-    let pending = filer::pending(kb, &knowledge, &notes);
-    let failed = filer::failed_reasons(&knowledge, &pending);
-    let registry = Registry::from_knowledge(&knowledge);
-    let computed = state::compute(&knowledge, &notes, &registry);
-    let open = questions::derive(&knowledge, &registry, &computed).len();
+    let m = Memory::shared(kb)?;
+    let pending = filer::pending(kb, &m.k, &m.notes);
+    let failed = filer::failed_reasons(&m.k, &pending);
+    let open = questions::derive(&m.k, &m.reg, &m.st).len();
     Ok((pending.len(), failed.len(), open))
 }
 
@@ -551,12 +663,33 @@ async fn block<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'sta
     }
 }
 
+async fn save_batch(
+    app: AppHandle,
+    state: &AppState,
+    work: impl FnOnce() -> Result<BatchId> + Send + 'static,
+) -> Result<BatchOut, String> {
+    let inner = state.inner.clone();
+    block(move || {
+        let batch = work()?;
+        emit_status(&app, &inner);
+        Ok(BatchOut { batch: batch.to_string() })
+    }).await
+}
+
 async fn opened(state: &AppState, app: &AppHandle, kb: Kb) -> Result<KbInfo, String> {
     let root = kb.root.clone();
     let device = kb.device.clone();
     block(move || save_kb_path(&root)).await?;
     {
         let mut guard = state.inner.lock().map_err(|_| "state lock poisoned".to_string())?;
+        let previous = guard.kb.clone();
+        if let Some(previous) = previous {
+            if previous.root != kb.root {
+                let _ = pith_core::jobs::close(&previous);
+                guard.external.revoke();
+            }
+        }
+        guard.external.bind_owner_kb(&kb);
         guard.kb = Some(kb.clone());
     }
     let inner = Arc::clone(&state.inner);
@@ -633,32 +766,140 @@ async fn ask(state: State<'_, AppState>, question: String) -> Result<AskOut, Str
 async fn questions_list(state: State<'_, AppState>) -> Result<Vec<QuestionOut>, String> {
     let kb = open_kb(&state)?;
     block(move || {
-        let notes = inbox::read_all(&kb)?;
-        let knowledge = store::load(&kb)?;
-        let registry = Registry::from_knowledge(&knowledge);
-        let computed = state::compute(&knowledge, &notes, &registry);
-        let listed = questions::derive(&knowledge, &registry, &computed);
+        let m = Memory::shared(&kb)?;
+        let listed = questions::derive(&m.k, &m.reg, &m.st);
         let out = listed
             .into_iter()
             .map(|question| QuestionOut {
-                editable: question.entity.is_none() && question.facts.len() == 1
-                    && computed.facts.contains_key(&question.facts[0]),
+                editable: question.link.is_none() && question.entity.is_none() && question.facts.len() == 1
+                    && m.st.facts.contains_key(&question.facts[0]),
+                options: question
+                    .options
+                    .iter()
+                    .map(|option| {
+                        use questions::AnswerOption::*;
+                        let picked = question.link.as_ref().and_then(|link| match option {
+                            LinkBoth => Some(link.candidate_ids.clone()),
+                            LinkNeither | LinkDismiss => Some(vec![]),
+                            LinkSubset(children) => Some(link.candidates.iter()
+                                .filter(|c| children.contains(&c.child))
+                                .map(|c| c.assertion.clone()).collect()),
+                            _ => None,
+                        });
+                        OptionOut {
+                            label: option.label(&m.reg, question.link.as_ref()),
+                            picked,
+                            dismiss: matches!(option, LinkDismiss),
+                            merge_into: questions::answer_identity_pair(&question, option).map(|(_, into)| into.clone()),
+                        }
+                    })
+                    .collect(),
                 id: question.id,
                 kind: question.kind,
                 prompt: question.prompt,
                 entity: question.entity,
                 name: question.name,
                 facts: question.facts,
-                options: question
-                    .options
-                    .iter()
-                    .map(|option| OptionOut { label: option.label(&registry) })
-                    .collect(),
+                link: question.link,
             })
             .collect();
         Ok(out)
     })
     .await
+}
+
+#[tauri::command]
+async fn memory_list(state: State<'_, AppState>, filter: MemoryFilter) -> Result<MemoryListOut, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        let m = Memory::shared(&kb)?;
+        let entries = m.memory_entries(&filter);
+        let undoable = if entries.iter().any(|e| e.kind == "exclusion") {
+            questions::list_batches(&m.k, &m.notes, &m.reg, &m.st).into_iter()
+                .filter(|b| b.can_undo).map(|b| b.batch).collect()
+        } else {
+            Vec::new()
+        };
+        Ok(MemoryListOut {
+            entries,
+            entities: library::list_entities(&m.reg, &m.st),
+            undoable,
+            writable: m.k.scoped_identity,
+        })
+    }).await
+}
+
+#[tauri::command]
+async fn memory_preview(state: State<'_, AppState>, candidate_ids: Vec<AssertionId>) -> Result<MemoryPreviewOut, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        let m = Memory::shared(&kb)?;
+        let decision = m.decision_preview(&candidate_ids)?;
+        anyhow::ensure!(!candidate_ids.is_empty() && decision.candidate_ids.len() == candidate_ids.len(),
+            "Refresh required: the memory candidate set changed.");
+        let body = if let [id] = decision.candidate_ids.as_slice() {
+            m.k.assertions.iter().find(|a| &a.id == id).map(|a| a.body.clone())
+        } else {
+            None
+        };
+        Ok(MemoryPreviewOut { decision, body })
+    }).await
+}
+
+#[tauri::command]
+async fn memory_identity_preview(
+    state: State<'_, AppState>, from: EntityId, into: EntityId,
+) -> Result<IdentityImpact, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        let m = Memory::shared(&kb)?;
+        m.identity_impact_at(&from, &into, chrono::Local::now().fixed_offset())
+    }).await
+}
+
+#[tauri::command]
+async fn memory_registry_preview(state: State<'_, AppState>, key: String) -> Result<feedback::RegistryPreview, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        let m = Memory::shared(&kb)?;
+        feedback::registry_preview(&m, &key)
+    }).await
+}
+
+#[tauri::command]
+async fn memory_decide(app: AppHandle, state: State<'_, AppState>, write: MemoryWrite) -> Result<BatchOut, String> {
+    let kb = open_kb(&state)?;
+    save_batch(app, &state, move || {
+        let now = chrono::Local::now().fixed_offset();
+        match write {
+            MemoryWrite::Decide { request } => feedback::decide(&kb, &request, now),
+            MemoryWrite::Edit { request } => feedback::edit(&kb, &request, now),
+            MemoryWrite::Merge { request } => feedback::apply_identity_merge(&kb, &request.from, &request.into, &request.revision, now),
+            MemoryWrite::Registry { key, revision, decision } => feedback::decide_registry(&kb, &key, &revision, decision, now),
+        }
+    }).await
+}
+
+#[tauri::command]
+async fn questions_link_preview(
+    state: State<'_, AppState>, question_id: String, revision: String, candidate_ids: Vec<AssertionId>,
+) -> Result<questions::LinkQuestion, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        let m = Memory::shared(&kb)?;
+        questions::link_answer_preview(&m, &question_id, &revision, &candidate_ids)
+    }).await
+}
+
+#[tauri::command]
+async fn questions_link_save(
+    app: AppHandle, state: State<'_, AppState>, question_id: String, revision: String,
+    candidate_ids: Vec<AssertionId>, picked: Vec<AssertionId>, dismiss: bool,
+) -> Result<BatchOut, String> {
+    let kb = open_kb(&state)?;
+    save_batch(app, &state, move || questions::answer_link_subset(
+        &kb, &question_id, &revision, &candidate_ids, &picked, dismiss, chrono::Local::now().fixed_offset(),
+    )).await
 }
 
 type Edits = std::collections::BTreeMap<String, String>;
@@ -744,27 +985,29 @@ async fn suggest_edits(prompt: String, instruction: String) -> Result<Edits, Str
 }
 
 #[tauri::command]
-async fn approve_edits(state: State<'_, AppState>, question_id: String, prompt: String, edits: Edits) -> Result<BatchOut, String> {
+async fn approve_edits(app: AppHandle, state: State<'_, AppState>, question_id: String, prompt: String, edits: Edits) -> Result<BatchOut, String> {
     let kb = open_kb(&state)?;
-    block(move || {
-        let batch = questions::approve_edits(&kb, &question_id, &prompt, &edits, chrono::Local::now().fixed_offset())?;
-        Ok(BatchOut { batch: batch.to_string() })
+    save_batch(app, &state, move || {
+        questions::approve_edits(&kb, &question_id, &prompt, &edits, chrono::Local::now().fixed_offset())
     }).await
 }
 
 #[tauri::command]
 async fn questions_answer(
+    app: AppHandle,
     state: State<'_, AppState>,
     question_id: String,
     option_index: usize,
+    merge: Option<MergeRequest>,
 ) -> Result<BatchOut, String> {
     let kb = open_kb(&state)?;
-    block(move || {
-        let notes = inbox::read_all(&kb)?;
-        let knowledge = store::load(&kb)?;
-        let registry = Registry::from_knowledge(&knowledge);
-        let computed = state::compute(&knowledge, &notes, &registry);
-        let listed = questions::derive(&knowledge, &registry, &computed);
+    save_batch(app, &state, move || {
+        let now = chrono::Local::now().fixed_offset();
+        if let Some(preview) = merge {
+            return questions::answer_identity(&kb, &question_id, &preview.from, &preview.into, &preview.revision, now);
+        }
+        let m = Memory::shared(&kb)?;
+        let listed = questions::derive(&m.k, &m.reg, &m.st);
         let question = listed
             .iter()
             .find(|question| question.id == question_id)
@@ -773,8 +1016,9 @@ async fn questions_answer(
             .options
             .get(option_index)
             .context("that option is gone; reload the list")?;
-        let batch = questions::answer(&kb, question, choice, chrono::Local::now().fixed_offset())?;
-        Ok(BatchOut { batch: batch.to_string() })
+        anyhow::ensure!(question.link.is_none() && questions::answer_identity_pair(question, choice).is_none(),
+            "Preview this answer before saving.");
+        questions::answer(&kb, question, choice, now)
     })
     .await
 }
@@ -811,11 +1055,10 @@ async fn fact_replace(
 }
 
 #[tauri::command]
-async fn undo_batch(state: State<'_, AppState>, batch_id: String) -> Result<BatchOut, String> {
+async fn undo_batch(app: AppHandle, state: State<'_, AppState>, batch_id: String) -> Result<BatchOut, String> {
     let kb = open_kb(&state)?;
-    block(move || {
-        let batch = questions::undo_batch(&kb, &BatchId::new(batch_id), chrono::Local::now().fixed_offset())?;
-        Ok(BatchOut { batch: batch.to_string() })
+    save_batch(app, &state, move || {
+        questions::undo_batch(&kb, &BatchId::new(batch_id), chrono::Local::now().fixed_offset())
     })
     .await
 }
@@ -824,11 +1067,8 @@ async fn undo_batch(state: State<'_, AppState>, batch_id: String) -> Result<Batc
 async fn batches_list(state: State<'_, AppState>) -> Result<Vec<BatchSummaryOut>, String> {
     let kb = open_kb(&state)?;
     block(move || {
-        let notes = inbox::read_all(&kb)?;
-        let knowledge = store::load(&kb)?;
-        let registry = Registry::from_knowledge(&knowledge);
-        let computed = state::compute(&knowledge, &notes, &registry);
-        let listed = questions::list_batches(&knowledge, &notes, &registry, &computed);
+        let m = Memory::shared(&kb)?;
+        let listed = questions::list_batches(&m.k, &m.notes, &m.reg, &m.st);
         let out = listed
             .into_iter()
             .map(|b| BatchSummaryOut {
@@ -879,9 +1119,9 @@ async fn failed_notes(state: State<'_, AppState>) -> Result<Vec<FailedNoteOut>, 
 async fn library_ledger(state: State<'_, AppState>) -> Result<Vec<LedgerDayOut>, String> {
     let kb = open_kb(&state)?;
     block(move || {
-        let (notes, knowledge, registry, computed) = library::load_world(&kb)?;
+        let m = Memory::shared(&kb)?;
         Ok(ledger_out(library::list_ledger(
-            &knowledge, &notes, &registry, &computed,
+            &m.k, &m.notes, &m.reg, &m.st,
         )))
     })
     .await
@@ -894,11 +1134,11 @@ async fn library_note_facts(
 ) -> Result<Vec<FactLineOut>, String> {
     let kb = open_kb(&state)?;
     block(move || {
-        let (_notes, _knowledge, registry, computed) = library::load_world(&kb)?;
+        let m = Memory::shared(&kb)?;
         Ok(fact_lines_out(library::facts_for_note(
             &NoteId::new(note_id),
-            &registry,
-            &computed,
+            &m.reg,
+            &m.st,
         )))
     })
     .await
@@ -908,8 +1148,8 @@ async fn library_note_facts(
 async fn library_entities(state: State<'_, AppState>) -> Result<EntityListsOut, String> {
     let kb = open_kb(&state)?;
     block(move || {
-        let (_notes, _knowledge, registry, computed) = library::load_world(&kb)?;
-        Ok(entity_lists_out(library::list_entities(&registry, &computed)))
+        let m = Memory::shared(&kb)?;
+        Ok(entity_lists_out(library::list_entities(&m.reg, &m.st)))
     })
     .await
 }
@@ -939,13 +1179,13 @@ async fn library_resolve_cite(
 ) -> Result<CiteOut, String> {
     let kb = open_kb(&state)?;
     block(move || {
-        let (_notes, knowledge, _registry, computed) = library::load_world(&kb)?;
+        let m = Memory::shared(&kb)?;
         let facts: Vec<FactId> = linked_facts
             .unwrap_or_default()
             .into_iter()
             .map(FactId::new)
             .collect();
-        let note_id = library::note_id_for_cite(&cite_id, &computed, &knowledge, &facts)?;
+        let note_id = library::note_id_for_cite(&cite_id, &m.st, &m.k, &facts)?;
         Ok(CiteOut {
             note_id: note_id.to_string(),
         })
@@ -960,11 +1200,11 @@ async fn library_entity_facts(
 ) -> Result<Vec<FactLineOut>, String> {
     let kb = open_kb(&state)?;
     block(move || {
-        let (_notes, _knowledge, registry, computed) = library::load_world(&kb)?;
+        let m = Memory::shared(&kb)?;
         Ok(fact_lines_out(library::facts_for_entity(
             &EntityId::new(entity_id),
-            &registry,
-            &computed,
+            &m.reg,
+            &m.st,
         )))
     })
     .await
@@ -978,6 +1218,9 @@ async fn config_get() -> Result<Config, String> {
 #[tauri::command]
 async fn config_save(app: AppHandle, state: State<'_, AppState>, config: Config) -> Result<(), String> {
     hotkey::save(&app, config, false)?;
+    if let Ok(mut guard) = state.inner.lock() {
+        guard.external.revoke();
+    }
     // The probe finishes, then emits (do not emit stale pre-probe status).
     kick_probe(app.clone(), Arc::clone(&state.inner));
     Ok(())
@@ -987,7 +1230,13 @@ async fn config_save(app: AppHandle, state: State<'_, AppState>, config: Config)
 async fn set_capture_hotkey(app: AppHandle, shortcut: String) -> Result<(), String> {
     let mut config = Config::load_from(&Config::path()).map_err(|e| e.to_string())?;
     config.capture_hotkey = shortcut;
-    hotkey::save(&app, config, true)
+    hotkey::save(&app, config, true)?;
+    if let Some(state) = app.try_state::<AppState>() {
+        if let Ok(mut guard) = state.inner.lock() {
+            guard.external.revoke();
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1060,6 +1309,302 @@ async fn owner_add_aliases(state: State<'_, AppState>, aliases: Vec<String>) -> 
 }
 
 #[tauri::command]
+async fn semantic_status() -> Result<pith_core::semantic::AssetStatus, String> {
+    block(pith_core::semantic::status).await
+}
+
+#[tauri::command]
+async fn semantic_download() -> Result<pith_core::semantic::AssetStatus, String> {
+    block(|| {
+        pith_core::semantic::assets::clear_cancel();
+        pith_core::semantic::download_opt_in(pith_core::semantic::assets::cancel_flag())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn semantic_pause() -> Result<pith_core::semantic::AssetStatus, String> {
+    block(|| {
+        pith_core::semantic::assets::request_cancel();
+        pith_core::semantic::pause()
+    })
+    .await
+}
+
+#[tauri::command]
+async fn semantic_retry() -> Result<pith_core::semantic::AssetStatus, String> {
+    block(|| {
+        pith_core::semantic::assets::clear_cancel();
+        pith_core::semantic::download_opt_in(pith_core::semantic::assets::cancel_flag())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn semantic_defer() -> Result<pith_core::semantic::AssetStatus, String> {
+    block(pith_core::semantic::defer).await
+}
+
+#[tauri::command]
+async fn semantic_disable() -> Result<pith_core::semantic::AssetStatus, String> {
+    block(pith_core::semantic::disable).await
+}
+
+#[tauri::command]
+async fn semantic_remove() -> Result<pith_core::semantic::AssetStatus, String> {
+    block(|| {
+        pith_core::semantic::assets::request_cancel();
+        pith_core::semantic::remove()
+    })
+    .await
+}
+
+#[tauri::command]
+async fn summaries_status(state: State<'_, AppState>) -> Result<pith_core::summaries::ControlStatus, String> {
+    let kb = open_kb(&state)?;
+    block(move || pith_core::summaries::status(&kb).map_err(|err| anyhow::anyhow!(err))).await
+}
+
+#[tauri::command]
+async fn summaries_enable(state: State<'_, AppState>) -> Result<pith_core::summaries::ControlStatus, String> {
+    let kb = open_kb(&state)?;
+    block(move || pith_core::summaries::enable(&kb).map_err(|err| anyhow::anyhow!(err))).await
+}
+
+#[tauri::command]
+async fn summaries_disable(state: State<'_, AppState>) -> Result<pith_core::summaries::ControlStatus, String> {
+    let kb = open_kb(&state)?;
+    block(move || pith_core::summaries::disable(&kb).map_err(|err| anyhow::anyhow!(err))).await
+}
+
+#[tauri::command]
+async fn summaries_pause(state: State<'_, AppState>) -> Result<pith_core::summaries::ControlStatus, String> {
+    let kb = open_kb(&state)?;
+    block(move || pith_core::summaries::pause(&kb).map_err(|err| anyhow::anyhow!(err))).await
+}
+
+#[tauri::command]
+async fn summaries_resume(state: State<'_, AppState>) -> Result<pith_core::summaries::ControlStatus, String> {
+    let kb = open_kb(&state)?;
+    block(move || pith_core::summaries::resume(&kb).map_err(|err| anyhow::anyhow!(err))).await
+}
+
+#[tauri::command]
+async fn summaries_rebuild(state: State<'_, AppState>) -> Result<pith_core::summaries::ControlStatus, String> {
+    let kb = open_kb(&state)?;
+    block(move || pith_core::summaries::rebuild_local(&kb).map_err(|err| anyhow::anyhow!(err))).await
+}
+
+#[tauri::command]
+async fn summaries_clear_cache(state: State<'_, AppState>) -> Result<pith_core::summaries::ControlStatus, String> {
+    let kb = open_kb(&state)?;
+    block(move || pith_core::summaries::clear_local_cache(&kb).map_err(|err| anyhow::anyhow!(err))).await
+}
+
+#[tauri::command]
+async fn summaries_list(state: State<'_, AppState>) -> Result<Vec<pith_core::summaries::InspectSummary>, String> {
+    let kb = open_kb(&state)?;
+    block(move || pith_core::summaries::inspect(&kb).map_err(|err| anyhow::anyhow!(err))).await
+}
+
+#[tauri::command]
+async fn summaries_regenerate(
+    state: State<'_, AppState>,
+    scope: String,
+    from: String,
+    to: String,
+) -> Result<Vec<pith_core::summaries::InspectSummary>, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        let parsed = pith_core::summaries::Scope::parse(&scope, [&from, &to])?;
+        let _ = pith_core::summaries::regenerate(&kb, &parsed)?;
+        pith_core::summaries::inspect(&kb)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn external_status(state: State<'_, AppState>) -> Result<pith_core::external::ExternalStatus, String> {
+    let inner = Arc::clone(&state.inner);
+    block(move || {
+        let guard = inner.lock().map_err(|_| anyhow::anyhow!("state lock poisoned"))?;
+        Ok(guard.external.status(pith_core::external::unix_now()))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn external_revoke(state: State<'_, AppState>) -> Result<pith_core::external::ExternalStatus, String> {
+    let inner = Arc::clone(&state.inner);
+    block(move || {
+        let mut guard = inner.lock().map_err(|_| anyhow::anyhow!("state lock poisoned"))?;
+        guard.external.revoke();
+        Ok(guard.external.status(pith_core::external::unix_now()))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn external_lock(state: State<'_, AppState>) -> Result<pith_core::external::ExternalStatus, String> {
+    let inner = Arc::clone(&state.inner);
+    block(move || {
+        let mut guard = inner.lock().map_err(|_| anyhow::anyhow!("state lock poisoned"))?;
+        guard.external.lock();
+        Ok(guard.external.status(pith_core::external::unix_now()))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn discoveries_status(
+    state: State<'_, AppState>,
+) -> Result<pith_core::discovery::DeliveryStatus, String> {
+    let kb = open_kb(&state)?;
+    block(move || pith_core::discovery::delivery_status(&kb)).await
+}
+
+#[tauri::command]
+async fn discoveries_enable(
+    state: State<'_, AppState>,
+) -> Result<pith_core::discovery::DeliveryStatus, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        pith_core::discovery::enable(&kb)?;
+        pith_core::discovery::delivery_status(&kb)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn discoveries_disable(
+    state: State<'_, AppState>,
+) -> Result<pith_core::discovery::DeliveryStatus, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        pith_core::discovery::disable(&kb)?;
+        pith_core::discovery::delivery_status(&kb)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn discoveries_pause(
+    state: State<'_, AppState>,
+) -> Result<pith_core::discovery::DeliveryStatus, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        pith_core::discovery::pause(&kb)?;
+        pith_core::discovery::delivery_status(&kb)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn discoveries_resume(
+    state: State<'_, AppState>,
+) -> Result<pith_core::discovery::DeliveryStatus, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        pith_core::discovery::resume(&kb)?;
+        pith_core::discovery::delivery_status(&kb)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn discoveries_set_quiet(
+    state: State<'_, AppState>,
+    start: u16,
+    end: u16,
+) -> Result<pith_core::discovery::DeliveryStatus, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        pith_core::discovery::set_quiet_hours(&kb, start, end)?;
+        pith_core::discovery::delivery_status(&kb)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn discoveries_select_projects(
+    state: State<'_, AppState>,
+    projects: Vec<String>,
+) -> Result<pith_core::discovery::DeliveryStatus, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        pith_core::discovery::select_projects(&kb, &projects)?;
+        pith_core::discovery::delivery_status(&kb)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn discoveries_card(
+    state: State<'_, AppState>,
+) -> Result<Option<pith_core::discovery::FollowUpCard>, String> {
+    let kb = open_kb(&state)?;
+    block(move || pith_core::discovery::current_card_now(&kb)).await
+}
+
+#[tauri::command]
+async fn discoveries_dismiss(
+    state: State<'_, AppState>,
+    key: String,
+) -> Result<pith_core::discovery::OwnerDecision, String> {
+    let kb = open_kb(&state)?;
+    block(move || pith_core::discovery::dismiss_card(&kb, &key)).await
+}
+
+#[tauri::command]
+async fn discoveries_snooze(
+    state: State<'_, AppState>,
+    key: String,
+    until_utc: Option<i64>,
+) -> Result<pith_core::discovery::OwnerDecision, String> {
+    let kb = open_kb(&state)?;
+    block(move || {
+        let until = until_utc.unwrap_or_else(|| chrono::Utc::now().timestamp() + 3 * 3600);
+        pith_core::discovery::snooze_card(&kb, &key, until)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn discoveries_stop(
+    state: State<'_, AppState>,
+    target: String,
+) -> Result<pith_core::discovery::OwnerDecision, String> {
+    let kb = open_kb(&state)?;
+    block(move || pith_core::discovery::stop_suggesting(&kb, &target)).await
+}
+
+#[tauri::command]
+async fn discoveries_exclude(
+    state: State<'_, AppState>,
+    question_id: String,
+) -> Result<pith_core::discovery::OwnerDecision, String> {
+    let kb = open_kb(&state)?;
+    block(move || pith_core::discovery::exclude_card(&kb, &question_id)).await
+}
+
+#[tauri::command]
+async fn discoveries_undo(
+    state: State<'_, AppState>,
+) -> Result<Option<pith_core::discovery::OwnerDecision>, String> {
+    let kb = open_kb(&state)?;
+    block(move || pith_core::discovery::undo_decision(&kb)).await
+}
+
+#[tauri::command]
+async fn discoveries_open_source(
+    state: State<'_, AppState>,
+    source_id: String,
+) -> Result<String, String> {
+    let kb = open_kb(&state)?;
+    block(move || pith_core::discovery::open_source(&kb, &source_id)).await
+}
+
+#[tauri::command]
 async fn capture_show(app: AppHandle) -> Result<(), String> {
     show_capture(&app);
     Ok(())
@@ -1121,6 +1666,13 @@ pub fn run() {
             ask,
             questions_list,
             questions_answer,
+            questions_link_preview,
+            questions_link_save,
+            memory_list,
+            memory_preview,
+            memory_decide,
+            memory_identity_preview,
+            memory_registry_preview,
             answer_targets,
             interpret_followup,
             correct_facts,
@@ -1149,9 +1701,54 @@ pub fn run() {
             connector_test,
             owner_get,
             owner_add_aliases,
+            semantic_status,
+            semantic_download,
+            semantic_pause,
+            semantic_retry,
+            semantic_defer,
+            semantic_disable,
+            semantic_remove,
+            summaries_status,
+            summaries_enable,
+            summaries_disable,
+            summaries_pause,
+            summaries_resume,
+            summaries_rebuild,
+            summaries_clear_cache,
+            summaries_list,
+            summaries_regenerate,
+            external_status,
+            external_revoke,
+            external_lock,
+            discoveries_status,
+            discoveries_enable,
+            discoveries_disable,
+            discoveries_pause,
+            discoveries_resume,
+            discoveries_set_quiet,
+            discoveries_select_projects,
+            discoveries_card,
+            discoveries_dismiss,
+            discoveries_snooze,
+            discoveries_stop,
+            discoveries_exclude,
+            discoveries_undo,
+            discoveries_open_source,
             capture_show,
             capture_hide,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running pith");
+        .build(tauri::generate_context!())
+        .expect("error while running pith")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                if let Some(state) = app.try_state::<AppState>() {
+                    if let Ok(mut guard) = state.inner.lock() {
+                        if let Some(kb) = guard.kb.clone() {
+                            let _ = pith_core::discovery::shutdown(&kb);
+                        }
+                        guard.external.shutdown();
+                    }
+                }
+            }
+        });
 }

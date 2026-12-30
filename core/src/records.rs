@@ -37,6 +37,7 @@ pub enum ItemOp {
     Due,
     LinkProject,
     Comment,
+    Plan,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,8 +171,14 @@ pub enum CorrectionOp {
     ConfirmEntity { entity: EntityId },
     /// Remove an entity: it no longer exists in the registry.
     RetractEntity { entity: EntityId },
-    /// Remove one alias from an entity.
-    RetractAlias { entity: EntityId, alias: String },
+    /// Remove one alias from an entity. Older readers still apply the retraction
+    /// and ignore the optional exclusion flag.
+    RetractAlias {
+        entity: EntityId,
+        alias: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        exclude: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,6 +209,21 @@ pub enum Record {
     Correction(Correction),
 }
 
+impl Record {
+    /// Ordinary equality erases the UTC offset and the sign of zero.
+    pub(crate) fn same_source(&self, other: &Self) -> bool {
+        let details = |r: &Record| match r {
+            Record::Fact(f) => (*f.at.offset(), f.body.metric_bits()),
+            Record::Correction(c) => (*c.at.offset(), match &c.op {
+                CorrectionOp::Replace { with, .. } => with.metric_bits(),
+                _ => None,
+            }),
+        };
+        self == other && details(self) == details(other)
+    }
+}
+
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
@@ -219,6 +241,13 @@ pub struct FiledLine {
 }
 
 impl FactBody {
+    pub(crate) fn metric_bits(&self) -> Option<u64> {
+        match self {
+            Self::Metric { value, .. } => Some(value.to_bits()),
+            _ => None,
+        }
+    }
+
     /// Every entity the body names.
     pub fn entities(&self) -> Vec<EntityId> {
         match self {

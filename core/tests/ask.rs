@@ -60,6 +60,8 @@ fn plan(entities: &[&str], types: &[&str], mode: Mode) -> QueryPlan {
         types: types.iter().map(|s| s.to_string()).collect(),
         from: None,
         to: None,
+        known_at: None,
+        effective_on: None,
         mode,
         terms: vec![],
     }
@@ -128,13 +130,13 @@ fn verify_marks_unconfirmed_source() {
 fn filed_kb() -> (tempfile::TempDir, Kb) {
     let (dir, kb) = setup();
     let notes = vec![
-        add(&kb, "Alex will fix ABC-1 the login bug by Friday", t0()),
+        add(&kb, "Alex is fixing ABC-1 the login bug by Friday", t0()),
         add(&kb, "Lan takes DEF-2 the export job, down 40% in latency", t0() + secs(1)),
     ];
     let reply = json!({"notes":[
         {"note": notes[0].id, "no_facts": false, "corrections": [], "facts": [
-            {"type":"item","op":"create","item":"ABC-1","text":"Fix the login bug","quote":"fix ABC-1 the login bug"},
-            {"type":"item","op":"assign","item":"ABC-1","to":"Alex","quote":"Alex will fix"}]},
+            {"type":"item","op":"create","item":"ABC-1","text":"Fix the login bug","quote":"fixing ABC-1 the login bug"},
+            {"type":"item","op":"assign","item":"ABC-1","to":"Alex","quote":"Alex is fixing"}]},
         {"note": notes[1].id, "no_facts": false, "corrections": [], "facts": [
             {"type":"item","op":"create","item":"DEF-2","text":"Export job","quote":"DEF-2 the export job"},
             {"type":"item","op":"assign","item":"DEF-2","to":"Lan","quote":"Lan takes DEF-2"}]}
@@ -310,13 +312,22 @@ fn ask_end_to_end_replay() {
     let today = now.date_naive();
     let l = load(&kb);
 
+    let mut plan_req = ask::plan_request(question, &l.reg, today);
+    plan_req.system.push_str(
+        "\nFor historical questions, known_at is the latest recorded time the owner wants to consider (RFC3339 or a local YYYY-MM-DD day). effective_on is the YYYY-MM-DD day to evaluate the effective history. Omit each unless asked. Use history for event sequences and current for the state as of a day.",
+    );
+    plan_req.schema["properties"]["known_at"] = json!({"type": "string"});
+    plan_req.schema["properties"]["effective_on"] = json!({"type": "string", "format": "date"});
     record(
         &rec,
-        &ask::plan_request(question, &l.reg, today),
+        &plan_req,
         json!({"entities": [], "types": ["item"], "mode": "current", "terms": []}),
     );
     let planned = plan(&[], &["item"], Mode::Current);
-    let b = ask::retrieve(&l.idx, &l.st, &l.reg, &planned, &[], Config::default().bundle_budget_tokens);
+    let memory = pith_core::memory::Memory::load(&kb).unwrap();
+    let b = memory
+        .retrieve_on(&kb, &l.idx, &planned, Config::default().bundle_budget_tokens)
+        .unwrap();
     record(
         &rec,
         &ask::answer_request(question, &b),
@@ -333,7 +344,8 @@ fn ask_end_to_end_replay() {
     );
 
     let (ans, used) = ask::ask(&kb, &Replay::from_dir(&rec), &Config::default(), question, now).unwrap();
-    assert_eq!(used.items.len(), 2);
+    assert!(used.items.iter().any(|item| item.id == "row:item/abc-1"), "{:?}", used.items);
+    assert!(used.items.iter().any(|item| item.id == "row:item/def-2"), "{:?}", used.items);
     assert!(ans.claims[0].cites.iter().all(|c| c.starts_with("row:")));
     assert_eq!(ans.claims[0].flag, Some(Flag::Unconfirmed));
     assert_eq!(ans.claims[2].flag, Some(Flag::Unsupported));
@@ -388,24 +400,18 @@ fn render_shows_partial_when_truncated() {
 }
 
 #[test]
-fn ask_errors_on_missing_or_corrupt_index() {
-    let (dir, kb) = filed_kb();
-    let rec = dir.path().join("err-rec");
-    let question = "What happened to DEF-2?";
-    let now = t0() + secs(900);
-    let l = load(&kb);
-    record(
-        &rec,
-        &ask::plan_request(question, &l.reg, now.date_naive()),
-        json!({"entities": ["DEF-2"], "types": ["item"], "mode": "history", "terms": []}),
-    );
-    let model = Replay::from_dir(&rec);
-    drop(l);
+fn ask_reports_corruption_and_recovers_a_missing_index() {
+    let (_dir, kb) = setup();
+    let note = add(&kb, "Alex asked about staging", t0());
+    let ask = || ask::ask(&kb, &Scripted, &Config::default(), "what about Alex?", t0());
     let index = kb.pith_dir().join("index.sqlite");
     std::fs::write(&index, b"this is not a database, not even close, padding padding padding padding").unwrap();
-    assert!(ask::ask(&kb, &model, &Config::default(), question, now).is_err());
+    let err = ask().err().expect("corrupt database");
+    assert!(err.downcast_ref::<rusqlite::Error>().is_some(), "{err:#}");
     std::fs::remove_file(&index).unwrap();
-    assert!(ask::ask(&kb, &model, &Config::default(), question, now).is_err());
+    let (_, bundle) = ask().unwrap();
+    assert!(bundle.items.iter().any(|i| i.id == note.id.as_str()));
+    assert_eq!(Index::open(&kb).unwrap().search("Alex", 1).unwrap().len(), 1);
 }
 
 #[test]
@@ -518,4 +524,320 @@ fn note_in_its_backoff_window_still_reaches_the_bundle() {
     // 10 s later the note is inside its 60 s back-off.
     let (_ans, bundle) = ask::ask(&kb, &Scripted, &Config::default(), "what about Alex?", t0() + secs(10)).unwrap();
     assert!(bundle.items.iter().any(|i| i.kind == "unfiled" && i.id == n.id.as_str()), "{:?}", bundle.items);
+}
+
+#[test]
+fn ask_replans_once_and_releases_locks_for_inference() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Changing<'a> {
+        kb: &'a Kb,
+        changes: usize,
+        plans: AtomicUsize,
+    }
+    impl Model for Changing<'_> {
+        fn complete_json(&self, req: &JsonRequest) -> Result<Value, ModelError> {
+            let lease = std::fs::File::create(self.kb.pith_dir().join("write.lock")).unwrap();
+            fs4::FileExt::try_lock(&lease).unwrap();
+            fs4::FileExt::unlock(&lease).unwrap();
+            let db = rusqlite::Connection::open(self.kb.pith_dir().join("index.sqlite")).unwrap();
+            db.execute_batch("PRAGMA busy_timeout=0; BEGIN EXCLUSIVE; ROLLBACK").unwrap();
+            if !req.schema.to_string().contains("\"claims\"") {
+                let n = self.plans.fetch_add(1, Ordering::SeqCst);
+                if n < self.changes {
+                    add(self.kb, "Alex asked about staging", t0() + secs(n as i64));
+                }
+            }
+            Scripted.complete_json(req)
+        }
+        fn label(&self) -> String {
+            "changing".into()
+        }
+    }
+
+    for changes in [1, 2] {
+        let (_d, kb) = setup();
+        drop(pith_core::memory::consistent(&kb).unwrap());
+        let model = Changing { kb: &kb, changes, plans: AtomicUsize::new(0) };
+        let result = ask::ask(&kb, &model, &Config::default(), "what about Alex?", t0());
+        assert_eq!(model.plans.load(Ordering::SeqCst), 2);
+        if changes == 1 {
+            assert!(result.unwrap().1.items.iter().any(|i| i.kind == "unfiled"));
+        } else {
+            assert!(result.err().unwrap().to_string().contains("memory changed during planning"));
+        }
+    }
+}
+
+#[test]
+fn verify_fresh_rejects_inactive_out_of_scope_and_undelivered_citations() {
+    let (_dir, kb) = filed_kb();
+    let memory = pith_core::memory::Memory::load(&kb).unwrap();
+    let planned = pith_core::investigation::snapshot_revision(&memory);
+    let fact = memory
+        .k
+        .records
+        .iter()
+        .find_map(|r| match r {
+            Record::Fact(f)
+                if matches!(
+                    &f.body,
+                    FactBody::Item {
+                        op: ItemOp::Assign,
+                        ..
+                    }
+                ) =>
+            {
+                Some(f.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    let delivered = bundle(vec![item(
+        fact.id.as_str(),
+        "Alex owns ABC-1",
+        Some("Alex is fixing"),
+        None,
+        true,
+    )]);
+    let cited = answer(vec![("Alex owns it", vec![fact.id.as_str()])]);
+    let (ok, _) = ask::verify_fresh(cited.clone(), delivered.clone(), &memory, &planned, None);
+    assert_eq!(ok.claims[0].flag, None);
+
+    let missing = answer(vec![("Alex owns it", vec!["f_not_delivered"])]);
+    let (bad, partial) = ask::verify_fresh(missing, delivered.clone(), &memory, &planned, None);
+    assert_eq!(bad.claims[0].flag, Some(Flag::Unsupported));
+    assert!(partial.truncated.is_some());
+
+    let retract = Record::Correction(Correction {
+        id: new_fact_id(),
+        batch: BatchId::new("b_retract"),
+        op: CorrectionOp::Retract {
+            fact: fact.id.clone(),
+        },
+        source: CorrectionSource::Owner,
+        status: Status::Confirmed,
+        resolves: None,
+        at: t0() + secs(900),
+    });
+    store::append_batch(
+        &kb,
+        &BatchId::new("b_retract"),
+        &[retract],
+        &[],
+        &[],
+        t0() + secs(900),
+    )
+    .unwrap();
+    let after = pith_core::memory::Memory::load(&kb).unwrap();
+    let (stale, bundle) = ask::verify_fresh(cited, delivered, &after, &planned, None);
+    assert_eq!(stale.claims[0].flag, Some(Flag::Unsupported));
+    assert!(stale.summary_flag.is_some());
+    assert!(bundle.truncated.is_some());
+}
+
+#[test]
+fn ask_marks_partial_when_a_cited_fact_is_retracted_during_answering() {
+    let (_dir, kb) = filed_kb();
+    let k = store::load(&kb).unwrap();
+    let fact = k
+        .records
+        .iter()
+        .find_map(|r| match r {
+            Record::Fact(f)
+                if matches!(
+                    &f.body,
+                    FactBody::Item {
+                        op: ItemOp::Create,
+                        ..
+                    }
+                ) =>
+            {
+                Some(f.id.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    struct RetractCite<'a> {
+        kb: &'a Kb,
+        fact: FactId,
+    }
+    impl Model for RetractCite<'_> {
+        fn complete_json(&self, req: &JsonRequest) -> Result<Value, ModelError> {
+            if req.schema.to_string().contains("\"claims\"") {
+                let c = Record::Correction(Correction {
+                    id: new_fact_id(),
+                    batch: BatchId::new("b_live"),
+                    op: CorrectionOp::Retract {
+                        fact: self.fact.clone(),
+                    },
+                    source: CorrectionSource::Owner,
+                    status: Status::Confirmed,
+                    resolves: None,
+                    at: t0() + secs(20),
+                });
+                store::append_batch(
+                    self.kb,
+                    &BatchId::new("b_live"),
+                    &[c],
+                    &[],
+                    &[],
+                    t0() + secs(20),
+                )
+                .unwrap();
+                return Ok(json!({
+                    "summary": "ABC-1 is open",
+                    "claims": [{"text": "ABC-1 is open", "cites": [self.fact.as_str()]}],
+                    "suggested_view": "",
+                    "data": {}
+                }));
+            }
+            Ok(json!({"entities": ["ABC-1"], "types": ["item"], "mode": "history", "terms": []}))
+        }
+        fn label(&self) -> String {
+            "retract-cite".into()
+        }
+    }
+    let (ans, bundle) = ask::ask(
+        &kb,
+        &RetractCite { kb: &kb, fact },
+        &Config::default(),
+        "ABC-1?",
+        t0() + secs(30),
+    )
+    .unwrap();
+    assert!(
+        ans.claims.iter().any(|c| c.flag == Some(Flag::Unsupported))
+            || ans.summary_flag.is_some()
+            || bundle.truncated.is_some(),
+        "{ans:?} {bundle:?}"
+    );
+}
+
+#[test]
+fn out_of_scope_citation_is_rejected() {
+    let (_dir, kb) = setup();
+    std::fs::write(kb.root.join("facts/FORMAT"), "2\n").unwrap();
+    let harbor_note = add(&kb, "Harbor payment retry is blocked", t0());
+    let meadow_note = add(&kb, "Meadow cards shipped", t0() + secs(1));
+    let harbor = pith_core::ids::EntityId::new("project/harbor");
+    let meadow = pith_core::ids::EntityId::new("project/meadow");
+    let harbor_item =
+        pith_core::entities::entity_id(pith_core::entities::EntityKind::Item, "Payment retry");
+    let meadow_item =
+        pith_core::entities::entity_id(pith_core::entities::EntityKind::Item, "Meadow cards");
+    let harbor_fact = pith_core::ids::new_fact_id();
+    let meadow_fact = pith_core::ids::new_fact_id();
+    let batch = pith_core::ids::new_batch_id();
+    store::append_batch(
+        &kb,
+        &batch,
+        &[
+            Record::Fact(Fact {
+                id: harbor_fact.clone(),
+                note: harbor_note.id.clone(),
+                batch: batch.clone(),
+                body: FactBody::Item {
+                    op: ItemOp::Create,
+                    item: harbor_item,
+                    project: Some(harbor.clone()),
+                    to_status: Some(ItemStatus::Open),
+                    to: None,
+                    due: None,
+                    text: Some("blocked".into()),
+                },
+                when: None,
+                when_text: None,
+                quote: "Harbor payment retry is blocked".into(),
+                speaker: None,
+                status: Status::Confirmed,
+                doubts: vec![],
+                by: "model".into(),
+                at: t0(),
+            }),
+            Record::Fact(Fact {
+                id: meadow_fact.clone(),
+                note: meadow_note.id.clone(),
+                batch: batch.clone(),
+                body: FactBody::Item {
+                    op: ItemOp::Create,
+                    item: meadow_item,
+                    project: Some(meadow.clone()),
+                    to_status: Some(ItemStatus::Open),
+                    to: None,
+                    due: None,
+                    text: Some("shipped".into()),
+                },
+                when: None,
+                when_text: None,
+                quote: "Meadow cards shipped".into(),
+                speaker: None,
+                status: Status::Confirmed,
+                doubts: vec![],
+                by: "model".into(),
+                at: t0(),
+            }),
+        ],
+        &[
+            pith_core::entities::EntityRecord {
+                batch: batch.clone(),
+                op: pith_core::entities::EntityOp::Create {
+                    id: harbor,
+                    kind: pith_core::entities::EntityKind::Project,
+                    name: "Harbor".into(),
+                },
+                status: Status::Confirmed,
+                at: t0(),
+            },
+            pith_core::entities::EntityRecord {
+                batch: batch.clone(),
+                op: pith_core::entities::EntityOp::Create {
+                    id: meadow,
+                    kind: pith_core::entities::EntityKind::Project,
+                    name: "Meadow".into(),
+                },
+                status: Status::Confirmed,
+                at: t0(),
+            },
+        ],
+        &[
+            FiledLine {
+                note: harbor_note.id,
+                batch: batch.clone(),
+                outcome: Outcome::Filed,
+                at: t0(),
+            },
+            FiledLine {
+                note: meadow_note.id,
+                batch: batch.clone(),
+                outcome: Outcome::Filed,
+                at: t0(),
+            },
+        ],
+        t0(),
+    )
+    .unwrap();
+    filer::rebuild(&kb).unwrap();
+    let memory = pith_core::memory::Memory::load(&kb).unwrap();
+    let planned = pith_core::investigation::snapshot_revision(&memory);
+    let delivered = bundle(vec![
+        item(
+            harbor_fact.as_str(),
+            "Harbor blocked",
+            Some("Harbor payment retry is blocked"),
+            None,
+            true,
+        ),
+        item(
+            meadow_fact.as_str(),
+            "Meadow shipped",
+            Some("Meadow cards shipped"),
+            None,
+            true,
+        ),
+    ]);
+    let cited = answer(vec![("Meadow shipped", vec![meadow_fact.as_str()])]);
+    let (ans, partial) =
+        ask::verify_fresh(cited, delivered, &memory, &planned, Some("project/harbor"));
+    assert_eq!(ans.claims[0].flag, Some(Flag::Unsupported));
+    assert!(partial.truncated.is_some());
 }

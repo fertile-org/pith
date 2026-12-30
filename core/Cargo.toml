@@ -10,6 +10,18 @@ name = "pith_core"
 [features]
 # Admits the built-in `mock` connector id in `Config::validate`. Off by default.
 mock = ["coppice-connectors/mock"]
+# Local ONNX encoder and sqlite-vec sidecar. Off by default so capture and lexical
+# search build without models or the vector engine.
+semantic = ["dep:ort", "dep:tokenizers", "dep:sqlite-vec"]
+# Optional external read policy. Off by default. Local stdio is compiled only
+# into feature CLI builds. Policy tests run without this feature.
+external-memory = []
+
+[[bin]]
+name = "pith-external-test-stdio"
+path = "src/bin/external_test_stdio.rs"
+test = false
+required-features = ["external-memory"]
 
 [dependencies]
 anyhow = "1"
@@ -28,3 +40,15 @@ thiserror = "1"
 toml = "0.8"
 unicode-normalization = "0.1"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
+# Pinned after local macOS CPU verification. ort 2.0.0-rc.15 is the current crates.io
+# release (ONNX Runtime 1.31, MSRV 1.92). download-binaries is a build-time fetch of
+# the runtime library, not a process-launch model download. fetch-models stays off.
+ort = { version = "=2.0.0-rc.15", optional = true }
+# Pinned to 0.23.2 because 1.x dropped Encoding offsets needed for original-note byte spans.
+# default-features disabled so the Hub HTTP client cannot download tokenizers at runtime.
+tokenizers = { version = "=0.23.2", optional = true, default-features = false, features = ["onig"] }
+sqlite-vec = { version = "=0.1.9", optional = true }
+# Opt-in model download only. Launch never fetches weights.
+ureq = "3.6.1"
+# Named IANA zones. The database is compiled in; launch never downloads tz data.
+chrono-tz = "=0.10.4"

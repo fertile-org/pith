@@ -10,20 +10,20 @@
       "cites": [
         "row:item/api-export"
       ],
-      "text": "Nhật Quân đang giữ việc \"API export\", mở từ 2026-12-08 (chưa xác nhận)."
+      "text": "Nhật Khoa đang giữ việc \"API export\", mở từ 2026-12-08 (chưa xác nhận)."
     },
     {
       "cites": [
         "row:item/review"
       ],
-      "text": "Bảo đang giữ việc \"review\", mở từ 2026-12-08 (chưa xác nhận)."
+      "text": "Huy đang giữ việc \"review\", mở từ 2026-12-08 (chưa xác nhận)."
     }
   ],
   "data": {
-    "Bảo": "review",
+    "Huy": "review",
     "Lan": "viết migration schema",
-    "Nhật Quân": "API export"
+    "Nhật Khoa": "API export"
   },
   "suggested_view": "state/items",
-  "summary": "Theo ghi chú của bạn, Lan đang giữ việc \"viết migration schema\", Nhật Quân giữ \"API export\", còn Bảo giữ \"review\". Cả ba việc đều đang mở từ 2026-12-08 và đều chưa được xác nhận."
+  "summary": "Theo ghi chú của bạn, Lan đang giữ việc \"viết migration schema\", Nhật Khoa giữ \"API export\", còn Huy giữ \"review\". Cả ba việc đều đang mở từ 2026-12-08 và đều chưa được xác nhận."
 }

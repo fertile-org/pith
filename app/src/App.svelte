@@ -7,6 +7,7 @@
   import Ask from "./lib/Ask.svelte";
   import Questions from "./lib/Questions.svelte";
   import Changes from "./lib/Changes.svelte";
+  import Memory from "./lib/Memory.svelte";
   import Library from "./lib/Library.svelte";
   import Settings from "./lib/Settings.svelte";
   import ConnectorHelp from "./lib/ConnectorHelp.svelte";
@@ -32,6 +33,7 @@
     { id: "ask", label: "Ask", icon: "M5 3.5h10A2.5 2.5 0 0 1 17.5 6v6a2.5 2.5 0 0 1-2.5 2.5H9L4 18v-3.7A2.5 2.5 0 0 1 2.5 12V6A2.5 2.5 0 0 1 5 3.5ZM6 8h8m-8 3h5" },
     { id: "questions", label: "Questions", icon: "M17.75 10a7.75 7.75 0 1 1-15.5 0 7.75 7.75 0 1 1 15.5 0ZM7.8 7.7a2.25 2.25 0 1 1 3.7 1.75c-.9.7-1.5 1-1.5 2.05m0 2.5v.1" },
     { id: "changes", label: "Changes", icon: "M2.5 3.5v4h4M2.8 7.4a7.5 7.5 0 1 1 .2 5.6M10 6v4l3 2" },
+    { id: "memory", label: "Memory", icon: "M4 3h12v14H4zM7 7h6m-6 3h6m-6 3h4" },
     { id: "library", label: "Library", icon: "M3 3v14M7 3v14M10.5 4l3.8-1 3.4 13-3.8 1z" },
     { id: "settings", label: "Settings", icon: "M2.5 6h3m4 0h8m-15 8h8m4 0h3M9.5 6a2 2 0 1 1-4 0 2 2 0 1 1 4 0Zm5 8a2 2 0 1 1-4 0 2 2 0 1 1 4 0Z" },
   ] as const;
@@ -382,7 +384,9 @@
         {#if route === "questions"}
           <Questions {revision} reportCount={(count) => { listCount = count; chip.open_questions = count; }} />
         {:else if route === "changes"}
-          <Changes />
+          <Changes {revision} />
+        {:else if route === "memory"}
+          <Memory {revision} />
         {:else if route === "library"}
           <Library focusNoteId={libraryNoteId} />
         {:else if route === "settings"}

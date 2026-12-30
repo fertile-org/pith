@@ -1,12 +1,14 @@
 //! Markdown views of the current state: `state/…` and `index.md`.
 //! Pure functions of the facts: sorted, no timestamps of generation.
 
+use crate::assertions::{AssertionBody, EdgeKind};
 use crate::entities::{EntityKind, Registry};
 use crate::ids::{EntityId, FactId, NoteId};
 use crate::inbox::Note;
 use crate::kb::Kb;
 use crate::records::*;
 use crate::state::State;
+use crate::store::{self, Knowledge};
 use anyhow::{Context, Result};
 use chrono::NaiveDate;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -156,7 +158,7 @@ fn doc(title: &str) -> String {
 }
 
 /// All view files, keyed by path relative to the KB root (forward slashes).
-fn render(state: &State, reg: &Registry, notes: &[Note]) -> BTreeMap<String, String> {
+fn render(state: &State, reg: &Registry, notes: &[Note], knowledge: &Knowledge) -> BTreeMap<String, String> {
     let cx = Ctx { state, reg, notes: notes.iter().map(|n| (&n.id, n)).collect() };
     let mut files = BTreeMap::new();
 
@@ -200,6 +202,15 @@ fn render(state: &State, reg: &Registry, notes: &[Note]) -> BTreeMap<String, Str
 
     // Items.
     let items = item_page_slugs(state);
+    let mut plans_by_item: BTreeMap<EntityId, Vec<crate::temporal::PendingPlan<'_>>> = BTreeMap::new();
+    let mut moved_by_item: BTreeMap<EntityId, Vec<crate::temporal::MovedPlan<'_>>> = BTreeMap::new();
+    let (pending, moved) = crate::temporal::pending_plans(knowledge, state, reg, notes);
+    for plan in pending {
+        plans_by_item.entry(plan.item.clone()).or_default().push(plan);
+    }
+    for plan in moved {
+        moved_by_item.entry(plan.plan.item.clone()).or_default().push(plan);
+    }
     for (id, s) in &items {
         let st = &state.items[id];
         let mut out = doc(&cx.name(id));
@@ -220,11 +231,34 @@ fn render(state: &State, reg: &Registry, notes: &[Note]) -> BTreeMap<String, Str
         if let Some(d) = st.since {
             let _ = writeln!(out, "- Since: {d}");
         }
+        if let Some(subtype) = reg.subtype(st.project.as_ref(), id) {
+            let _ = writeln!(out, "- Subtype: {subtype}");
+        }
+        item_plans(&mut out, &cx, plans_by_item.get(id).map(Vec::as_slice).unwrap_or(&[]));
+        item_relationships(&mut out, &cx, id, &items);
         out.push_str("\n## History\n\n");
         let mut facts: Vec<&Fact> = st.facts.iter().filter_map(|f| state.facts.get(f)).collect();
         facts.sort_by(|a, b| (cx.fact_date(a), &a.id).cmp(&(cx.fact_date(b), &b.id)));
-        for f in facts {
-            let _ = writeln!(out, "{}", cx.history_line(f, "../../"));
+        let moved = moved_by_item.get(id).map(Vec::as_slice).unwrap_or(&[]);
+        let mut fact_i = 0;
+        let mut moved_i = 0;
+        while fact_i < facts.len() || moved_i < moved.len() {
+            let take_moved = match (facts.get(fact_i), moved.get(moved_i)) {
+                (Some(fact), Some(plan)) => {
+                    let plan_date = crate::temporal::plan_date(&plan.plan)
+                        .unwrap_or_else(|| plan.plan.fact.at.date_naive());
+                    (plan_date, plan.plan.assertion.id.as_str()) < (cx.fact_date(fact), fact.id.as_str())
+                }
+                (None, Some(_)) => true,
+                _ => false,
+            };
+            if take_moved {
+                let _ = writeln!(out, "{}", moved_history_line(&cx, &moved[moved_i], "../../"));
+                moved_i += 1;
+            } else {
+                let _ = writeln!(out, "{}", cx.history_line(facts[fact_i], "../../"));
+                fact_i += 1;
+            }
         }
         files.insert(format!("state/items/{s}.md"), out);
     }
@@ -319,8 +353,104 @@ fn render(state: &State, reg: &Registry, notes: &[Note]) -> BTreeMap<String, Str
     for (year, rows) in &years {
         let _ = writeln!(out, "- [Shipped in {year}](state/shipped/{year}.md) ({})", rows.len());
     }
+    if !state.graph.conflicts.is_empty() {
+        out.push_str("\n## Relationship conflicts\n\n");
+        for conflict in &state.graph.conflicts {
+            let scope = conflict.project.as_ref().map(|id| cx.name(id));
+            let assertions = conflict.assertions.iter().map(|id| id.as_str()).collect::<Vec<_>>().join(", ");
+            let title = if conflict.confirmed { "Parent cycle" } else { "Inferred parent cycle" };
+            let _ = writeln!(out, "- {title}{} ({assertions})",
+                scope.map(|name| format!(" in {name}")).unwrap_or_default());
+        }
+    }
     files.insert("index.md".into(), out);
     files
+}
+
+fn plan_line(
+    cx: &Ctx<'_>,
+    plan: &crate::temporal::PendingPlan<'_>,
+    up: &str,
+    moved_to: Option<NaiveDate>,
+) -> String {
+    let AssertionBody::Event { when, condition, .. } = &plan.assertion.body else {
+        return String::new();
+    };
+    let date = when.as_ref().or(plan.fact.when.as_ref()).map(when_str)
+        .unwrap_or_else(|| "unknown effective time".into());
+    let quote = plan.assertion.sources.iter()
+        .find(|source| source.fact.as_ref() == Some(&plan.fact.id))
+        .map(|source| source.quote.as_str())
+        .unwrap_or(plan.fact.quote.as_str())
+        .replace('\n', " ");
+    let mut line = format!("- {date} · planned — \"{quote}\"");
+    if let Some(condition) = condition {
+        let _ = write!(line, " · condition: {condition}");
+    }
+    line.push_str(mark(plan.confirmed));
+    let links = cx.links(std::slice::from_ref(&plan.fact.id), up);
+    if !links.is_empty() {
+        let _ = write!(line, " · {links}");
+    }
+    if let Some(moved_to) = moved_to {
+        let _ = write!(line, " · moved to {moved_to}");
+    }
+    line
+}
+
+fn moved_history_line(cx: &Ctx<'_>, plan: &crate::temporal::MovedPlan<'_>, up: &str) -> String {
+    plan_line(cx, &plan.plan, up, Some(plan.moved_to))
+}
+
+fn item_plans(out: &mut String, cx: &Ctx<'_>, plans: &[crate::temporal::PendingPlan<'_>]) {
+    if plans.is_empty() {
+        return;
+    }
+    let _ = write!(out, "\n## Plans\n\n");
+    for plan in plans {
+        let line = plan_line(cx, plan, "../../", None);
+        if line.is_empty() {
+            continue;
+        }
+        let _ = writeln!(out, "{line}");
+    }
+}
+
+fn item_relationships(out: &mut String, cx: &Ctx<'_>, id: &EntityId, items: &BTreeMap<EntityId, String>) {
+    let link = |other: &EntityId| {
+        let name = cx.name(other);
+        items.get(other).map(|s| format!("[{name}]({s}.md)")).unwrap_or(name)
+    };
+    for (confirmed, title) in [(true, "Confirmed links"), (false, "Inferred links")] {
+        let mut lines = BTreeSet::new();
+        for edge in cx.state.graph.edges.values().filter(|e| e.confirmed == confirmed) {
+            let label = match (edge.kind, &edge.from == id) {
+                (EdgeKind::PartOf, true) => "Part of",
+                (EdgeKind::PartOf, false) => "Contains",
+                (EdgeKind::RelatedTo, _) => "Related to",
+                (EdgeKind::DependsOn, true) => "Depends on",
+                (EdgeKind::DependsOn, false) => "Required by",
+                (EdgeKind::BlockedBy, true) => "Blocked by",
+                (EdgeKind::BlockedBy, false) => "Blocks",
+            };
+            let other = if &edge.from == id {
+                edge.to.as_ref().map(link).or_else(|| edge.reason.as_ref().map(|reason| format!("“{}”", reason.split_whitespace().collect::<Vec<_>>().join(" "))))
+            } else if edge.to.as_ref() == Some(id) {
+                Some(link(&edge.from))
+            } else {
+                None
+            };
+            if let Some(other) = other {
+                lines.insert(format!("- {label}: {other}"));
+            }
+        }
+        if !lines.is_empty() {
+            let _ = write!(out, "\n## {title}\n\n");
+            for line in lines {
+                let _ = writeln!(out, "{line}");
+            }
+        }
+    }
 }
 
 fn item_title(cx: &Ctx, st: &crate::state::ItemState) -> Option<String> {
@@ -349,7 +479,21 @@ fn item_line(cx: &Ctx, id: &EntityId, st: &crate::state::ItemState, up: &str) ->
 
 /// Write every view, then delete files under `state/` that are no longer produced.
 pub fn write_all(kb: &Kb, state: &State, reg: &Registry, notes: &[Note]) -> Result<()> {
-    let files = render(state, reg, notes);
+    crate::knowledge_format::check(&kb.root)?;
+    let knowledge = store::load_with_notes(kb, notes)?;
+    write_all_from(kb, state, reg, notes, &knowledge)
+}
+
+/// Same as [`write_all`], using knowledge the caller already loaded.
+pub(crate) fn write_all_from(
+    kb: &Kb,
+    state: &State,
+    reg: &Registry,
+    notes: &[Note],
+    knowledge: &Knowledge,
+) -> Result<()> {
+    crate::knowledge_format::check(&kb.root)?;
+    let files = render(state, reg, notes, knowledge);
     for (rel, content) in &files {
         let path = kb.root.join(rel);
         if let Some(dir) = path.parent() {

@@ -26,7 +26,7 @@ The bar: no unsupported claims and fact precision of at least 95%.
 
 ## Public cases (`fixtures/public/`)
 
-Made-up names (Minh is the owner, Lan, Nhật Quân, Bảo, Alex), ABC-… ticket keys and
+Made-up names (Minh is the owner, Lan, Nhật Khoa, Huy, Alex), ABC-… ticket keys and
 `jira.example.com`. Their model replies are recorded, so `cargo test` runs the eval
 offline. Ids, the device id and "now" (last note + 1 hour) are fixed per case so the
 requests repeat exactly. To re-record after changing a case, a prompt or the code that
