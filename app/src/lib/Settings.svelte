@@ -352,7 +352,7 @@
       notice = "Settings saved.";
       if (opts?.providerOrBatch) {
         restartNote =
-          "Filing still uses the provider and batch settings from when Pith started. Quit and reopen for filing to pick up these changes. Ask uses the new settings on the next question.";
+          "Ask uses the new settings on the next question. Filing uses them on the next filing pass.";
       }
       await refreshStatus();
     } catch (err) {
@@ -533,7 +533,7 @@
             Save
           </button>
           <p class="hint conn-note">
-            Ask picks this up on the next question. Filing picks it up after you restart Pith.
+            Ask picks this up on the next question. Filing picks it up on the next filing pass.
           </p>
         </div>
 

@@ -133,13 +133,28 @@ pub fn kill_group(pid: u32) {
     }
 }
 
+/// Catalog dumps (Codex `debug models` is ~1 MiB of JSON) are larger than a
+/// model reply. Listing uses this cap; ask/filing stays on [`MAX_CLI_OUTPUT_BYTES`].
+pub const MAX_MODEL_LIST_BYTES: usize = 16 * 1024 * 1024;
+
 /// Runs a prepared command, feeding `input` on stdin (null stdin when `None`);
 /// kills the process group when the deadline passes.
 pub fn run(
+    cmd: Command,
+    input: Option<String>,
+    timeout: Duration,
+    name: &str,
+) -> Result<Output, ConnectorError> {
+    run_limited(cmd, input, timeout, name, MAX_CLI_OUTPUT_BYTES)
+}
+
+/// Same as [`run`], with a caller-chosen stdout/stderr cap.
+pub fn run_limited(
     mut cmd: Command,
     input: Option<String>,
     timeout: Duration,
     name: &str,
+    cap: usize,
 ) -> Result<Output, ConnectorError> {
     cmd.stdin(if input.is_some() {
         Stdio::piped()
@@ -159,8 +174,8 @@ pub fn run(
     }
     let mut out = child.stdout.take().expect("piped stdout");
     let mut err = child.stderr.take().expect("piped stderr");
-    let out_t = thread::spawn(move || read_capped(&mut out, MAX_CLI_OUTPUT_BYTES));
-    let err_t = thread::spawn(move || read_capped(&mut err, MAX_CLI_OUTPUT_BYTES));
+    let out_t = thread::spawn(move || read_capped(&mut out, cap));
+    let err_t = thread::spawn(move || read_capped(&mut err, cap));
     let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
@@ -189,7 +204,7 @@ pub fn run(
     let (stderr, _) = err_t.join().unwrap_or_default();
     if stdout_over {
         return Err(ConnectorError::BadOutput(format!(
-            "{name} reply exceeds {MAX_CLI_OUTPUT_BYTES} bytes"
+            "{name} reply exceeds {cap} bytes"
         )));
     }
     Ok(Output {
